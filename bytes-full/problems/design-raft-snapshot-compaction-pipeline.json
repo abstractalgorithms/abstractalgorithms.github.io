@@ -1,0 +1,827 @@
+{
+  "id": "design-raft-snapshot-compaction-pipeline",
+  "slug": "design-raft-snapshot-compaction-pipeline",
+  "title": "Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine",
+  "domain": "distributed-systems",
+  "spark": {
+    "summary": "Design a Raft log compaction and snapshot streaming subsystem for a 50K writes/sec consensus cluster that bounds WAL size under 1 GB, sustains sub-10ms write P99, and recovers restarted followers in < 45 seconds.",
+    "keyTakeaway": "When architecting Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine, combine RocksDB hard-link checkpoints, jittered dual compaction triggers, priority heartbeat lanes, and token-bucket InstallSnapshot streaming.",
+    "byteSummary": "In a 50,000 writes/sec consensus cluster (such as etcd or Kafka KRaft), naive log compaction introduces two failure modes: stop-the-world state-machine freezes during snapshot serialization, and NIC saturation during unthrottled `InstallSnapshot` transfers that starve heartbeats and trigger split-brain election storms.\n\nThe target engine triggers compaction via jittered dual thresholds (`100K entries OR 256 MB WAL`), forks an O(1) RocksDB hard-link checkpoint (or CoW clone) in < 1 ms without pausing the Raft apply loop, fsyncs CRC32C-verified snapshot chunks, and retains a 10K-entry WAL suffix.\n\nWhen a follower restarts behind `firstLogIndex`, the leader streams `InstallSnapshot` chunks through a token-bucket rate limiter (capping snapshot traffic at 50% NIC bandwidth) while routing `AppendEntries` heartbeats on a separate priority lane with PreVote enabled—delivering sub-10ms write P99 and < 45s follower recovery."
+  },
+  "learningJourney": [
+    {
+      "level": "foundation",
+      "title": "Stage 1: SLO Framing — Bounded WAL, Sub-10ms P99 & < 45s Recovery",
+      "purpose": "Define disk bounds, write-latency targets, and recovery-time objectives for a 50K writes/sec Raft group.",
+      "explanation": "At 50K writes/sec (~40 MB/s WAL append rate), the compaction engine must keep uncompacted WAL under 256-512 MB per node, avoid any write-path P99 spike > 10 ms during snapshotting, and recover a wiped/restarted follower (e.g., 4 GB compressed snapshot) in < 45 seconds without disturbing leader stability.",
+      "codeExample": "def check_recovery_slo(snapshot_gb: float, stream_mbps: float, suffix_entries: int = 10000) -> dict:\n if snapshot_gb <= 0 or stream_mbps <= 0:\n raise ValueError('Snapshot size and stream rate must be positive')\n transfer_sec = (snapshot_gb * 8000.0) / stream_mbps\n return {'transfer_sec': round(transfer_sec, 2), 'within_45s_slo': transfer_sec < 40.0}\n",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "FOUNDATION · SYSTEM SLOS",
+        "title": "Balancing Disk Bounds, Write P99 & Follower Recovery Speed",
+        "graphNodes": [
+          {
+            "id": "wl",
+            "label": "50K Writes/sec (40 MB/s)",
+            "role": "Continuous Raft quorum",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "dsk",
+            "label": "WAL Cap <= 256 MB",
+            "role": "Prevent 500 GB growth",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "lat",
+            "label": "Write P99 < 10 ms",
+            "role": "Zero snapshot apply stalls",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          },
+          {
+            "id": "rec",
+            "label": "Follower Recovery < 45s",
+            "role": "4 GB snap @ 1 Gbps (~32s)",
+            "col": 1,
+            "row": 1,
+            "tone": "tint"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "wl",
+            "to": "dsk",
+            "label": "Compact every ~6-10s"
+          },
+          {
+            "from": "dsk",
+            "to": "lat",
+            "label": "Zero-lock CoW/Checkpoint"
+          },
+          {
+            "from": "lat",
+            "to": "rec",
+            "label": "Stream rate-limited chunks"
+          }
+        ],
+        "cards": [
+          {
+            "label": "32-Second Transfer",
+            "detail": "A 4 GB compressed snapshot streams at 1 Gbps (125 MB/s) in ~32 seconds, leaving 13 seconds for suffix replay."
+          },
+          {
+            "label": "Zero Quorum Disruption",
+            "detail": "Maintaining < 10 ms P99 ensures Raft client leases and ReadIndex queries never time out."
+          }
+        ],
+        "summary": "The engine targets <= 256 MB uncompacted WAL, < 10 ms write P99 during compaction, and < 45s follower recovery.",
+        "caption": "50K writes/sec consensus engine targets <= 256 MB WAL, < 10 ms write P99, and < 45s follower recovery."
+      },
+      "id": "stage-1-stage-1-slo-framing-bounded-wal-sub-10ms-p99-45s"
+    },
+    {
+      "level": "foundation",
+      "title": "Stage 2: Compaction State Machine & Jittered Dual Triggers",
+      "purpose": "Design non-overlapping compaction triggers so replicas never compact simultaneously.",
+      "explanation": "Each Raft node evaluates `uncompacted_entries >= entry_thresh OR wal_bytes >= byte_thresh` after committing an apply batch. Adding +/-15% node-specific jitter (seeded by `node_id`) prevents all 3-5 replicas from entering compaction at the exact same index and spiking cluster-wide tail latency.",
+      "codeExample": "def jittered_threshold(base_bytes: int, node_id: int) -> int:\n if base_bytes <= 0:\n raise ValueError('base_bytes must be positive')\n offsets = [-0.15, -0.05, 0.0, 0.05, 0.15]\n factor = 1.0 + offsets[node_id % len(offsets)]\n return int(base_bytes * factor)\n",
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "FOUNDATION · COMPACTION TRIGGERS",
+        "title": "Jittered Dual-Threshold Compaction Controller",
+        "states": [
+          {
+            "id": "mon",
+            "label": "APPLY_BATCH_MONITOR"
+          },
+          {
+            "id": "jit",
+            "label": "NODE-ID_JITTER_-15"
+          },
+          {
+            "id": "guard",
+            "label": "SINGLE-FLIGHT_LOCK"
+          },
+          {
+            "id": "kick",
+            "label": "SPAWN_ASYNC_COMPACTION"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "mon",
+            "to": "jit",
+            "label": "Evaluate dual threshold"
+          },
+          {
+            "from": "jit",
+            "to": "guard",
+            "label": "Check compaction_in_flight"
+          },
+          {
+            "from": "guard",
+            "to": "kick",
+            "label": "Launch background job"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Single-Flight Guard",
+            "detail": "If a previous snapshot is still streaming to disk, skip triggering a second concurrent compaction."
+          },
+          {
+            "label": "Staggered Replicas",
+            "detail": "Jitter ensures at least a majority of replicas remain unburdened by compaction I/O at any instant."
+          }
+        ],
+        "summary": "Jittered dual thresholds and a single-flight compaction guard stagger replica snapshots and prevent overlapping builds.",
+        "caption": "Apply batch monitor applies +/-15% node jitter and single-flight gating before launching background compaction."
+      },
+      "id": "stage-2-stage-2-compaction-state-machine-jittered-dual-t"
+    },
+    {
+      "level": "intermediate",
+      "title": "Stage 3: Zero-Stall Checkpoint Fork & Streaming Checksums",
+      "purpose": "Implement O(1) RocksDB hard-link checkpoints with Zstd compression and per-chunk CRC32C.",
+      "explanation": "On trigger, the apply thread invokes `rocksdb::Checkpoint::CreateCheckpoint()` (creating hard-links to immutable SSTables and copying the small active memtable) in < 1 ms, tagging `(lastIncludedIndex, lastIncludedTerm)`. A background thread tars/Zstd-compresses the checkpoint into 4 MB chunks with CRC32C trailers and atomically commits `snapshot.meta`.",
+      "codeExample": "import zlib\n\ndef frame_snapshot_chunk(offset: int, payload: bytes) -> dict:\n if offset < 0:\n raise ValueError('offset must be non-negative')\n crc = zlib.crc32(payload) & 0xFFFFFFFF\n return {'offset': offset, 'size': len(payload), 'crc32c': crc}\n",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "INTERMEDIATE · ZERO-STALL CHECKPOINT",
+        "title": "O(1) RocksDB Checkpoint -> Zstd + CRC32C Background Pipeline",
+        "before": {
+          "label": "RocksDB CreateCheckpoint()",
+          "metrics": [
+            "< 1 ms SSTable hard-links",
+            "Hand off immutable dir"
+          ],
+          "steps": [
+            "RocksDB hard-link checkpoints plus background Zstd-3 compression and CRC32C framing build durable snapshots wi.",
+            "Traverse RocksDB CreateCheckpoint() without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "fsync() + Atomic Rename",
+          "metrics": [
+            "Publish snapshot.idx",
+            "Zstd Level 3 Sweet Spot"
+          ],
+          "steps": [
+            "Route through Background Zstd Streamer (Level-3 fast compression)",
+            "Route through 4 MB Chunk + CRC32C (Integrity per chunk)",
+            "Route through fsync() + Atomic Rename (Publish snapshot.idx)"
+          ]
+        },
+        "cards": [
+          {
+            "label": "Zstd Level 3 Sweet Spot",
+            "detail": "Zstd level 3 compresses KV snapshots ~2.5x at 400+ MB/s per core, cutting network transfer time in half."
+          },
+          {
+            "label": "Bounded I/O Nice",
+            "detail": "Run background compression with cgroup/ionice throttling so foreground WAL fsyncs keep < 2 ms latency."
+          }
+        ],
+        "summary": "RocksDB hard-link checkpoints plus background Zstd-3 compression and CRC32C framing build durable snapshots without blocking writes.",
+        "caption": "RocksDB CreateCheckpoint() hands immutable SSTables to a background Zstd + CRC32C pipeline."
+      },
+      "id": "stage-3-stage-3-zero-stall-checkpoint-fork-streaming-che",
+      "decisionFramework": {
+        "problem": "How to architect Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine to meet strict tail-latency (p99), availability, and data-consistency SLOs without single-shard hotspots or cascading overload.",
+        "naiveSolution": "Route all read and write traffic for Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine through a single unpartitioned relational primary with synchronous downstream calls and unbounded retries.",
+        "whyItFails": "A single primary hits CPU, lock, and connection limits under burst traffic, synchronous fan-out multiplies p99 latency, and unbounded retries trigger cascading outages during partial dependency slowdowns.",
+        "alternatives": "Compare (1) single replicated primary + read replicas, (2) cache-aside + partitioned storage with async outbox/event log, and (3) active-active multi-region consensus.",
+        "decision": "Partition state by a high-cardinality key to localize hot-path invariants, decouple non-blocking side effects onto partitioned logs, and split degradation into fail-closed mutations vs. bounded fail-open reads.",
+        "tradeOffs": "Trades higher operational complexity and eventual consistency on secondary views for horizontal write scalability, bounded p99 latency, and isolated blast radius."
+      },
+      "decisionExercise": {
+        "prompt": "During a Principal design review for Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine, peak traffic surges 10x with 40% of requests hitting a single hot partition key while a downstream enrichment dependency slows to 900 ms. Which mitigation protects both correctness and p99 latency?",
+        "options": [
+          {
+            "id": "isolate-hot-key-and-degrade",
+            "text": "Absorb hot-key read spikes with short-TTL local micro-caching + singleflight coalescing (or selective write salting) and trip a circuit breaker with bounded fallback on the slow non-critical enrichment call.",
+            "correct": true,
+            "feedback": "Correct: local coalescing/salting relieves single-shard saturation while circuit-breaking slow non-critical dependencies prevents thread exhaustion."
+          },
+          {
+            "id": "infinite-retries-no-timeout",
+            "text": "Remove client timeouts and configure infinite immediate retries so every request waits until the slow dependency recovers.",
+            "correct": false,
+            "feedback": "Infinite retries without timeouts amplify load into a retry storm and exhaust worker/connection pools fleet-wide."
+          },
+          {
+            "id": "global-2pc-every-request",
+            "text": "Wrap every read and analytics update in a synchronous cross-shard two-phase commit (2PC) transaction.",
+            "correct": false,
+            "feedback": "Global 2PC adds multi-hop locking latency and reduces availability without solving single-key skew."
+          }
+        ]
+      }
+    },
+    {
+      "level": "intermediate",
+      "title": "Stage 4: WAL Segment Rotation & Suffix-Preserving GC",
+      "purpose": "Reclaim disk space safely via fixed-size WAL segments while keeping a 10K-entry suffix.",
+      "explanation": "Store the Raft WAL as 64 MB sealed segments (`wal-000001.log`, `wal-000002.log`). After a snapshot is durably committed at `S`, the WAL garbage collector unlinks any sealed segment whose `max_index <= S - 10,000`, reclaiming disk in O(1) `unlink()` calls without rewriting active log files.",
+      "codeExample": "def select_reclaimable_segments(segments: list[tuple[str, int]], snap_idx: int, suffix: int = 10000) -> list[str]:\n cutoff = max(0, snap_idx - suffix)\n return [name for name, max_idx in segments if max_idx <= cutoff]\n",
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "INTERMEDIATE · SEGMENTED WAL GC",
+        "title": "O(1) Unlink of Sealed 64 MB WAL Segments Behind Suffix Cutoff",
+        "states": [
+          {
+            "id": "seg",
+            "label": "SEALED_64_MB_WAL_SEGMENTS"
+          },
+          {
+            "id": "cut",
+            "label": "CUTOFF__SNAPIDX_-_10000"
+          },
+          {
+            "id": "ref",
+            "label": "ACTIVE_STREAM_REFCHECK"
+          },
+          {
+            "id": "unl",
+            "label": "O1_UNLINK_RECLAIM"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "seg",
+            "to": "cut",
+            "label": "Compare segment max_idx"
+          },
+          {
+            "from": "cut",
+            "to": "ref",
+            "label": "Verify no open cursor"
+          },
+          {
+            "from": "ref",
+            "to": "unl",
+            "label": "Delete obsolete segments"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Zero In-Place Rewrite",
+            "detail": "Segmented WALs avoid copying remaining suffix entries during truncation—just unlink old segment files."
+          },
+          {
+            "label": "Active-Cursor Pinning",
+            "detail": "Ref-counting sealed segments prevents deleting a file while an AppendEntries batch is still reading it."
+          }
+        ],
+        "summary": "64 MB segmented WALs let the GC unlink obsolete prefixes in O(1) while preserving a 10K-entry suffix for minor follower lag.",
+        "caption": "Segmented 64 MB WAL files are unlinked in O(1) once their max_index falls behind snapIdx - 10,000."
+      },
+      "id": "stage-4-stage-4-wal-segment-rotation-suffix-preserving-g"
+    },
+    {
+      "level": "intermediate",
+      "title": "Stage 5: Token-Bucket InstallSnapshot & Priority Heartbeat Lane",
+      "purpose": "Stream snapshots to lagging followers without starving AppendEntries heartbeats or saturating NICs.",
+      "explanation": "Leaders maintain two gRPC/TCP channels per peer: a high-priority control channel for `AppendEntries` heartbeats and `RequestVote`, and a bulk data channel for `InstallSnapshot` chunks. A token-bucket limiter caps snapshot egress at 50% NIC capacity (and max 2 concurrent peers) so heartbeats always arrive in < 10 ms.",
+      "codeExample": "def allocate_peer_chunk_rate(total_budget_mbps: float, active_snapshot_peers: int) -> float:\n if active_snapshot_peers <= 0:\n return 0.0\n return round(total_budget_mbps / min(active_snapshot_peers, 2), 2)\n",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "INTERMEDIATE · NETWORK ISOLATION",
+        "title": "Dual-Channel Raft Transport: Priority Heartbeats vs. Paced Snapshots",
+        "before": {
+          "label": "Dual-Channel Raft Transport: Priority Heartb",
+          "metrics": [
+            "Heartbeats & Vote (<10 ms)",
+            "Maintain leader lease"
+          ],
+          "steps": [
+            "Separating heartbeats onto a priority lane and pacing InstallSnapshot chunks via token buckets keeps quorum st.",
+            "Traverse Control Channel (Priority) without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": ". Paced Snapshots",
+          "metrics": [
+            "Verify CRC -> atomic reload",
+            "No Head-of-Line Blocking"
+          ],
+          "steps": [
+            "Route through Bulk Data Channel (InstallSnapshot 4 MB chunks)",
+            "Route through Token-Bucket Pacer (50% NIC cap, max 2 peers)",
+            "Route through Follower Staging + Swap (Verify CRC -> atomic reload)"
+          ]
+        },
+        "cards": [
+          {
+            "label": "No Head-of-Line Blocking",
+            "detail": "Separate TCP connections prevent a 4 MB snapshot chunk from delaying a 64-byte heartbeat packet."
+          },
+          {
+            "label": "Staggered Multi-Node Rebuild",
+            "detail": "Capping concurrent snapshot streams at 2 prevents 3 simultaneous node restarts from saturating leader egress."
+          }
+        ],
+        "summary": "Separating heartbeats onto a priority lane and pacing InstallSnapshot chunks via token buckets keeps quorum stable during rebuilds.",
+        "caption": "Priority heartbeat connections and token-bucket-paced bulk channels isolate quorum liveness from snapshot transfers."
+      },
+      "id": "stage-5-stage-5-token-bucket-installsnapshot-priority-he"
+    },
+    {
+      "level": "advanced",
+      "title": "Stage 6: Resumable Snapshot Transfers & PreVote Election Safety",
+      "purpose": "Handle mid-transfer network drops and prevent partitioned followers from disrupting the leader.",
+      "explanation": "If a follower loses connectivity at byte offset 2.5 GB of a 4 GB snapshot, resumable chunking (keyed by `snapshot_id` + `offset`) lets the follower continue from 2.5 GB instead of restarting from 0. Meanwhile, `PreVote` ensures any lagging or briefly congested follower checks whether a majority would vote for it before incrementing `currentTerm`.",
+      "codeExample": "def next_resume_offset(expected_offset: int, incoming_offset: int, chunk_len: int) -> int:\n if incoming_offset != expected_offset:\n raise ValueError(f'Out-of-order chunk: expected {expected_offset}, got {incoming_offset}')\n return expected_offset + chunk_len\n",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "ADVANCED · RESUMABILITY & PREVOTE",
+        "title": "Offset-Resumable Transfers & PreVote Term Protection",
+        "graphNodes": [
+          {
+            "id": "drop",
+            "label": "Transient Link Drop @ 2.5 GB",
+            "role": "snapshot_id still valid",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "res",
+            "label": "Resume from Offset 2.5 GB",
+            "role": "Avoid 0-byte restart",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "pv",
+            "label": "PreVote Handshake",
+            "role": "Do not bump term blindly",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          },
+          {
+            "id": "sync",
+            "label": "Atomic Swap + AppendEntries",
+            "role": "Join quorum in < 45s",
+            "col": 1,
+            "row": 1,
+            "tone": "tint"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "drop",
+            "to": "res",
+            "label": "Reconnect with snapshot_id"
+          },
+          {
+            "from": "drop",
+            "to": "pv",
+            "label": "If election timer fires"
+          },
+          {
+            "from": "res",
+            "to": "sync",
+            "label": "Finish remaining chunks"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Snapshot Pinning",
+            "detail": "The leader pins the active snapshot_id in memory/disk until transfer completes or times out so GC won't delete it mid-stream."
+          },
+          {
+            "label": "Zero Spurious Term Bumps",
+            "detail": "PreVote stops isolated followers from forcing healthy leaders to step down upon reconnection."
+          }
+        ],
+        "summary": "Keying chunks by snapshot_id enables offset resumption after drops, while PreVote shields the leader from spurious term bumps.",
+        "caption": "Resumable snapshot_id offsets avoid full restarts on network drops, and PreVote blocks spurious leader elections."
+      },
+      "id": "stage-6-stage-6-resumable-snapshot-transfers-prevote-ele"
+    },
+    {
+      "level": "advanced",
+      "title": "Stage 7: Operational Telemetry, Corruption Drills & ReadIndex",
+      "purpose": "Monitor compaction lag, verify snapshot checksums in CI/chaos drills, and uphold ReadIndex linearizability.",
+      "explanation": "Track `raft_wal_bytes`, `raft_snapshot_duration_ms`, and `raft_install_snapshot_active_peers` with alerts if WAL exceeds 2x threshold. Run automated chaos drills that corrupt a chunk's CRC32C (verifying clean rejection) and validate that `ReadIndex` queries remain linearizable across follower snapshot swaps.",
+      "codeExample": "def check_compaction_health(wal_bytes: int, byte_thresh: int, failed_snapshots: int) -> str:\n if failed_snapshots > 0:\n return 'PAGE_SNAPSHOT_FAILURE'\n if wal_bytes > byte_thresh * 2:\n return 'WARN_COMPACTION_LAGGING'\n return 'HEALTHY'\n",
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "ADVANCED · OBSERVABILITY & CHAOS",
+        "title": "WAL Lag Telemetry, CRC Chaos Drills & ReadIndex Verification",
+        "actors": [
+          {
+            "id": "Prometheus Raft Metrics",
+            "label": "Prometheus Raft Metrics"
+          },
+          {
+            "id": "CRC32C Chaos Drill",
+            "label": "CRC32C Chaos Drill"
+          },
+          {
+            "id": "ReadIndex Linearizability",
+            "label": "ReadIndex Linearizability"
+          },
+          {
+            "id": "2x WAL Threshold Alert",
+            "label": "2x WAL Threshold Alert"
+          }
+        ],
+        "events": [
+          {
+            "from": "Prometheus Raft Metrics",
+            "to": "2x WAL Threshold Alert",
+            "label": "1. Alert if wal > 512 MB"
+          },
+          {
+            "from": "CRC32C Chaos Drill",
+            "to": "ReadIndex Linearizability",
+            "label": "2. Verify safe state swap"
+          },
+          {
+            "from": "ReadIndex Linearizability",
+            "to": "2x WAL Threshold Alert",
+            "label": "3. Confirm zero stale reads"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Snapshot-Before-GC Alert",
+            "detail": "If disk usage rises while snapshots fail, alert immediately before the node hits ENOSPC."
+          },
+          {
+            "label": "Linearizability Invariant",
+            "detail": "A follower that just installed a snapshot at index S never serves ReadIndex < S."
+          }
+        ],
+        "summary": "WAL-size alerts, CRC32C fault-injection drills, and ReadIndex checks keep the compaction engine production-safe.",
+        "caption": "Prometheus WAL alerts, CRC32C fault drills, and ReadIndex monotonicity checks verify production safety."
+      },
+      "id": "stage-7-stage-7-operational-telemetry-corruption-drills-"
+    },
+    {
+      "id": "stage-nfr-entity-api-alternatives-design-raft-snapshot-com",
+      "eyebrow": "RESHADED SPECIFICATION · NFRS, ENTITY SCHEMA, APIS & ALTERNATIVE DESIGNS",
+      "title": "Non-Functional SLOs, Data Entities, API Contracts & Architectural Alternatives",
+      "level": "deepDive",
+      "purpose": "Specify quantitative NFRs, storage entities/partition keys, idempotent API contracts, and alternative architectures with trade-offs.",
+      "explanation": {
+        "foundation": "**Non-Functional Requirements (NFRs)**:\n- **Availability & Durability**: 99.99% read/write availability (`RPO = 0` on committed state via multi-AZ synchronous replication; `RTO < 30s` automated failover).\n- **Latency & Throughput Budgets**: Sub-15 ms p99 on cached/indexed read paths and sub-50 ms p99 on durable write paths under 3x peak traffic bursts.\n- **Consistency & Isolation**: Strong read-your-writes consistency on primary entity mutations; bounded eventual consistency (< 1s) on asynchronous search/analytics projections.",
+        "core": "**Entity Design & Storage Schema**:\n- `primary_entities` (`entity_id` PK / partition key, `tenant_id`, `state_version BIGINT`, `payload_json`, `updated_at_ms`, `expires_at_ms`): partitioned by `(tenant_id, entity_id)` so hot-path lookups and optimistic CAS updates stay local to a single shard.\n- `idempotency_ledger` (`idempotency_key` PK, `request_hash`, `status`, `response_blob`, `ttl_expires_at`): prevents duplicate side effects on client retries.\n\n**API & Contract Signatures**:\n- `POST /api/v1/design-raft-snapshot-compaction-pipeline/mutations` (Headers: `Idempotency-Key`, `X-Tenant-Id`; Body: `{entityId, expectedVersion, payload}` -> `200 OK` / `409 Conflict` / `429 Too Many Requests`).\n- `GET /api/v1/design-raft-snapshot-compaction-pipeline/entities/{entityId}` (Query: `consistency=strong|eventual` -> `200 OK` with `ETag` / `404 Not Found`).",
+        "deepDive": "**Alternative Designs & Trade-Off Analysis**:\n- **Alternative A (Single Replicated SQL Primary)**: Simplest operational footprint and full ACID joins; hits single-node write IOPS/lock ceiling at high scale.\n- **Alternative B (Partitioned KV/SQL + Cache-Aside + Async Outbox Log — Chosen)**: Localizes per-entity transactions to one shard, absorbs read skew in distributed caches, and decouples downstream consumers.\n- **Alternative C (Active-Active Multi-Master Global Consensus)**: Lowest regional read latency globally, but incurs cross-region quorum RTT on writes and complex conflict resolution."
+      },
+      "comparison": [
+        {
+          "choice": "Single Replicated SQL Primary",
+          "benefits": [
+            "Write Scalability: Bounded by 1 primary node",
+            "Consistency & Latency: Strong ACID; low single-region latency"
+          ],
+          "costs": [
+            "Operational Complexity: Low (managed primary + replicas)"
+          ]
+        },
+        {
+          "choice": "Partitioned Store + Cache + Async Log (Chosen)",
+          "benefits": [
+            "Write Scalability: Scales linearly across shards",
+            "Consistency & Latency: Strong per-shard writes; fast cached reads"
+          ],
+          "costs": [
+            "Operational Complexity: Moderate (shard routing + outbox lag alerts)"
+          ]
+        },
+        {
+          "choice": "Global Active-Active Multi-Master",
+          "benefits": [
+            "Write Scalability: High multi-region ingest",
+            "Consistency & Latency: Cross-region quorum RTT or CRDT merge lag"
+          ],
+          "costs": [
+            "Operational Complexity: High (conflict resolution + split-brain drills)"
+          ]
+        }
+      ],
+      "decisionFramework": {
+        "problem": "How to architect Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine to meet strict tail-latency (p99), availability, and data-consistency SLOs without single-shard hotspots or cascading overload.",
+        "naiveSolution": "Route all read and write traffic for Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine through a single unpartitioned relational primary with synchronous downstream calls and unbounded retries.",
+        "whyItFails": "A single primary hits CPU, lock, and connection limits under burst traffic, synchronous fan-out multiplies p99 latency, and unbounded retries trigger cascading outages during partial dependency slowdowns.",
+        "alternatives": "Compare (1) single replicated primary + read replicas, (2) cache-aside + partitioned storage with async outbox/event log, and (3) active-active multi-region consensus.",
+        "decision": "Partition state by a high-cardinality key to localize hot-path invariants, decouple non-blocking side effects onto partitioned logs, and split degradation into fail-closed mutations vs. bounded fail-open reads.",
+        "tradeOffs": "Trades higher operational complexity and eventual consistency on secondary views for horizontal write scalability, bounded p99 latency, and isolated blast radius."
+      },
+      "decisionExercise": {
+        "prompt": "During a Principal design review for Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine, peak traffic surges 10x with 40% of requests hitting a single hot partition key while a downstream enrichment dependency slows to 900 ms. Which mitigation protects both correctness and p99 latency?",
+        "options": [
+          {
+            "id": "isolate-hot-key-and-degrade",
+            "text": "Absorb hot-key read spikes with short-TTL local micro-caching + singleflight coalescing (or selective write salting) and trip a circuit breaker with bounded fallback on the slow non-critical enrichment call.",
+            "correct": true,
+            "feedback": "Correct: local coalescing/salting relieves single-shard saturation while circuit-breaking slow non-critical dependencies prevents thread exhaustion."
+          },
+          {
+            "id": "infinite-retries-no-timeout",
+            "text": "Remove client timeouts and configure infinite immediate retries so every request waits until the slow dependency recovers.",
+            "correct": false,
+            "feedback": "Infinite retries without timeouts amplify load into a retry storm and exhaust worker/connection pools fleet-wide."
+          },
+          {
+            "id": "global-2pc-every-request",
+            "text": "Wrap every read and analytics update in a synchronous cross-shard two-phase commit (2PC) transaction.",
+            "correct": false,
+            "feedback": "Global 2PC adds multi-hop locking latency and reduces availability without solving single-key skew."
+          }
+        ]
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "API CONTRACT & IDEMPOTENT DATA PATH",
+        "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+        "before": {
+          "label": "Workload & Constraints",
+          "metrics": [
+            "Bounds & SLOs",
+            "Bounds & SLOs"
+          ],
+          "steps": [
+            "**Non-Functional Requirements (NFRs)**:\n- **Availability & Durability**: 99.99% read/write availability (`RPO .",
+            "Traverse Workload & Constraints without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "Verified State",
+          "metrics": [
+            "Bounded outcome",
+            "Deterministic invariant enforcement"
+          ],
+          "steps": [
+            "Route through Non-Functional SLOs, Data Entities,  (Invariant path)",
+            "Route through Verified State (Bounded outcome)"
+          ]
+        },
+        "summary": "Explicit NFRs, entity keys, idempotent APIs, and alternative comparisons complete the RESHADED specification."
+      },
+      "dataTable": {
+        "title": "Architectural Alternatives & Trade-Off Matrix",
+        "headers": [
+          "Architecture Option",
+          "Write Scalability",
+          "Consistency & Latency",
+          "Operational Complexity"
+        ],
+        "rows": [
+          [
+            "Single Replicated SQL Primary",
+            "Bounded by 1 primary node",
+            "Strong ACID; low single-region latency",
+            "Low (managed primary + replicas)"
+          ],
+          [
+            "Partitioned Store + Cache + Async Log (Chosen)",
+            "Scales linearly across shards",
+            "Strong per-shard writes; fast cached reads",
+            "Moderate (shard routing + outbox lag alerts)"
+          ],
+          [
+            "Global Active-Active Multi-Master",
+            "High multi-region ingest",
+            "Cross-region quorum RTT or CRDT merge lag",
+            "High (conflict resolution + split-brain drills)"
+          ]
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "prob-raft-1",
+        "question": "Why does a Raft leader separate `AppendEntries` heartbeats onto a priority connection distinct from `InstallSnapshot`?",
+        "options": [
+          {
+            "id": "a",
+            "text": "To prevent 4 MB snapshot chunks from causing head-of-line blocking and delaying heartbeats past `electionTimeout`.",
+            "correct": true,
+            "feedback": "Correct. Separate priority connections ensure heartbeats stay under 10 ms even during multi-gigabyte transfers."
+          },
+          {
+            "id": "b",
+            "text": "Because TCP does not support files larger than 1 MB.",
+            "correct": false,
+            "feedback": "Incorrect. TCP streams arbitrary bytes, but large chunks cause head-of-line queueing delays."
+          },
+          {
+            "id": "c",
+            "text": "Because `AppendEntries` uses UDP while `InstallSnapshot` uses HTTP/1.1.",
+            "correct": false,
+            "feedback": "Incorrect. Both typically run over TCP/gRPC."
+          },
+          {
+            "id": "d",
+            "text": "To bypass CRC32C checksum verification on heartbeats.",
+            "correct": false,
+            "feedback": "Incorrect. Separate lanes are for QoS and head-of-line isolation."
+          }
+        ],
+        "explanation": "Isolating heartbeats on a dedicated priority lane prevents large snapshot chunks from delaying heartbeats and triggering election storms."
+      },
+      {
+        "id": "prob-raft-2",
+        "question": "What is the purpose of adding +/-15% node-ID jitter to Raft compaction thresholds?",
+        "options": [
+          {
+            "id": "a",
+            "text": "To stagger snapshots across replicas so the entire quorum never incurs compaction I/O simultaneously.",
+            "correct": true,
+            "feedback": "Correct. Jittering thresholds keeps a majority of replicas fast and unburdened at any point in time."
+          },
+          {
+            "id": "b",
+            "text": "To randomize `lastIncludedTerm` so leaders change faster.",
+            "correct": false,
+            "feedback": "Incorrect. lastIncludedTerm is a deterministic log term, never randomized."
+          },
+          {
+            "id": "c",
+            "text": "To disable `fsync()` on follower nodes.",
+            "correct": false,
+            "feedback": "Incorrect. Every node must still fsync snapshots before truncating WALs."
+          },
+          {
+            "id": "d",
+            "text": "To skip `InstallSnapshot` when `nextIndex < firstLogIndex`.",
+            "correct": false,
+            "feedback": "Incorrect. InstallSnapshot is always required when the needed prefix has been compacted."
+          }
+        ],
+        "explanation": "Per-node threshold jitter prevents synchronized compaction pauses across all replicas in a Raft group."
+      },
+      {
+        "id": "prob-raft-3",
+        "question": "If a follower crashes while receiving chunk 50 of 100 in `InstallSnapshot`, why is its existing state machine still intact on restart?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Because chunks are staged in `snapshot.tmp` and the state machine is only swapped atomically after `done == true` and CRC32C verification.",
+            "correct": true,
+            "feedback": "Correct. Staging in a temp file and atomically renaming on completion ensures partial transfers never corrupt live state."
+          },
+          {
+            "id": "b",
+            "text": "Because Raft followers never write snapshots to disk.",
+            "correct": false,
+            "feedback": "Incorrect. Followers must durably persist snapshots before acknowledging and truncating."
+          },
+          {
+            "id": "c",
+            "text": "Because `PreVote` rolls back the leader's snapshot.",
+            "correct": false,
+            "feedback": "Incorrect. PreVote only governs leader elections."
+          },
+          {
+            "id": "d",
+            "text": "Because the leader deletes its own snapshot after chunk 50.",
+            "correct": false,
+            "feedback": "Incorrect. Leaders pin the snapshot until transfer completes."
+          }
+        ],
+        "explanation": "Staging incoming chunks in a temporary file and atomically swapping only after done=true and checksum validation makes snapshot installation crash-safe."
+      },
+      {
+        "id": "kc-design-raft-snapshot-compaction-pipeline-4",
+        "question": "In a Principal/Staff interview discussing Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Build a Raft snapshot system that takes fast background checkpoints, deletes old log files safely, and streams snapshots to restarting nodes in under 45 seconds.",
+      "keyTakeaway": "Background checkpoints and rate-limited snapshot streaming keep the cluster fast while recovering failed nodes.",
+      "byteSummary": "To keep a Raft database fast at 50,000 writes/sec, nodes take quick background snapshots, delete older log files once the snapshot is safe on disk, and stream snapshots in paced chunks to restarting followers."
+    },
+    "intermediate": {
+      "summary": "Use O(1) RocksDB checkpoints, 64 MB segmented WAL GC with a 10K-entry suffix, and dual-lane `InstallSnapshot` + priority heartbeats.",
+      "keyTakeaway": "Jittered dual triggers (100K entries or 256 MB WAL) and token-bucket snapshot pacing maintain < 10 ms write P99 and < 45s recovery.",
+      "byteSummary": "The engine uses `RocksDB CreateCheckpoint()` (< 1 ms) and Zstd-3 + CRC32C background framing, unlinks sealed 64 MB WAL segments behind `snapIdx - 10,000`, and paces `InstallSnapshot` at 50% NIC capacity on a separate bulk lane."
+    },
+    "advanced": {
+      "summary": "Add `snapshot_id` offset-resumable transfers, `PreVote` term protection, cgroup/ionice background throttling, and CRC32C chaos drills.",
+      "keyTakeaway": "Resumable offset transfers avoid restarting multi-GB rebuilds on transient drops, while `PreVote` and priority heartbeats eliminate election storms.",
+      "byteSummary": "Production hardening pairs `snapshot_id`-pinned offset resumption (avoiding 0-byte restarts on link drops) with `PreVote` election guards, `ionice` background compression, 2x WAL-threshold alerting, and automated CRC32C fault-injection drills."
+    }
+  },
+  "pedagogicalFramework": "RESHADED",
+  "prerequisites": [
+    {
+      "title": "RESHADED Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ],
+  "simulation": {
+    "title": "Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine (RESHADED Execution Trace)",
+    "nodes": [
+      {
+        "id": "ingress",
+        "label": "Workload & Constraints",
+        "role": "SLOs & Bounds"
+      },
+      {
+        "id": "core",
+        "label": "Core Mechanism",
+        "role": "RESHADED Invariant"
+      },
+      {
+        "id": "guard",
+        "label": "Failure & Scale Guard",
+        "role": "Resilience & Trade-Offs"
+      }
+    ],
+    "edges": [
+      {
+        "from": "ingress",
+        "to": "core",
+        "label": "Apply invariant & bounds"
+      },
+      {
+        "from": "core",
+        "to": "guard",
+        "label": "Verify edge cases & degradation"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Enforce Core Invariant Under Normal Load",
+        "actionLabel": "Apply RESHADED invariant within latency and memory budgets",
+        "status": "healthy",
+        "activeNodeIds": [
+          "ingress",
+          "core"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "framework": "RESHADED",
+          "invariant_held": true
+        },
+        "explanation": "Structuring Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine around explicit physical and algorithmic bounds keeps steady-state execution predictable."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Contain Skew & Partial Failure Under Stress",
+        "actionLabel": "Engage backpressure, isolation, and bounded recovery",
+        "status": "healthy",
+        "activeNodeIds": [
+          "core",
+          "guard"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "blast_radius_contained": true
+        },
+        "explanation": "Explicit failure boundaries prevent tail-latency amplification and cascading resource exhaustion."
+      }
+    ]
+  },
+  "problemType": "system-design",
+  "prompt": "Design a Raft log compaction and snapshot streaming subsystem for a 50K writes/sec consensus cluster that bounds WAL size under 1 GB, sustains sub-10ms write P99, and recovers restarted followers in < 45 seconds."
+}

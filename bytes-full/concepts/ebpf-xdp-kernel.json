@@ -1,0 +1,957 @@
+{
+  "id": "ebpf-xdp-kernel",
+  "slug": "ebpf-xdp-kernel",
+  "name": "eBPF & XDP In-Kernel Packet Processing",
+  "domain": "DevOps & Infrastructure",
+  "tagline": "Process, drop, or redirect tens of millions of packets per second inside the NIC driver before the Linux kernel even allocates an sk_buff.",
+  "purpose": "Explain how the eBPF Verifier, Per-CPU BPF Maps, and XDP driver hooks deliver programmable wire-speed networking without kernel modules.",
+  "spark": {
+    "summary": "eBPF runs sandboxed, JIT-compiled bytecode safely inside the Linux kernel, and XDP (eXpress Data Path) hooks directly into the NIC driver RX ring before sk_buff allocation—enabling 20M+ PPS filtering per core.",
+    "keyTakeaway": "When packet rates exceed 1–2M PPS per core and kernel sk_buff allocation saturates CPUs, attach a Native XDP eBPF program at the NIC driver RX ring with Per-CPU BPF maps so malicious or L4-forwarded traffic is dropped or bounced at wire speed without cross-core lock contention.",
+    "byteSummary": "Standard Linux packet filtering (iptables, nftables, or user-space proxies) runs *after* the NIC driver allocates a kernel `sk_buff` metadata struct, traverses the TCP/IP stack, and checks `nf_conntrack`. At 10M–20M packets per second (PPS), `sk_buff` allocation and SoftIRQ processing saturate every CPU core long before user space sees a byte.\n\neBPF (extended Berkeley Packet Filter) lets engineers run custom C/Rust programs safely inside the Linux kernel without writing risky kernel modules. Before loading, the **eBPF Verifier** statically proves that the program terminates (bounded loops, no arbitrary backward jumps), stays within the 512-byte stack, and never dereferences out-of-bounds pointers—then JIT-compiles it to native x86_64/ARM64 machine code.\n\n**XDP (eXpress Data Path)** attaches an eBPF program to the earliest possible software hook: inside the NIC driver's RX ring buffer. Reading raw `xdp_md` DMA frames directly, the program returns one of five verdicts: `XDP_DROP` (discard at wire speed), `XDP_TX` (hairpin-bounce out the same NIC for L4 load balancers), `XDP_REDIRECT` (forward to another NIC or `AF_XDP` user-space socket), `XDP_PASS` (hand up to the normal kernel stack), or `XDP_ABORTED`.\n\nKey trade-offs center on verifier complexity and NIC driver support: native XDP requires driver support (or falls back to slower Generic XDP), `BPF_MAP_TYPE_PERCPU_HASH` eliminates spinlocks at the cost of N-core RAM multiplication, and strict verifier instruction/bounds checks require careful C/Rust coding."
+  },
+  "learningJourney": [
+    {
+      "id": "stage-1-skbuff-bottleneck",
+      "eyebrow": "Stage 1 • Foundation",
+      "title": "Why the Kernel TCP/IP Stack Stalls Above 1–2M PPS",
+      "level": "foundation",
+      "purpose": "Identify the exact per-packet allocations and SoftIRQ costs that cap iptables/user-space proxies.",
+      "explanation": {
+        "foundation": "On a 100 Gbps NIC (6.72 ns budget per 64-byte packet at 148.8M PPS)—or even a 10 Gbps NIC (67.2 ns budget at 14.88M PPS)—every packet entering the standard Linux network stack triggers:",
+        "core": "- **`sk_buff` Allocation**: The driver allocates and zeroes a ~256-byte `sk_buff` descriptor on every frame.\n- **GRO/NAPI & `nf_conntrack`**: Netfilter hooks hash 5-tuples into global connection-tracking tables with spinlocks.\n- **User-Space Context Switch**: Copying payloads across `recvfrom()`/`epoll` stalls at ~1–2M PPS per core.",
+        "deepDive": "Under NAPI polling, `net.core.netdev_budget` (default 300 packets / 2 ms per SoftIRQ cycle) quickly overflows during volumetric floods, pushing cores into 100% `ksoftirqd` CPU saturation and tail-latency spikes. **When NOT to use XDP**: avoid XDP for low-PPS workloads (<500K PPS) where `nftables` is simpler to operate, for L7 TLS termination or HTTP body inspection requiring full TCP stream reassembly, or on virtualized NICs that lack native XDP driver support and silently fall back to `xdpgeneric`."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Packet Path",
+        "title": "Standard Kernel Stack vs XDP Driver Hook",
+        "before": {
+          "label": "Standard Kernel Stack",
+          "metrics": [
+            "Higher tail latency / contention",
+            "Bypass sk_buff allocation"
+          ],
+          "steps": [
+            "On a 100 Gbps NIC (6.72 ns budget per 64-byte packet at 148.8M PPS)—or even a 10 Gbps NIC (67.2 ns budget at 1.",
+            "Traverse iptables / Socket without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "XDP Driver Hook",
+          "metrics": [
+            "Bounded p99 & isolated blast radius",
+            "Deterministic invariant enforcement"
+          ],
+          "steps": [
+            "Route through XDP Driver Hook"
+          ]
+        },
+        "cards": [
+          {
+            "title": "Pre-Allocation Hook",
+            "body": "XDP runs before sk_buff exists, saving ~256 bytes of slab allocation per packet."
+          },
+          {
+            "title": "67 ns Wire Budget",
+            "body": "At 14.88M PPS (10 Gbps line rate), you only have ~67 nanoseconds per packet."
+          }
+        ],
+        "summary": "Caption: XDP intercepts packets inside the NIC driver RX ring before sk_buff allocation, reaching >20M PPS per core."
+      }
+    },
+    {
+      "id": "stage-2-verifier-jit",
+      "eyebrow": "Stage 2 • Safety Model",
+      "title": "The eBPF Verifier, Bounded Loops, and Native JIT",
+      "level": "foundation",
+      "purpose": "Explain how Linux guarantees in-kernel eBPF programs cannot crash, hang, or leak memory.",
+      "explanation": {
+        "foundation": "Unlike legacy `.ko` kernel modules—where a null-pointer dereference panics the entire host—eBPF programs pass a two-phase **Verifier** DAG check at `bpf()` load time:",
+        "core": "1. **Control-Flow & Termination**: Rejects unreachable code and unbounded loops (requires `#pragma unroll` or bounded `bpf_loop`).\n2. **Bounds & Pointer Provenance**: Every packet read (`data + offset <= data_end`) must be explicitly checked before dereferencing; otherwise the Verifier rejects the program.\n3. **JIT Compilation**: Verified bytecode compiles 1-to-1 into native x86_64/ARM64 instructions.",
+        "deepDive": "The Linux eBPF Verifier enforces strict complexity ceilings (`BPF_COMPLEXITY_LIMIT_INSNS` = 1,000,000 verified instructions and 8,192 branch states on modern kernels) alongside a 512-byte stack limit. Using CO-RE (Compile Once – Run Everywhere) with BTF (BPF Type Format) allows the loader to relocate kernel struct offsets safely across kernel versions without recompiling on target hosts."
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Kernel Sandbox",
+        "title": "Bytecode -> Verifier DAG Proof -> Native JIT",
+        "graphNodes": [
+          {
+            "id": "bc",
+            "label": "Clang/Rust eBPF",
+            "role": "tier 1",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "ver",
+            "label": "eBPF Verifier",
+            "role": "tier 2",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "jit",
+            "label": "Native JIT",
+            "role": "tier 3",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "bc",
+            "to": "ver",
+            "label": "Static analysis on load"
+          },
+          {
+            "from": "ver",
+            "to": "jit",
+            "label": "Zero runtime overhead"
+          }
+        ],
+        "cards": [
+          {
+            "title": "Explicit Bounds Check",
+            "body": "Verifier rejects any packet header read lacking if (ptr + sizeof(*hdr) > data_end)."
+          },
+          {
+            "title": "512B Stack Limit",
+            "body": "Large state belongs in BPF Maps rather than the tiny kernel eBPF stack."
+          }
+        ],
+        "summary": "Caption: The eBPF Verifier statically proves memory bounds and termination at load time so JIT-compiled programs run at native speed without risking kernel panics."
+      },
+      "decisionFramework": {
+        "problem": "How to absorb a 20M+ PPS volumetric UDP/SYN flood or scale L4 load balancing on Linux without saturating CPU cores or losing drop visibility.",
+        "naiveSolution": "Filter traffic with iptables/nftables DROP rules and stateful nf_conntrack in the standard kernel TCP/IP stack.",
+        "whyItFails": "Every packet still triggers ~256-byte sk_buff slab allocation, NAPI SoftIRQ overhead, and global nf_conntrack spinlocks, saturating cores at ~1–2M PPS.",
+        "alternatives": "Compare full kernel-bypass DPDK (highest PPS, but loses standard Linux networking and requires dedicated NICs) against Native XDP with Per-CPU BPF maps.",
+        "decision": "When packet rates exceed 1–2M PPS per core, attach Native XDP (`xdpdrv`) at the NIC driver RX ring with Per-CPU BPF maps and an LPM trie blocklist, sampling drops to a BPF ring buffer.",
+        "tradeOffs": "Delivers 20M+ PPS per-core filtering while keeping standard Linux sockets for XDP_PASS traffic, at the cost of Verifier bounds-check discipline and explicit ringbuf drop telemetry."
+      },
+      "decisionExercise": {
+        "prompt": "A 100G edge node is hit by a 15M PPS UDP amplification flood and nf_conntrack CPU usage hits 100%. Which architecture change restores headroom without breaking normal TCP services?",
+        "options": [
+          {
+            "id": "iptables-drop",
+            "text": "Add more iptables/nftables DROP rules and increase nf_conntrack_max.",
+            "correct": false,
+            "feedback": "iptables still runs after sk_buff allocation and SoftIRQ processing, so 15M PPS will continue saturating CPU cores."
+          },
+          {
+            "id": "native-xdp-drop",
+            "text": "Attach a Native XDP program using an LPM_TRIE blocklist to return XDP_DROP before sk_buff allocation, sampling drops to BPF_MAP_TYPE_RINGBUF.",
+            "correct": true,
+            "feedback": "Native XDP drops flood packets inside the NIC driver RX ring at 20M+ PPS/core while passing clean traffic via XDP_PASS and preserving drop visibility via ringbuf."
+          }
+        ]
+      }
+    },
+    {
+      "id": "stage-3-xdp-verdicts-modes",
+      "eyebrow": "Stage 3 • XDP Mechanics",
+      "title": "XDP Verdicts (`DROP`, `TX`, `REDIRECT`, `PASS`) & Attach Modes",
+      "level": "intermediate",
+      "purpose": "Detail XDP return codes and compare Native, Offloaded, and Generic XDP modes.",
+      "explanation": {
+        "foundation": "Every XDP invocation returns an integer verdict:",
+        "core": "- **`XDP_DROP`**: Immediately recycles the DMA RX page back to the NIC ring (~24M PPS/core for DDoS mitigation, as used by Cloudflare's L4Drop).\n- **`XDP_TX`**: Rewrites L2/L3 headers and bounces the packet straight out the same NIC (used by Meta's Katran L4 load balancer with Maglev consistent hashing in BPF maps).\n- **`XDP_REDIRECT`**: Forwards to another NIC or an **`AF_XDP`** zero-copy user-space ring.\n- **`XDP_PASS`**: Proceeds normally into the Linux kernel TCP/IP stack.",
+        "deepDive": "Attach in **Native (`drv`)** mode whenever supported; **Generic (`skb`)** mode runs *after* `sk_buff` allocation and is only for dev/testing. In production, Meta's Katran uses `XDP_TX` + Direct Server Return (DSR) to bypass `sk_buff` and `nf_conntrack` at line rate, accepting the trade-off of asymmetric return routing and L4-only packet inspection; Cloudflare's L4Drop uses `XDP_DROP` to shed multi-million PPS floods at the driver, trading off `tcpdump` visibility for sampled `perf`/ringbuf telemetry."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "XDP Verdicts",
+        "title": "Wire-Speed Branching Inside NIC Driver",
+        "nodes": [
+          {
+            "id": "rx",
+            "label": "RX Ring (xdp_md)",
+            "sublabel": "data.. data_end"
+          },
+          {
+            "id": "drop",
+            "label": "XDP_DROP",
+            "sublabel": "Recycle RX page"
+          },
+          {
+            "id": "pass",
+            "label": "XDP_PASS / TX",
+            "sublabel": "Kernel stack or hairpin"
+          }
+        ],
+        "edges": [
+          {
+            "from": "rx",
+            "to": "drop",
+            "label": "Blocked IP / flood"
+          },
+          {
+            "from": "rx",
+            "to": "pass",
+            "label": "Clean or L4-forwarded"
+          }
+        ],
+        "cards": [
+          {
+            "title": "Native vs Generic",
+            "body": "Always check ip link show to confirm xdpdrv rather than xdpgeneric in production."
+          },
+          {
+            "title": "Katran L4 LB",
+            "body": "XDP_TX + DSR (Direct Server Return) scales L4 load balancing to line rate."
+          }
+        ],
+        "summary": "Caption: XDP programs branch directly on raw RX ring buffers to drop floods, hairpin-forward L4 traffic, or pass clean packets to the kernel.",
+        "before": {
+          "label": "Naive Unbounded Approach",
+          "metrics": [
+            "Unbounded tail latency",
+            "Contention & skew"
+          ],
+          "steps": [
+            "Process without bounds or isolation",
+            "Degrade under burst or partial failure"
+          ]
+        },
+        "after": {
+          "label": "Invariant-Driven Production Design",
+          "metrics": [
+            "Bounded p99 latency",
+            "Isolated blast radius"
+          ],
+          "steps": [
+            "Enforce capacity, partition & lock invariants",
+            "Degrade gracefully under stress"
+          ]
+        }
+      }
+    },
+    {
+      "id": "stage-4-bpf-maps-percpu",
+      "eyebrow": "Stage 4 • Shared State",
+      "title": "Lock-Free State with Per-CPU BPF Maps & Ring Buffers",
+      "level": "intermediate",
+      "purpose": "Show how Per-CPU maps eliminate cross-core cache-line contention in high-PPS XDP programs.",
+      "explanation": {
+        "foundation": "User-space control planes communicate with XDP programs via **BPF Maps** (`bpf_map_lookup_elem`). At 20M PPS across 16 cores:",
+        "core": "- **Global `BPF_MAP_TYPE_HASH`**: Updating a shared counter requires `atomic_inc` or spinlocks, causing severe L1 cache-line ping-pong.\n- **`BPF_MAP_TYPE_PERCPU_HASH` / `PERCPU_ARRAY`**: Gives each CPU core its own private slot—zero locks, zero atomic instructions on the packet path; user-space sums per-core values asynchronously.\n- **`BPF_MAP_TYPE_LPM_TRIE`**: Longest-Prefix-Match radix tree for CIDR blocklists (e.g., `/24` IPv4/IPv6 rules).",
+        "deepDive": "A single cross-core atomic increment (`lock xadd`) triggers MESI cache-line invalidation across CPU sockets—costing ~40–80 ns per contention event, which already exceeds the entire 67.2 ns packet budget at 10G (and 6.72 ns at 100G). `BPF_MAP_TYPE_PERCPU_HASH` eliminates this bottleneck by giving each core its own cache-aligned slot, trading off `N`-core RAM multiplication (e.g., 1M entries × 64 bytes × 64 cores = 4 GB). Watch for **RSS queue skew**: if a volumetric flood uses a single 5-tuple or outer GRE/VXLAN header that hashes to one NIC RX queue, one core can still saturate while others sit idle unless symmetric RSS or `XDP_REDIRECT` (`cpumap`) spreads frames across cores."
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "BPF Map Concurrency",
+        "title": "Global Hash Lock vs Per-CPU Lock-Free Maps",
+        "graphNodes": [
+          {
+            "id": "glob",
+            "label": "Global BPF_HASH",
+            "role": "tier 1",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "pcpu",
+            "label": "PERCPU_HASH + LPM",
+            "role": "tier 2",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "glob",
+            "to": "pcpu",
+            "label": "Eliminates cache-line bouncing"
+          }
+        ],
+        "cards": [
+          {
+            "title": "User-Space Aggregation",
+            "body": "Control plane polls per-CPU counters every 1s to compute global PPS."
+          },
+          {
+            "title": "LPM Trie CIDR",
+            "body": "O(prefix_len) CIDR matching inside the kernel without user-space round trips."
+          }
+        ],
+        "summary": "Caption: Per-CPU BPF maps isolate packet-path writes to each core's local memory, avoiding lock contention while user space aggregates totals asynchronously."
+      }
+    },
+    {
+      "id": "stage-5-implementation",
+      "eyebrow": "Stage 5 • Implementation",
+      "title": "Safe Python XDP Control-Plane Loader & Per-CPU Aggregator",
+      "level": "intermediate",
+      "purpose": "Provide a production-safe Python control plane for updating XDP LPM blocklists with bounded retries, jitter, and Per-CPU counter aggregation.",
+      "explanation": {
+        "foundation": "While the in-kernel XDP bytecode enforces `data + sizeof(*eth) <= data_end` at load time, the user-space control plane must safely push CIDR rules into `BPF_MAP_TYPE_LPM_TRIE`, aggregate `BPF_MAP_TYPE_PERCPU_ARRAY` counters, and roll back pinned links if reload fails:",
+        "core": "```python\nimport ipaddress\nimport random\nimport time\nfrom typing import List, Optional\n\nMAX_BATCH_SIZE = 1024\n\nclass XdpControlPlane:\n \"\"\"Production-safe BPF map updater with bounded queues, timeouts, and jittered retries.\"\"\"\n\n def __init__(self, bpf_map, timeout_s: float = 2.0, max_retries: int = 3) -> None:\n if bpf_map is None:\n raise ValueError(\"bpf_map handle cannot be None\")\n self.bpf_map = bpf_map\n self.timeout_s = timeout_s\n self.max_retries = max_retries\n\n def push_cidr_blocklist(self, cidrs: Optional[List[str]]) -> int:\n if not cidrs:\n return 0\n bounded = cidrs[:MAX_BATCH_SIZE]\n applied = 0\n for raw_cidr in bounded:\n net = ipaddress.ip_network(raw_cidr.strip(), strict=False)\n self._update_with_retry(str(net), action=1) # 1 = XDP_DROP\n applied += 1\n return applied\n\n def _update_with_retry(self, key: str, action: int) -> None:\n deadline = time.monotonic() + self.timeout_s\n for attempt in range(self.max_retries):\n try:\n self.bpf_map.update(key, action)\n return\n except TimeoutError:\n if attempt == self.max_retries - 1 or time.monotonic() >= deadline:\n raise\n backoff = min(0.05 * (2 ** attempt), max(0.0, deadline - time.monotonic()))\n time.sleep(backoff + random.uniform(0.0, 0.02))\n\n def aggregate_percpu_pps(self, percpu_slots: Optional[List[int]]) -> int:\n if not percpu_slots:\n return 0\n return sum(max(0, int(v)) for v in percpu_slots)\n```",
+        "deepDive": "Keep control-plane batch sizes bounded (`MAX_BATCH_SIZE`), validate all CIDR inputs with `ipaddress.ip_network` before writing to kernel `LPM_TRIE` maps, and pin XDP links under `/sys/fs/bpf/` via `libbpf` so a failed program reload atomically preserves the active dataplane filter."
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "Verifier-Safe Pattern",
+        "title": "Bounds Check -> Per-CPU Map Lookup -> Verdict",
+        "nodes": [
+          {
+            "id": "bnd",
+            "label": "eth + 1 <= data_end",
+            "sublabel": "Satisfies Verifier"
+          },
+          {
+            "id": "map",
+            "label": "bpf_map_lookup_elem",
+            "sublabel": "Null-check pointer"
+          },
+          {
+            "id": "ret",
+            "label": "Return Verdict",
+            "sublabel": "XDP_PASS / XDP_DROP"
+          }
+        ],
+        "edges": [
+          {
+            "from": "bnd",
+            "to": "map",
+            "label": "Safe header access"
+          },
+          {
+            "from": "map",
+            "to": "ret",
+            "label": "Lock-free increment"
+          }
+        ],
+        "cards": [
+          {
+            "title": "Mandatory Null Check",
+            "body": "The Verifier also requires checking if (cnt) before dereferencing any BPF map pointer."
+          },
+          {
+            "title": "Atomic Rollback",
+            "body": "Use bpftool / libbpf link pinning so failed reloads keep the previous XDP program active."
+          }
+        ],
+        "summary": "Caption: Every XDP program must explicitly verify packet end bounds and map-lookup pointers before dereferencing so the kernel Verifier accepts it.",
+        "actors": [
+          {
+            "id": "Client",
+            "label": "Client"
+          },
+          {
+            "id": "Service",
+            "label": "Service"
+          },
+          {
+            "id": "Storage",
+            "label": "Storage"
+          }
+        ],
+        "events": [
+          {
+            "from": "Client",
+            "to": "Service",
+            "label": "1. Submit bounded request"
+          },
+          {
+            "from": "Service",
+            "to": "Storage",
+            "label": "2. Enforce invariant & persist"
+          },
+          {
+            "from": "Service",
+            "to": "Client",
+            "label": "3. Return verified response"
+          }
+        ]
+      }
+    },
+    {
+      "id": "stage-6-af-xdp-cilium",
+      "eyebrow": "Stage 6 • Ecosystem",
+      "title": "AF_XDP Zero-Copy Sockets & Cilium Kubernetes Dataplanes",
+      "level": "advanced",
+      "purpose": "Connect XDP to Kubernetes CNI (Cilium) and AF_XDP user-space packet engines.",
+      "explanation": {
+        "foundation": "Modern cloud-native infrastructure builds directly on eBPF/XDP:",
+        "core": "- **Cilium CNI**: Replaces `kube-proxy`'s `O(N)` iptables chains with `O(1)` eBPF hash maps and XDP NodePort forwarding.\n- **`AF_XDP` (`XSK`)**: Uses `XDP_REDIRECT` to DMA packets straight from the NIC RX ring into a user-space UMEM ring buffer (Suricata IDS, DPDK-like speeds without losing Linux NIC drivers).",
+        "deepDive": "In Kubernetes clusters with 10,000+ services, `kube-proxy` iptables rules degrade linearly (`O(N)`) on every packet. Cilium replaces those chains with `O(1)` eBPF hash maps, Maglev consistent hashing, and XDP Direct Server Return (DSR), while `AF_XDP` (`XSK`) lets user-space packet engines like Suricata IDS achieve DPDK-like zero-copy speeds via `XDP_REDIRECT`—trading off the requirement that the NIC driver supports `AF_XDP` zero-copy mode."
+      },
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "Cloud-Native Dataplanes",
+        "title": "iptables kube-proxy vs Cilium eBPF/XDP",
+        "states": [
+          {
+            "id": "ipt",
+            "label": "IPTABLES_CHAINS"
+          },
+          {
+            "id": "cil",
+            "label": "CILIUM_EBPF__XDP"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "ipt",
+            "to": "cil",
+            "label": "Scales to 10,000+ K8s services"
+          }
+        ],
+        "cards": [
+          {
+            "title": "AF_XDP UMEM",
+            "body": "Shares zero-copy ring memory between NIC driver and user-space IDS/router."
+          },
+          {
+            "title": "CO-RE (BTF)",
+            "body": "Compile Once – Run Everywhere uses BTF type info so eBPF binaries run across kernel versions."
+          }
+        ],
+        "summary": "Caption: Cilium and AF_XDP leverage eBPF maps and XDP_REDIRECT to replace O(N) iptables chains with O(1) wire-speed dataplanes."
+      }
+    },
+    {
+      "id": "stage-7-pitfalls-observability",
+      "eyebrow": "Stage 7 • Operations",
+      "title": "XDP Operational Pitfalls: tcpdump Blindness & MTU/Tail-Calls",
+      "level": "advanced",
+      "purpose": "Highlight debugging blind spots and verifier limits in production XDP.",
+      "explanation": {
+        "foundation": "Operating XDP in production introduces three non-obvious gotchas:",
+        "core": "- **`tcpdump` Blindness**: Packets dropped by `XDP_DROP` vanish *before* `AF_PACKET` (`tcpdump`) hooks run. Emit sampled headers via `BPF_MAP_TYPE_RINGBUF` to observe dropped traffic.\n- **MTU & Jumbo Frames**: Traditional XDP requires a packet to fit within a single 4 KB memory page (MTU <= ~3,500 bytes) unless multi-buffer XDP (`BPF_F_XDP_HAS_FRAGS`) is enabled.\n- **Tail Calls**: Split complex pipelines (L3 -> L4 -> WAF) across `BPF_MAP_TYPE_PROG_ARRAY` tail calls (up to 33 hops) to stay under per-program verifier complexity limits.",
+        "deepDive": "Always verify attachment mode with `bpftool net list` or `ip link show` (`xdpdrv` vs `xdpgeneric`), and deploy XDP changes behind an auto-detach watchdog timer so a misconfigured `XDP_DROP` rule cannot permanently sever SSH/control-plane access. When emitting sampled drop events to `BPF_MAP_TYPE_RINGBUF`, use non-blocking `bpf_ringbuf_reserve` so slow user-space log consumers drop telemetry rather than stalling the NIC RX ring."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Production Pitfalls",
+        "title": "tcpdump Blindness vs BPF Ringbuf Sampling",
+        "nodes": [
+          {
+            "id": "tcp",
+            "label": "tcpdump",
+            "sublabel": "Misses XDP_DROP packets"
+          },
+          {
+            "id": "rb",
+            "label": "BPF_MAP_TYPE_RINGBUF",
+            "sublabel": "Sampled drop telemetry"
+          }
+        ],
+        "edges": [
+          {
+            "from": "tcp",
+            "to": "rb",
+            "label": "Explicit drop observability"
+          }
+        ],
+        "cards": [
+          {
+            "title": "Drop Visibility",
+            "body": "Always log 1-in-10,000 XDP_DROP samples to ringbuf so operators can debug false positives."
+          },
+          {
+            "title": "Detach Safety",
+            "body": "Pin XDP links in /sys/fs/bpf and test with an auto-detach watchdog during rollout."
+          }
+        ],
+        "summary": "Caption: Because XDP drops packets before tcpdump sees them, production deployments pair XDP with BPF ringbuf sampling and multi-stage tail calls.",
+        "before": {
+          "label": "Naive Unbounded Approach",
+          "metrics": [
+            "Unbounded tail latency",
+            "Contention & skew"
+          ],
+          "steps": [
+            "Process without bounds or isolation",
+            "Degrade under burst or partial failure"
+          ]
+        },
+        "after": {
+          "label": "Invariant-Driven Production Design",
+          "metrics": [
+            "Bounded p99 latency",
+            "Isolated blast radius"
+          ],
+          "steps": [
+            "Enforce capacity, partition & lock invariants",
+            "Degrade gracefully under stress"
+          ]
+        }
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeCheck": {
+      "question": "Why can an XDP program drop packets roughly 10x–20x faster per CPU core than an iptables DROP rule?",
+      "options": [
+        "XDP executes inside the NIC driver RX ring before the kernel allocates sk_buff structs or runs nf_conntrack",
+        "XDP disables Ethernet CRC checksums on the switch",
+        "iptables runs in Python user space",
+        "XDP bypasses the eBPF Verifier"
+      ],
+      "correctIndex": 0,
+      "explanation": "XDP runs on raw DMA frames inside the NIC driver before sk_buff allocation and Netfilter connection tracking, eliminating most per-packet CPU and memory overhead."
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-ebpf-verifier",
+        "question": "Why does the Linux eBPF Verifier reject an XDP program that reads `iph->saddr` without first checking `(void *)(iph + 1) <= data_end`?",
+        "options": [
+          {
+            "id": "a",
+            "text": "The Verifier statically proves every packet memory access stays within valid DMA frame bounds so kernel memory can never be corrupted",
+            "correct": true,
+            "feedback": "Correct! Static bounds verification guarantees that malformed or truncated packets can never cause out-of-bounds kernel reads or panics."
+          },
+          {
+            "id": "b",
+            "text": "IPv4 headers are only available in XDP_PASS mode",
+            "correct": false,
+            "feedback": "Incorrect: XDP programs inspect raw L2/L3/L4 headers directly via xdp_md->data before returning any verdict, but every pointer read must be proven within data_end."
+          },
+          {
+            "id": "c",
+            "text": "The Verifier requires all packet fields to be copied into a BPF map before reading",
+            "correct": false,
+            "feedback": "Incorrect: eBPF reads DMA frame memory directly without copying to a map—the rejection is strictly because the Verifier cannot prove iph + 1 <= data_end at load time."
+          },
+          {
+            "id": "d",
+            "text": "saddr is encrypted by the NIC hardware until sk_buff is allocated",
+            "correct": false,
+            "feedback": "Incorrect: IPv4 headers are plaintext in the NIC DMA RX ring; the Verifier blocks the read to prevent out-of-bounds memory access on truncated frames."
+          }
+        ],
+        "explanation": "Static bounds verification guarantees that malformed or truncated packets can never cause out-of-bounds kernel reads or panics."
+      },
+      {
+        "id": "kc-ebpf-percpu",
+        "question": "Why should high-PPS XDP packet counters use `BPF_MAP_TYPE_PERCPU_ARRAY` instead of `BPF_MAP_TYPE_ARRAY`?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Each CPU core updates its own isolated slot with zero locks or cross-core cache-line invalidation",
+            "correct": true,
+            "feedback": "Correct! Per-CPU maps eliminate atomic instructions and MESI cache-line bouncing across cores at 20M+ PPS; user space sums per-CPU values asynchronously."
+          },
+          {
+            "id": "b",
+            "text": "BPF_MAP_TYPE_ARRAY is limited to 1 byte per entry",
+            "correct": false,
+            "feedback": "Incorrect: BPF_MAP_TYPE_ARRAY supports arbitrary value sizes, but concurrent updates across cores require atomic instructions (lock xadd) that trigger 40–80 ns MESI cache-line stalls."
+          },
+          {
+            "id": "c",
+            "text": "PERCPU_ARRAY automatically syncs counters across servers via Raft",
+            "correct": false,
+            "feedback": "Incorrect: Per-CPU maps are local to a single host's CPU cores and have no distributed consensus; user space aggregates the per-core slots locally."
+          },
+          {
+            "id": "d",
+            "text": "BPF_MAP_TYPE_ARRAY cannot be read from user space",
+            "correct": false,
+            "feedback": "Incorrect: Both map types are readable via bpf_map_lookup_elem from user space; PERCPU_ARRAY is chosen to eliminate cross-core write contention on the packet hot path."
+          }
+        ],
+        "explanation": "Per-CPU maps eliminate atomic instructions and MESI cache-line bouncing across cores at 20M+ PPS; user space sums per-CPU values asynchronously."
+      },
+      {
+        "id": "kc-ebpf-tcpdump",
+        "question": "You attach an XDP firewall that drops suspicious traffic with `XDP_DROP`, and `tcpdump -i eth0` shows zero dropped packets. Why?",
+        "options": [
+          {
+            "id": "a",
+            "text": "XDP drops packets in the NIC driver before AF_PACKET (tcpdump) taps the sk_buff path; use BPF_MAP_TYPE_RINGBUF sampling to inspect drops",
+            "correct": true,
+            "feedback": "Correct! tcpdump captures packets after sk_buff creation; XDP_DROP recycles the frame before sk_buff exists, requiring BPF ringbuf/perf sampling for visibility."
+          },
+          {
+            "id": "b",
+            "text": "tcpdump only captures outbound packets",
+            "correct": false,
+            "feedback": "Incorrect: tcpdump captures both ingress and egress via AF_PACKET, but only after the kernel allocates an sk_buff—which XDP_DROP bypasses entirely."
+          },
+          {
+            "id": "c",
+            "text": "XDP_DROP converts TCP packets into UDP so tcpdump ignores them",
+            "correct": false,
+            "feedback": "Incorrect: XDP_DROP does not mutate protocols; it immediately recycles the NIC RX DMA page before AF_PACKET hooks ever run."
+          },
+          {
+            "id": "d",
+            "text": "tcpdump requires Generic XDP to disable NIC interrupts",
+            "correct": false,
+            "feedback": "Incorrect: Generic XDP runs after sk_buff allocation (making drops visible to tcpdump as a side effect), whereas Native XDP drops frames before sk_buff creation."
+          }
+        ],
+        "explanation": "tcpdump captures packets after sk_buff creation; XDP_DROP recycles the frame before sk_buff exists, requiring BPF ringbuf/perf sampling for visibility."
+      },
+      {
+        "id": "kc-ebpf-xdp-kernel-4",
+        "question": "In a Principal/Staff interview discussing eBPF & XDP In-Kernel Packet Processing under PRIME, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "PRIME prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "Normally, Linux builds heavy packet objects and runs firewall rules in the OS stack, which slows down under millions of packets per second. eBPF and XDP let you run a tiny, kernel-verified program right inside the network card driver to drop or forward packets at wire speed.",
+      "spark": {
+        "summary": "eBPF/XDP runs safe, verified code inside the network driver to filter or forward packets before the OS stack even touches them.",
+        "keyTakeaway": "When millions of packets per second overwhelm Linux's network stack, attach XDP at the NIC driver with Per-CPU maps so bad traffic is dropped before sk_buff allocation."
+      },
+      "learningJourney": [
+        {
+          "stageId": "stage-1-skbuff-bottleneck",
+          "summary": "Why allocating sk_buff objects slows down Linux at millions of packets/sec.",
+          "id": "stage-1-skbuff-bottleneck",
+          "title": "Why the Kernel TCP/IP Stack Stalls Above 1–2M PPS",
+          "eyebrow": "Stage 1 • Foundation",
+          "explanation": "Why allocating sk_buff objects slows down Linux at millions of packets/sec."
+        },
+        {
+          "stageId": "stage-2-verifier-jit",
+          "summary": "The eBPF Verifier proves code is safe before running it in the kernel.",
+          "id": "stage-2-verifier-jit",
+          "title": "The eBPF Verifier, Bounded Loops, and Native JIT",
+          "eyebrow": "Stage 2 • Safety Model",
+          "explanation": "The eBPF Verifier proves code is safe before running it in the kernel."
+        },
+        {
+          "stageId": "stage-3-xdp-verdicts-modes",
+          "summary": "XDP_DROP, XDP_TX, XDP_REDIRECT, and XDP_PASS control packet fate.",
+          "id": "stage-3-xdp-verdicts-modes",
+          "title": "XDP Verdicts (`DROP`, `TX`, `REDIRECT`, `PASS`) & Attach Modes",
+          "eyebrow": "Stage 3 • XDP Mechanics",
+          "explanation": "XDP_DROP, XDP_TX, XDP_REDIRECT, and XDP_PASS control packet fate."
+        },
+        {
+          "stageId": "stage-4-bpf-maps-percpu",
+          "summary": "Per-CPU maps let each core count packets without waiting on locks.",
+          "id": "stage-4-bpf-maps-percpu",
+          "title": "Lock-Free State with Per-CPU BPF Maps & Ring Buffers",
+          "eyebrow": "Stage 4 • Shared State",
+          "explanation": "Per-CPU maps let each core count packets without waiting on locks."
+        },
+        {
+          "stageId": "stage-5-implementation",
+          "summary": "Bounded Python control-plane map updates with jittered retries and Per-CPU counter aggregation.",
+          "id": "stage-5-implementation",
+          "title": "Safe Python XDP Control-Plane Loader & Per-CPU Aggregator",
+          "eyebrow": "Stage 5 • Implementation",
+          "explanation": "Bounded Python control-plane map updates with jittered retries and Per-CPU counter aggregation."
+        },
+        {
+          "stageId": "stage-6-af-xdp-cilium",
+          "summary": "Cilium and AF_XDP power fast Kubernetes networking and user-space engines.",
+          "id": "stage-6-af-xdp-cilium",
+          "title": "AF_XDP Zero-Copy Sockets & Cilium Kubernetes Dataplanes",
+          "eyebrow": "Stage 6 • Ecosystem",
+          "explanation": "Cilium and AF_XDP power fast Kubernetes networking and user-space engines."
+        },
+        {
+          "stageId": "stage-7-pitfalls-observability",
+          "summary": "tcpdump misses XDP_DROP packets, so sample drops to a BPF ring buffer.",
+          "id": "stage-7-pitfalls-observability",
+          "title": "XDP Operational Pitfalls: tcpdump Blindness & MTU/Tail-Calls",
+          "eyebrow": "Stage 7 • Operations",
+          "explanation": "tcpdump misses XDP_DROP packets, so sample drops to a BPF ring buffer."
+        }
+      ],
+      "finalSummary": "eBPF and XDP bring safe, programmable wire-speed packet processing directly to the Linux NIC driver.",
+      "summary": "eBPF/XDP runs safe, verified code inside the network driver to filter or forward packets before the OS stack even touches them.",
+      "keyTakeaway": "When millions of packets per second overwhelm Linux's network stack, attach XDP at the NIC driver with Per-CPU maps so bad traffic is dropped before sk_buff allocation."
+    },
+    "intermediate": {
+      "byteSummary": "eBPF compiles bounded, Verifier-proven bytecode to native machine code inside the Linux kernel. Attached at the NIC driver RX ring via XDP, programs inspect raw DMA frames before sk_buff allocation, using Per-CPU BPF maps and LPM tries to drop, hairpin-forward (XDP_TX), or redirect (AF_XDP) 20M+ PPS per core.",
+      "spark": {
+        "summary": "Verifier-proven eBPF bytecode hooked at the NIC driver via XDP delivers 20M+ PPS filtering and L4 routing without sk_buff overhead.",
+        "keyTakeaway": "When packet rates exceed 1–2M PPS per core, attach Native XDP with Per-CPU BPF maps and ringbuf drop sampling so traffic is filtered at wire speed without cross-core lock contention."
+      },
+      "learningJourney": [
+        {
+          "stageId": "stage-1-skbuff-bottleneck",
+          "summary": "sk_buff slab allocation and nf_conntrack spinlocks cap normal stacks.",
+          "id": "stage-1-skbuff-bottleneck",
+          "title": "Why the Kernel TCP/IP Stack Stalls Above 1–2M PPS",
+          "eyebrow": "Stage 1 • Foundation",
+          "explanation": "sk_buff slab allocation and nf_conntrack spinlocks cap normal stacks."
+        },
+        {
+          "stageId": "stage-2-verifier-jit",
+          "summary": "Static DAG bounds/termination proof and native JIT compilation.",
+          "id": "stage-2-verifier-jit",
+          "title": "The eBPF Verifier, Bounded Loops, and Native JIT",
+          "eyebrow": "Stage 2 • Safety Model",
+          "explanation": "Static DAG bounds/termination proof and native JIT compilation."
+        },
+        {
+          "stageId": "stage-3-xdp-verdicts-modes",
+          "summary": "XDP_DROP/TX/REDIRECT/PASS verdicts and Native vs Generic modes.",
+          "id": "stage-3-xdp-verdicts-modes",
+          "title": "XDP Verdicts (`DROP`, `TX`, `REDIRECT`, `PASS`) & Attach Modes",
+          "eyebrow": "Stage 3 • XDP Mechanics",
+          "explanation": "XDP_DROP/TX/REDIRECT/PASS verdicts and Native vs Generic modes."
+        },
+        {
+          "stageId": "stage-4-bpf-maps-percpu",
+          "summary": "PERCPU_HASH and LPM_TRIE eliminate cross-core lock contention.",
+          "id": "stage-4-bpf-maps-percpu",
+          "title": "Lock-Free State with Per-CPU BPF Maps & Ring Buffers",
+          "eyebrow": "Stage 4 • Shared State",
+          "explanation": "PERCPU_HASH and LPM_TRIE eliminate cross-core lock contention."
+        },
+        {
+          "stageId": "stage-5-implementation",
+          "summary": "Python control-plane loader with bounded retries, CIDR validation, and Per-CPU counter aggregation.",
+          "id": "stage-5-implementation",
+          "title": "Safe Python XDP Control-Plane Loader & Per-CPU Aggregator",
+          "eyebrow": "Stage 5 • Implementation",
+          "explanation": "Python control-plane loader with bounded retries, CIDR validation, and Per-CPU counter aggregation."
+        },
+        {
+          "stageId": "stage-6-af-xdp-cilium",
+          "summary": "Cilium O(1) K8s dataplane and AF_XDP zero-copy UMEM sockets.",
+          "id": "stage-6-af-xdp-cilium",
+          "title": "AF_XDP Zero-Copy Sockets & Cilium Kubernetes Dataplanes",
+          "eyebrow": "Stage 6 • Ecosystem",
+          "explanation": "Cilium O(1) K8s dataplane and AF_XDP zero-copy UMEM sockets."
+        },
+        {
+          "stageId": "stage-7-pitfalls-observability",
+          "summary": "BPF ringbuf drop sampling, multi-buffer MTU, and tail calls.",
+          "id": "stage-7-pitfalls-observability",
+          "title": "XDP Operational Pitfalls: tcpdump Blindness & MTU/Tail-Calls",
+          "eyebrow": "Stage 7 • Operations",
+          "explanation": "BPF ringbuf drop sampling, multi-buffer MTU, and tail calls."
+        }
+      ],
+      "finalSummary": "eBPF/XDP combines kernel-verified safety with driver-level zero-allocation speed for DDoS defense and L4 load balancing.",
+      "summary": "Verifier-proven eBPF bytecode hooked at the NIC driver via XDP delivers 20M+ PPS filtering and L4 routing without sk_buff overhead.",
+      "keyTakeaway": "When packet rates exceed 1–2M PPS per core, attach Native XDP with Per-CPU BPF maps and ringbuf drop sampling so traffic is filtered at wire speed without cross-core lock contention."
+    },
+    "advanced": {
+      "byteSummary": "Operating within a 6.72 ns/packet budget at 100G line rate (67.2 ns at 10G), XDP executes Verifier-proven, JIT-compiled eBPF bytecode directly on NIC DMA RX rings prior to sk_buff slab allocation and Netfilter hooks. Production architectures pair Native XDP with Per-CPU maps, LPM CIDR tries, prog-array tail calls, AF_XDP UMEM rings, and ringbuf drop sampling.",
+      "spark": {
+        "summary": "Line-rate kernel dataplanes: static Verifier bounds proofs, pre-sk_buff XDP verdicts, Per-CPU/LPM maps, tail calls, and ringbuf telemetry.",
+        "keyTakeaway": "When operating at 10G–100G line rate, verify Native (xdpdrv) attach mode, eliminate cross-core atomics via PERCPU maps, and sample XDP_DROP events to ringbuf so wire-speed filtering remains observable."
+      },
+      "learningJourney": [
+        {
+          "stageId": "stage-1-skbuff-bottleneck",
+          "summary": "6.72 ns 100G budget (67.2 ns at 10G) vs sk_buff slab and nf_conntrack contention.",
+          "id": "stage-1-skbuff-bottleneck",
+          "title": "Why the Kernel TCP/IP Stack Stalls Above 1–2M PPS",
+          "eyebrow": "Stage 1 • Foundation",
+          "explanation": "6.72 ns 100G budget (67.2 ns at 10G) vs sk_buff slab and nf_conntrack contention."
+        },
+        {
+          "stageId": "stage-2-verifier-jit",
+          "summary": "DAG pointer provenance, bounded loops, 512B stack, and native JIT.",
+          "id": "stage-2-verifier-jit",
+          "title": "The eBPF Verifier, Bounded Loops, and Native JIT",
+          "eyebrow": "Stage 2 • Safety Model",
+          "explanation": "DAG pointer provenance, bounded loops, 512B stack, and native JIT."
+        },
+        {
+          "stageId": "stage-3-xdp-verdicts-modes",
+          "summary": "XDP_DROP/TX/REDIRECT verdicts and Native vs Generic mode semantics.",
+          "id": "stage-3-xdp-verdicts-modes",
+          "title": "XDP Verdicts (`DROP`, `TX`, `REDIRECT`, `PASS`) & Attach Modes",
+          "eyebrow": "Stage 3 • XDP Mechanics",
+          "explanation": "XDP_DROP/TX/REDIRECT verdicts and Native vs Generic mode semantics."
+        },
+        {
+          "stageId": "stage-4-bpf-maps-percpu",
+          "summary": "Lock-free PERCPU_HASH and O(prefix_len) LPM_TRIE CIDR lookups.",
+          "id": "stage-4-bpf-maps-percpu",
+          "title": "Lock-Free State with Per-CPU BPF Maps & Ring Buffers",
+          "eyebrow": "Stage 4 • Shared State",
+          "explanation": "Lock-free PERCPU_HASH and O(prefix_len) LPM_TRIE CIDR lookups."
+        },
+        {
+          "stageId": "stage-5-implementation",
+          "summary": "Bounded Python control-plane map updater with jittered retries and atomic link pinning.",
+          "id": "stage-5-implementation",
+          "title": "Safe Python XDP Control-Plane Loader & Per-CPU Aggregator",
+          "eyebrow": "Stage 5 • Implementation",
+          "explanation": "Bounded Python control-plane map updater with jittered retries and atomic link pinning."
+        },
+        {
+          "stageId": "stage-6-af-xdp-cilium",
+          "summary": "Cilium O(1) service routing, CO-RE BTF, and AF_XDP UMEM rings.",
+          "id": "stage-6-af-xdp-cilium",
+          "title": "AF_XDP Zero-Copy Sockets & Cilium Kubernetes Dataplanes",
+          "eyebrow": "Stage 6 • Ecosystem",
+          "explanation": "Cilium O(1) service routing, CO-RE BTF, and AF_XDP UMEM rings."
+        },
+        {
+          "stageId": "stage-7-pitfalls-observability",
+          "summary": "Ringbuf drop sampling, XDP frags for jumbo MTU, and 33-hop tail calls.",
+          "id": "stage-7-pitfalls-observability",
+          "title": "XDP Operational Pitfalls: tcpdump Blindness & MTU/Tail-Calls",
+          "eyebrow": "Stage 7 • Operations",
+          "explanation": "Ringbuf drop sampling, XDP frags for jumbo MTU, and 33-hop tail calls."
+        }
+      ],
+      "finalSummary": "Mastering Verifier constraints, Per-CPU maps, and Native XDP enables resilient, observable 20M+ PPS Linux networking.",
+      "summary": "Line-rate kernel dataplanes: static Verifier bounds proofs, pre-sk_buff XDP verdicts, Per-CPU/LPM maps, tail calls, and ringbuf telemetry.",
+      "keyTakeaway": "When operating at 10G–100G line rate, verify Native (xdpdrv) attach mode, eliminate cross-core atomics via PERCPU maps, and sample XDP_DROP events to ringbuf so wire-speed filtering remains observable."
+    }
+  },
+  "pedagogicalFramework": "PRIME",
+  "prerequisites": [
+    {
+      "title": "PRIME Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for eBPF & XDP In-Kernel Packet Processing before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ],
+  "simulation": {
+    "title": "eBPF & XDP In-Kernel Packet Processing — Interactive Walkthrough",
+    "nodes": [
+      {
+        "id": "nic_rx",
+        "label": "NIC RX Ring",
+        "role": "DMA Frame Ingress"
+      },
+      {
+        "id": "xdp_hook",
+        "label": "XDP Driver Hook",
+        "role": "Verifier-Proven eBPF"
+      },
+      {
+        "id": "bpf_maps",
+        "label": "Per-CPU & LPM Maps",
+        "role": "Lock-Free State"
+      },
+      {
+        "id": "kernel_stack",
+        "label": "Kernel Stack / Socket",
+        "role": "XDP_PASS / AF_XDP"
+      }
+    ],
+    "edges": [
+      {
+        "from": "nic_rx",
+        "to": "xdp_hook",
+        "label": "raw xdp_md frame"
+      },
+      {
+        "from": "xdp_hook",
+        "to": "bpf_maps",
+        "label": "O(1) lookup & per-CPU count"
+      },
+      {
+        "from": "xdp_hook",
+        "to": "kernel_stack",
+        "label": "XDP_PASS clean traffic"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "DMA Frame Arrives at NIC RX Ring",
+        "actionLabel": "raw xdp_md frame",
+        "status": "healthy",
+        "activeNodeIds": [
+          "nic_rx",
+          "xdp_hook"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "phase": "rx_ring_ingress",
+          "pps_per_core_m": 22,
+          "sk_buff_allocated": false
+        },
+        "explanation": "The NIC DMAs incoming 64-byte frames into the driver RX ring and invokes the Native XDP hook before sk_buff allocation."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Lock-Free LPM Trie & Per-CPU Map Lookup",
+        "actionLabel": "O(1) lookup & per-CPU count",
+        "status": "healthy",
+        "activeNodeIds": [
+          "xdp_hook",
+          "bpf_maps"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "phase": "map_lookup",
+          "budget_ns": 67.2,
+          "lock_contention": "none"
+        },
+        "explanation": "The JIT-compiled eBPF program checks packet bounds, queries the LPM_TRIE CIDR blocklist, and increments a core-local PERCPU_ARRAY counter."
+      },
+      {
+        "stepNumber": 3,
+        "title": "20M PPS Flood Shed via XDP_DROP + Ringbuf Sample",
+        "actionLabel": "XDP_DROP + ringbuf",
+        "status": "warning",
+        "activeNodeIds": [
+          "xdp_hook",
+          "bpf_maps"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "phase": "ddos_shedding",
+          "verdict": "XDP_DROP",
+          "ringbuf_sample": "1_in_10000"
+        },
+        "explanation": "Matching flood frames return XDP_DROP to recycle the DMA page immediately, while 1-in-10,000 drops are sampled to BPF_MAP_TYPE_RINGBUF."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Clean Traffic Passes to Kernel Stack",
+        "actionLabel": "XDP_PASS clean traffic",
+        "status": "healthy",
+        "activeNodeIds": [
+          "xdp_hook",
+          "kernel_stack"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "xdp_pass",
+          "verdict": "XDP_PASS",
+          "errors": 0
+        },
+        "explanation": "Legitimate packets return XDP_PASS and proceed up into sk_buff allocation and standard Linux user-space sockets."
+      }
+    ]
+  }
+}

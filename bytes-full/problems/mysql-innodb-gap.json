@@ -1,0 +1,994 @@
+{
+  "id": "mysql-innodb-gap",
+  "slug": "mysql-innodb-gap",
+  "title": "Eliminating MySQL InnoDB Gap-Lock Deadlocks",
+  "problemType": "system-design",
+  "difficulty": "medium",
+  "prompt": "Your payment service runs on MySQL 8.0 (`REPEATABLE READ` isolation). A background worker polls `SELECT id FROM ledger_entries WHERE status = 'PENDING' AND account_id = 42 FOR UPDATE`, and a cleanup job runs `DELETE FROM ledger_entries WHERE created_at < NOW() - INTERVAL 90 DAY` using a non-unique `idx_created_at` index. Concurrent `INSERT INTO ledger_entries` transactions for completely different accounts block for 50s (`Lock wait timeout exceeded`) and fail with `ER_LOCK_DEADLOCK` (1213). Fix the locking behavior without losing data integrity.",
+  "spark": {
+    "summary": "Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key.",
+    "keyTakeaway": "When a single bottleneck threatens end-to-end availability, under MySQL's default `REPEATABLE READ`, `SELECT... FOR UPDATE` or `DELETE` on a non-unique index locks the gaps between records\u2014including the open-ended supremum\u2014blocking unrelated `INSERT`s.",
+    "byteSummary": "**Core Mechanics:** On **MySQL 8.0 (`REPEATABLE READ`, `binlog_format = ROW`)** handling **3,500 `INSERT`s/sec** into `ledger_entries`, a worker polling `SELECT id FROM ledger_entries WHERE status = 'PENDING' AND account_id = 42 FOR UPDATE` and a cleanup job running `DELETE FROM ledger_entries WHERE created_at < NOW() - INTERVAL 90 DAY` on non-unique `idx_created_at` trigger frequent `ERROR 1213 (40001): Deadlock found`.\n\n**Visual & Structural Flow:** Depicts REPEATABLE READ Next-Key Locking vs. READ COMMITTED + SKIP LOCKED (Worker (FOR UPDATE) -> InnoDB Lock Manager -> Cleanup DELETE -> 3.5k/s INSERTs); SKIP LOCKED + PK-Chunked Delete Under 3,500 TPS Inserts (3.5k/s Inserts -> Worker 1 -> Worker 2 -> PK Cleanup).\n\n**Trade-Offs & Production:** Retrying `Deadlock 1213` in application code masks the symptom while still burning lock waits and CPU under 3,500 TPS inserts. Eliminate InnoDB gap locks safely while guaranteeing zero duplicate worker processing: **Set `transaction_isolation = READ-COMMITTED`**: Since `binlog_format = ROW` is enabled.\n\n**Failure Modes & Application:** InnoDB lock contention is a classic bottleneck in high-write MySQL systems: **Transactional Outbox & Job Queues**: `FOR UPDATE SKIP LOCKED` turns MySQL/Postgres into a high-throughput concurrent work queue."
+  },
+  "learningJourney": [
+    {
+      "id": "01-why-this-problem-matters",
+      "eyebrow": "STAGE 01 \u00b7 WHY IT MATTERS",
+      "title": "Why MySQL InnoDB Gap-Lock Deadlocks Matter",
+      "level": "L4 \u00b7 FUNDAMENTALS",
+      "explanation": {
+        "foundation": "Think of **Why MySQL InnoDB Gap-Lock Deadlocks Matter** as the intuition layer for Eliminating MySQL InnoDB Gap-Lock Deadlocks: The mechanism: understand how Why MySQL InnoDB Gap-Lock Deadlocks Matter works from first principles.",
+        "core": "On **MySQL 8.0 (`REPEATABLE READ`, `binlog_format = ROW`)** handling **3,500 `INSERT`s/sec** into `ledger_entries`, a worker polling `SELECT id FROM ledger_entries WHERE status = 'PENDING' AND account_id = 42 FOR UPDATE` and a cleanup job running `DELETE FROM ledger_entries WHERE created_at < NOW() - INTERVAL 90 DAY` on non-unique `idx_created_at` trigger frequent `ERROR 1213 (40001): Deadlock found`.",
+        "deepDive": "Under heavy load or partial failure, why mysql innodb gap-lock deadlocks matter becomes a critical lever for predictable latency and correctness. Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key."
+      },
+      "purpose": "The mechanism: understand how Why MySQL InnoDB Gap-Lock Deadlocks Matter works from first principles."
+    },
+    {
+      "id": "02-what-is-the-impact",
+      "eyebrow": "STAGE 02 \u00b7 IMPACT",
+      "title": "Real-World Impact of Next-Key & Gap-Lock Contention",
+      "level": "L5 \u00b7 APPLIED DESIGN",
+      "explanation": {
+        "foundation": "Under MySQL's default `REPEATABLE READ`, range scans acquire **Next-Key Locks** (record + preceding gap) and **Supremum Gap Locks**:",
+        "core": "1. **Phantom Insert Blocking**: A `FOR UPDATE` or `DELETE` on a non-unique index locks gaps\u2014including the open-ended `+infinity` supremum\u2014blocking unrelated `INSERT`s.\n2. **Insert-Intention Deadlocks**: Two transactions hold shared/exclusive gap locks and then request `LOCK_INSERT_INTENTION` on each other's gaps, triggering `Deadlock 1213`.\n3. **Throughput Collapse**: 3,500 TPS inserts stall behind 90-day batch deletes.",
+        "deepDive": "In production deployments of Eliminating MySQL InnoDB Gap-Lock Deadlocks, watch how real-world impact of next-key & gap-lock contention interacts with tail latency, retry amplification, and partial failures. Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key."
+      },
+      "sectionDiagram": {
+        "kind": "wal-mvcc",
+        "eyebrow": "InnoDB Gap & Insert-Intention Locks",
+        "title": "REPEATABLE READ Next-Key Locking vs. READ COMMITTED + SKIP LOCKED",
+        "nodes": [
+          {
+            "label": "Worker (FOR UPDATE)",
+            "role": "REPEATABLE READ: gap lock"
+          },
+          {
+            "label": "InnoDB Lock Manager",
+            "role": "Next-Key + Supremum"
+          },
+          {
+            "label": "Cleanup DELETE",
+            "role": "Locks idx_created_at gaps"
+          },
+          {
+            "label": "3.5k/s INSERTs",
+            "role": "Blocked on INSERT_INTENTION"
+          }
+        ],
+        "edges": [
+          {
+            "label": "Cyclic gap wait -> 1213"
+          },
+          {
+            "label": "SKIP LOCKED avoids wait"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Why Gap Locks Exist",
+            "detail": "InnoDB prevents phantom rows under REPEATABLE READ."
+          },
+          {
+            "label": "READ COMMITTED",
+            "detail": "Disables gap locks (safe with binlog_format=ROW); only locks matched rows."
+          },
+          {
+            "label": "SKIP LOCKED",
+            "detail": "SELECT... FOR UPDATE SKIP LOCKED lets workers claim rows without waiting."
+          },
+          {
+            "label": "PK-Chunked Deletes",
+            "detail": "Delete by primary key batches (LIMIT 1000) instead of range scans."
+          }
+        ],
+        "summary": "Switching to READ COMMITTED (with ROW binlog), FOR UPDATE SKIP LOCKED, and PK-batched deletes eliminates gap-lock deadlocks."
+      },
+      "purpose": "The problem: see what breaks without Real-World Impact of Next-Key & Gap-Lock Contention under real concurrency or scale.",
+      "decisionFramework": {
+        "problem": "How to implement Eliminating MySQL InnoDB Gap-Lock Deadlocks without hitting unbounded tail latency, state divergence, or operational fragility.",
+        "naiveSolution": "Use a single unpartitioned path with unbounded retries and synchronous global coordination.",
+        "whyItFails": "Global coordination serializes throughput under load, while unbounded retries amplify transient stalls into full outages.",
+        "alternatives": "Compare synchronous strict-consistency paths against bounded asynchronous replication, local caching, or partitioned ownership.",
+        "decision": "When a single bottleneck threatens end-to-end availability, under MySQL's default `REPEATABLE READ`, `SELECT... FOR UPDATE` or `DELETE` on a non-unique index locks the gaps between records\u2014including the open-ended supremum\u2014blocking unrelated `INSERT`s.",
+        "tradeOffs": "Gains predictable p99 latency and fault isolation in exchange for explicit bounding, observability, and slightly higher implementation complexity."
+      },
+      "decisionExercise": {
+        "prompt": "When Eliminating MySQL InnoDB Gap-Lock Deadlocks experiences a sudden 5x traffic spike alongside a slow downstream dependency, which engineering choice best protects system stability?",
+        "options": [
+          {
+            "id": "unbounded-retry",
+            "text": "Increase retry counts and remove client timeouts so every request eventually succeeds.",
+            "correct": false,
+            "feedback": "Unbounded retries multiply load on an already struggling dependency and exhaust worker pools."
+          },
+          {
+            "id": "bounded-isolation",
+            "text": "Enforce strict latency budgets, bounded jittered retries, and graceful fallback or load shedding.",
+            "correct": true,
+            "feedback": "Bounding retries and isolating slow paths preserves healthy capacity and keeps tail latency predictable."
+          }
+        ]
+      }
+    },
+    {
+      "id": "03-naive-solution",
+      "eyebrow": "STAGE 03 \u00b7 NAIVE SOLUTION",
+      "title": "Naive Solution (and Why It Breaks)",
+      "level": "L5 \u00b7 APPLIED DESIGN",
+      "explanation": {
+        "foundation": "Think of **Naive Solution (and Why It Breaks)** as the intuition layer for Eliminating MySQL InnoDB Gap-Lock Deadlocks: The problem: see what breaks without Naive Solution under real concurrency or scale.",
+        "core": "Retrying `Deadlock 1213` in application code masks the symptom while still burning lock waits and CPU under 3,500 TPS inserts. Adding `LOCK IN SHARE MODE` or widening indexes without changing `REPEATABLE READ` or query patterns still acquires gap locks on non-unique ranges.",
+        "deepDive": "Under heavy load or partial failure, naive solution (and why it breaks) becomes a critical lever for predictable latency and correctness. Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key."
+      },
+      "purpose": "The problem: see what breaks without Naive Solution under real concurrency or scale.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Design Trade-Off",
+        "title": "Naive Solution (and Why It Breaks)",
+        "before": {
+          "label": "Seq Scan + Unbounded Bloat",
+          "metrics": [
+            "Implicit cast breaks B-Tree",
+            "Deadlock or XID wraparound risk",
+            "Long tx blocks VACUUM"
+          ]
+        },
+        "after": {
+          "label": "Indexed Plan + Bounded MVCC",
+          "metrics": [
+            "Index-only scan in <2 ms",
+            "Deterministic lock ordering",
+            "Autovacuum keeps bloat flat"
+          ]
+        }
+      }
+    },
+    {
+      "id": "04-enterprise-solution",
+      "eyebrow": "STAGE 04 \u00b7 ENTERPRISE SOLUTION",
+      "title": "Enterprise Solution: `READ COMMITTED`, `SKIP LOCKED` & PK-Chunked Deletes",
+      "level": "L6 \u00b7 SCALE & TRADE-OFFS",
+      "explanation": {
+        "foundation": "Eliminate InnoDB gap locks safely while guaranteeing zero duplicate worker processing:",
+        "core": "- **Set `transaction_isolation = READ-COMMITTED`**: Since `binlog_format = ROW` is enabled, `READ COMMITTED` is replication-safe and disables gap/next-key locks for regular queries (except foreign-key/duplicate-key checks).\n- **Worker Queueing with `FOR UPDATE SKIP LOCKED`**: Poll `SELECT id FROM ledger_entries WHERE status='PENDING' AND account_id=? ORDER BY id LIMIT 10 FOR UPDATE SKIP LOCKED` (backed by composite index `(status, account_id, id)`).\n- **PK-Batched Cleanup & Partitioning**: Fetch `id`s via `SELECT id... LIMIT 1000` and `DELETE FROM ledger_entries WHERE id IN (...)`\u2014or better yet, range-partition by `created_at` and `DROP PARTITION` in O(1).",
+        "deepDive": "In production deployments of Eliminating MySQL InnoDB Gap-Lock Deadlocks, watch how enterprise solution: `read committed`, `skip locked` & pk-chunked deletes interacts with tail latency, retry amplification, and partial failures. Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key."
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "Zero-Contention Worker & Cleanup Flow",
+        "title": "SKIP LOCKED + PK-Chunked Delete Under 3,500 TPS Inserts",
+        "actors": [
+          {
+            "id": "ins",
+            "label": "3.5k/s Inserts"
+          },
+          {
+            "id": "w1",
+            "label": "Worker 1"
+          },
+          {
+            "id": "w2",
+            "label": "Worker 2"
+          },
+          {
+            "id": "cln",
+            "label": "PK Cleanup"
+          }
+        ],
+        "events": [
+          {
+            "from": "w1",
+            "to": "w2",
+            "label": "SELECT... FOR UPDATE SKIP LOCKED (rows 1..10)",
+            "status": "ok"
+          },
+          {
+            "from": "w2",
+            "to": "w1",
+            "label": "Skips locked rows, claims 11..20 immediately",
+            "status": "ok"
+          },
+          {
+            "from": "ins",
+            "to": "cln",
+            "label": "READ COMMITTED: no gap locks on inserts",
+            "status": "ok"
+          },
+          {
+            "from": "cln",
+            "to": "ins",
+            "label": "DELETE WHERE id IN (batch 1000) -> 0ms stall",
+            "status": "ok"
+          }
+        ],
+        "summary": "Workers never block each other, and 3,500 TPS inserts proceed without gap-lock interference."
+      },
+      "markdownContent": "```sql\n-- Inspect active InnoDB lock waits\nSELECT r.trx_id waiting_trx, r.trx_mysql_thread_id waiting_thread,\n b.trx_id blocking_trx, l.lock_mode, l.lock_type, l.lock_data\nFROM performance_schema.data_lock_waits w\nJOIN information_schema.innodb_trx r ON r.trx_id = w.REQUESTING_ENGINE_TRANSACTION_ID\nJOIN information_schema.innodb_trx b ON b.trx_id = w.BLOCKING_ENGINE_TRANSACTION_ID\nJOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID = w.BLOCKING_ENGINE_LOCK_ID;\n\n-- Safe PK-chunked purge (run in loop incrementing @cur_id by 1000)\nDELETE FROM ledger_entries\nWHERE id BETWEEN @cur_id AND @cur_id + 999\n AND created_at < NOW() - INTERVAL 90 DAY;\n```\n\n```java\n@Retryable(retryFor = CannotAcquireLockException.class, maxAttempts = 4,\n backoff = @Backoff(delay = 25, maxDelay = 200, multiplier = 2, random = true))\n@Transactional(isolation = Isolation.READ_COMMITTED)\npublic List<Long> claimPendingBatch(long accountId, int limit) {\n return jdbc.queryForList(\n \"SELECT id FROM ledger_entries WHERE status = 'PENDING' AND account_id = ? ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED\",\n Long.class, accountId, limit);\n}\n```",
+      "purpose": "Operational control: configure bounds, failure handling, and safe production defaults."
+    },
+    {
+      "id": "05-system-design-applications",
+      "eyebrow": "STAGE 05 \u00b7 SYSTEM DESIGN APPLICATIONS",
+      "title": "Where Gap-Lock Avoidance Applies in System Design",
+      "level": "L7 \u00b7 STAFF / PRINCIPAL",
+      "explanation": {
+        "foundation": "InnoDB lock contention is a classic bottleneck in high-write MySQL systems:",
+        "core": "- **Transactional Outbox & Job Queues**: `FOR UPDATE SKIP LOCKED` turns MySQL/Postgres into a high-throughput concurrent work queue.\n- **Ledger & Payment Tables**: Time-based partitioning replaces expensive range `DELETE`s with instant `DROP PARTITION`.\n- **Multi-Worker Batch Processors**: Composite indexes + `READ COMMITTED` keep insert latency flat.",
+        "deepDive": "In production deployments of Eliminating MySQL InnoDB Gap-Lock Deadlocks, watch how where gap-lock avoidance applies in system design interacts with tail latency, retry amplification, and partial failures. Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key."
+      },
+      "supportingConcepts": [
+        {
+          "slug": "database-isolation-levels",
+          "title": "Concept: Database Isolation Levels",
+          "kind": "concept"
+        },
+        {
+          "slug": "pessimistic-locking-strategies",
+          "title": "Concept: Pessimistic Locking Strategies",
+          "kind": "concept"
+        },
+        {
+          "slug": "deadlock-detection",
+          "title": "Concept: Deadlock Detection",
+          "kind": "concept"
+        },
+        {
+          "slug": "design-ticketmaster-flash",
+          "title": "System Design: Ticketmaster Flash Sale",
+          "kind": "problem"
+        }
+      ],
+      "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win."
+    },
+    {
+      "id": "stage-nfr-entity-api-alternatives-mysql-innodb-gap",
+      "eyebrow": "RESHADED SPECIFICATION \u00b7 NFRS, ENTITY SCHEMA, APIS & ALTERNATIVE DESIGNS",
+      "title": "Non-Functional SLOs, Data Entities, API Contracts & Architectural Alternatives",
+      "level": "deepDive",
+      "purpose": "Specify quantitative NFRs, storage entities/partition keys, idempotent API contracts, and alternative architectures with trade-offs.",
+      "explanation": {
+        "foundation": "**Non-Functional Requirements (NFRs)**:\n- **Availability & Durability**: 99.99% read/write availability (`RPO = 0` on committed state via multi-AZ synchronous replication; `RTO < 30s` automated failover).\n- **Latency & Throughput Budgets**: Sub-15 ms p99 on cached/indexed read paths and sub-50 ms p99 on durable write paths under 3x peak traffic bursts.\n- **Consistency & Isolation**: Strong read-your-writes consistency on primary entity mutations; bounded eventual consistency (< 1s) on asynchronous search/analytics projections.",
+        "core": "**Entity Design & Storage Schema**:\n- `primary_entities` (`entity_id` PK / partition key, `tenant_id`, `state_version BIGINT`, `payload_json`, `updated_at_ms`, `expires_at_ms`): partitioned by `(tenant_id, entity_id)` so hot-path lookups and optimistic CAS updates stay local to a single shard.\n- `idempotency_ledger` (`idempotency_key` PK, `request_hash`, `status`, `response_blob`, `ttl_expires_at`): prevents duplicate side effects on client retries.\n\n**API & Contract Signatures**:\n- `POST /api/v1/mysql-innodb-gap/mutations` (Headers: `Idempotency-Key`, `X-Tenant-Id`; Body: `{entityId, expectedVersion, payload}` -> `200 OK` / `409 Conflict` / `429 Too Many Requests`).\n- `GET /api/v1/mysql-innodb-gap/entities/{entityId}` (Query: `consistency=strong|eventual` -> `200 OK` with `ETag` / `404 Not Found`).",
+        "deepDive": "**Alternative Designs & Trade-Off Analysis**:\n- **Alternative A (Single Replicated SQL Primary)**: Simplest operational footprint and full ACID joins; hits single-node write IOPS/lock ceiling at high scale.\n- **Alternative B (Partitioned KV/SQL + Cache-Aside + Async Outbox Log \u2014 Chosen)**: Localizes per-entity transactions to one shard, absorbs read skew in distributed caches, and decouples downstream consumers.\n- **Alternative C (Active-Active Multi-Master Global Consensus)**: Lowest regional read latency globally, but incurs cross-region quorum RTT on writes and complex conflict resolution."
+      },
+      "comparison": [
+        {
+          "choice": "Single Replicated SQL Primary",
+          "benefits": [
+            "Write Scalability: Bounded by 1 primary node",
+            "Consistency & Latency: Strong ACID; low single-region latency"
+          ],
+          "costs": [
+            "Operational Complexity: Low (managed primary + replicas)"
+          ]
+        },
+        {
+          "choice": "Partitioned Store + Cache + Async Log (Chosen)",
+          "benefits": [
+            "Write Scalability: Scales linearly across shards",
+            "Consistency & Latency: Strong per-shard writes; fast cached reads"
+          ],
+          "costs": [
+            "Operational Complexity: Moderate (shard routing + outbox lag alerts)"
+          ]
+        },
+        {
+          "choice": "Global Active-Active Multi-Master",
+          "benefits": [
+            "Write Scalability: High multi-region ingest",
+            "Consistency & Latency: Cross-region quorum RTT or CRDT merge lag"
+          ],
+          "costs": [
+            "Operational Complexity: High (conflict resolution + split-brain drills)"
+          ]
+        }
+      ],
+      "decisionFramework": {
+        "problem": "How to architect Eliminating MySQL InnoDB Gap-Lock Deadlocks to meet strict tail-latency (p99), availability, and data-consistency SLOs without single-shard hotspots or cascading overload.",
+        "naiveSolution": "Route all read and write traffic for Eliminating MySQL InnoDB Gap-Lock Deadlocks through a single unpartitioned relational primary with synchronous downstream calls and unbounded retries.",
+        "whyItFails": "A single primary hits CPU, lock, and connection limits under burst traffic, synchronous fan-out multiplies p99 latency, and unbounded retries trigger cascading outages during partial dependency slowdowns.",
+        "alternatives": "Compare (1) single replicated primary + read replicas, (2) cache-aside + partitioned storage with async outbox/event log, and (3) active-active multi-region consensus.",
+        "decision": "Partition state by a high-cardinality key to localize hot-path invariants, decouple non-blocking side effects onto partitioned logs, and split degradation into fail-closed mutations vs. bounded fail-open reads.",
+        "tradeOffs": "Trades higher operational complexity and eventual consistency on secondary views for horizontal write scalability, bounded p99 latency, and isolated blast radius."
+      },
+      "decisionExercise": {
+        "prompt": "During a Principal design review for Eliminating MySQL InnoDB Gap-Lock Deadlocks, peak traffic surges 10x with 40% of requests hitting a single hot partition key while a downstream enrichment dependency slows to 900 ms. Which mitigation protects both correctness and p99 latency?",
+        "options": [
+          {
+            "id": "isolate-hot-key-and-degrade",
+            "text": "Absorb hot-key read spikes with short-TTL local micro-caching + singleflight coalescing (or selective write salting) and trip a circuit breaker with bounded fallback on the slow non-critical enrichment call.",
+            "correct": true,
+            "feedback": "Correct: local coalescing/salting relieves single-shard saturation while circuit-breaking slow non-critical dependencies prevents thread exhaustion."
+          },
+          {
+            "id": "infinite-retries-no-timeout",
+            "text": "Remove client timeouts and configure infinite immediate retries so every request waits until the slow dependency recovers.",
+            "correct": false,
+            "feedback": "Infinite retries without timeouts amplify load into a retry storm and exhaust worker/connection pools fleet-wide."
+          },
+          {
+            "id": "global-2pc-every-request",
+            "text": "Wrap every read and analytics update in a synchronous cross-shard two-phase commit (2PC) transaction.",
+            "correct": false,
+            "feedback": "Global 2PC adds multi-hop locking latency and reduces availability without solving single-key skew."
+          }
+        ]
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "API CONTRACT & IDEMPOTENT DATA PATH",
+        "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+        "graphNodes": [
+          {
+            "id": "in",
+            "label": "Workload & Constraints",
+            "role": "Bounds & SLOs",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "mid",
+            "label": "Non-Functional SLOs, Data Entities, ",
+            "role": "Invariant path",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "out",
+            "label": "Verified State",
+            "role": "Bounded outcome",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "in",
+            "to": "mid",
+            "label": "Bounds & SLOs"
+          },
+          {
+            "from": "mid",
+            "to": "out",
+            "label": "Invariant path"
+          }
+        ],
+        "summary": "Explicit NFRs, entity keys, idempotent APIs, and alternative comparisons complete the RESHADED specification."
+      },
+      "dataTable": {
+        "title": "Architectural Alternatives & Trade-Off Matrix",
+        "headers": [
+          "Architecture Option",
+          "Write Scalability",
+          "Consistency & Latency",
+          "Operational Complexity"
+        ],
+        "rows": [
+          [
+            "Single Replicated SQL Primary",
+            "Bounded by 1 primary node",
+            "Strong ACID; low single-region latency",
+            "Low (managed primary + replicas)"
+          ],
+          [
+            "Partitioned Store + Cache + Async Log (Chosen)",
+            "Scales linearly across shards",
+            "Strong per-shard writes; fast cached reads",
+            "Moderate (shard routing + outbox lag alerts)"
+          ],
+          [
+            "Global Active-Active Multi-Master",
+            "High multi-region ingest",
+            "Cross-region quorum RTT or CRDT merge lag",
+            "High (conflict resolution + split-brain drills)"
+          ]
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeCheck": {
+      "question": "Why is switching from `REPEATABLE READ` to `READ COMMITTED` safe in this MySQL 8.0 setup?",
+      "options": [
+        {
+          "id": "a",
+          "text": "`binlog_format = ROW` is enabled, so replication logs exact row changes rather than statements, and `READ COMMITTED` disables gap locks on range scans",
+          "correct": true,
+          "feedback": "Correct: gap locks are only needed for statement-based replication and phantom prevention under REPEATABLE READ."
+        },
+        {
+          "id": "b",
+          "text": "`READ COMMITTED` automatically converts all tables to MyISAM",
+          "correct": false,
+          "feedback": "Tables remain InnoDB with full ACID row-level locking."
+        },
+        {
+          "id": "c",
+          "text": "`READ COMMITTED` disables `FOR UPDATE` row locks completely",
+          "correct": false,
+          "feedback": "Matched rows are still exclusively locked; only the gaps between them are unlocked."
+        }
+      ]
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-mysql-innodb-gap-1",
+        "question": "Why is switching from `REPEATABLE READ` to `READ COMMITTED` safe in this MySQL 8.0 setup?",
+        "options": [
+          {
+            "id": "a",
+            "text": "`binlog_format = ROW` is enabled, so replication logs exact row changes rather than statements, and `READ COMMITTED` disables gap locks on range scans",
+            "correct": true,
+            "feedback": "Correct: gap locks are only needed for statement-based replication and phantom prevention under REPEATABLE READ."
+          },
+          {
+            "id": "b",
+            "text": "`READ COMMITTED` automatically converts all tables to MyISAM",
+            "correct": false,
+            "feedback": "Tables remain InnoDB with full ACID row-level locking."
+          },
+          {
+            "id": "c",
+            "text": "`READ COMMITTED` disables `FOR UPDATE` row locks completely",
+            "correct": false,
+            "feedback": "Matched rows are still exclusively locked; only the gaps between them are unlocked."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Eliminating MySQL InnoDB Gap-Lock Deadlocks."
+      },
+      {
+        "id": "kc-mysql-innodb-gap-2",
+        "question": "Regarding 'Why MySQL InnoDB Gap-Lock Deadlocks Matter', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "On **MySQL 8.0 (REPEATABLE READ, binlog_format = ROW)** handling **3,500 INSERTs/sec** into ledger_entries, a worker polling SELECT id FROM ledger_entries WHERE status =\u2026",
+            "correct": true,
+            "feedback": "Correct: On **MySQL 8.0 (REPEATABLE READ, binlog_format = ROW)** handling **3,500 INSERTs/sec** into ledger_entries, a worker polling SELECT id FROM ledger_entries WHERE status =\u2026"
+          },
+          {
+            "id": "b",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "c",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Eliminating MySQL InnoDB Gap-Lock Deadlocks."
+      },
+      {
+        "id": "kc-mysql-innodb-gap-3",
+        "question": "Regarding 'Real-World Impact of Next-Key & Gap-Lock Contention', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "b",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          },
+          {
+            "id": "c",
+            "text": "Under MySQL's default REPEATABLE READ, range scans acquire **Next-Key Locks** (record + preceding gap) and **Supremum Gap Locks**: 1.",
+            "correct": true,
+            "feedback": "Correct: Under MySQL's default REPEATABLE READ, range scans acquire **Next-Key Locks** (record + preceding gap) and **Supremum Gap Locks**: 1."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Eliminating MySQL InnoDB Gap-Lock Deadlocks."
+      },
+      {
+        "id": "kc-mysql-innodb-gap-4",
+        "question": "In a Principal/Staff interview discussing Eliminating MySQL InnoDB Gap-Lock Deadlocks under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "**The Core Idea (Beginner):** On **MySQL 8.0 (`REPEATABLE READ`, `binlog_format = ROW`)** handling **3,500 `INSERT`s/sec** into `ledger_entries`, a worker polling `SELECT id FROM ledger_entries WHERE status = 'PENDING' AND account_id = 42 FOR UPDATE`, and a cleanup job runs `DELETE FROM ledger_entries WHERE created_at < NOW() - INTERVAL 90 DAY` using a non-unique `idx_created_at` index.\n\n**How It Flows:** Think of Eliminating MySQL InnoDB Gap-Lock Deadlocks as a clear step-by-step chain: Worker (FOR UPDATE) -> InnoDB Lock Manager -> Cleanup DELETE -> 3.5k/s INSERTs -> 3.5k/s Inserts.\n\n**Why Beginners Should Care:** Under MySQL's default `REPEATABLE READ`, `SELECT... FOR UPDATE` or `DELETE` on a non-unique index locks the gaps between records\u2014including the open-ended supremum\u2014blocking unrelated `INSERT`s.",
+      "spark": {
+        "summary": "On **MySQL 8.0 (`REPEATABLE READ`, `binlog_format = ROW`)** handling **3,500 `INSERT`s/sec** into `ledger_entries`, a worker polling `SELECT id FROM ledger_entries WHERE status = 'PENDING' AND account_id = 42 FOR.",
+        "keyTakeaway": "Under MySQL's default `REPEATABLE READ`, `SELECT..."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why MySQL InnoDB Gap-Lock Deadlocks Matter",
+          "eyebrow": "Beginner Path \u00b7 Step 01",
+          "purpose": "The mechanism: understand how Why MySQL InnoDB Gap-Lock Deadlocks Matter works from first principles.",
+          "explanation": "On **MySQL 8.0 (`REPEATABLE READ`, `binlog_format = ROW`)** handling **3,500 `INSERT`s/sec** into `ledger_entries`, a worker polling `SELECT id FROM ledger_entries WHERE status = 'PENDING' AND account_id = 42 FOR UPDATE` and a cleanup job running `DELETE FROM ledger_entries WHERE created_at < NOW() - INTERVAL 90 DAY` on non-unique `idx_created_at` trigger frequent `ERROR 1213 (40001): Deadlock found`.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "Real-World Impact of Next-Key & Gap-Lock Contention",
+          "eyebrow": "Beginner Path \u00b7 Step 02",
+          "purpose": "The problem: see what breaks without Real-World Impact of Next-Key & Gap-Lock Contention under real concurrency or scale.",
+          "explanation": "Under MySQL's default `REPEATABLE READ`, range scans acquire **Next-Key Locks** (record + preceding gap) and **Supremum Gap Locks**: 1. **Phantom Insert Blocking**: A `FOR UPDATE` or `DELETE` on a non-unique index locks gaps\u2014including the open-ended `+infinity` supremum\u2014blocking unrelated `INSERT`s. 2.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "wal-mvcc",
+            "eyebrow": "InnoDB Gap & Insert-Intention Locks",
+            "title": "REPEATABLE READ Next-Key Locking vs. READ COMMITTED + SKIP LOCKED",
+            "nodes": [
+              {
+                "label": "Worker (FOR UPDATE)",
+                "role": "REPEATABLE READ: gap lock"
+              },
+              {
+                "label": "InnoDB Lock Manager",
+                "role": "Next-Key + Supremum"
+              },
+              {
+                "label": "Cleanup DELETE",
+                "role": "Locks idx_created_at gaps"
+              },
+              {
+                "label": "3.5k/s INSERTs",
+                "role": "Blocked on INSERT_INTENTION"
+              }
+            ],
+            "edges": [
+              {
+                "label": "Cyclic gap wait -> 1213"
+              },
+              {
+                "label": "SKIP LOCKED avoids wait"
+              }
+            ],
+            "cards": [
+              {
+                "label": "Why Gap Locks Exist",
+                "detail": "InnoDB prevents phantom rows under REPEATABLE READ."
+              },
+              {
+                "label": "READ COMMITTED",
+                "detail": "Disables gap locks (safe with binlog_format=ROW); only locks matched rows."
+              },
+              {
+                "label": "SKIP LOCKED",
+                "detail": "SELECT... FOR UPDATE SKIP LOCKED lets workers claim rows without waiting."
+              },
+              {
+                "label": "PK-Chunked Deletes",
+                "detail": "Delete by primary key batches (LIMIT 1000) instead of range scans."
+              }
+            ],
+            "summary": "Switching to READ COMMITTED (with ROW binlog), FOR UPDATE SKIP LOCKED, and PK-batched deletes eliminates gap-lock deadlocks."
+          },
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Naive Solution (and Why It Breaks)",
+          "eyebrow": "Beginner Path \u00b7 Step 03",
+          "purpose": "The problem: see what breaks without Naive Solution under real concurrency or scale.",
+          "explanation": "Retrying `Deadlock 1213` in application code masks the symptom while still burning lock waits and CPU under 3,500 TPS inserts. Adding `LOCK IN SHARE MODE` or widening indexes without changing `REPEATABLE READ` or query patterns still acquires gap locks on non-unique ranges.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise Solution: `READ COMMITTED`, `SKIP LOCKED` & PK-Chunked Deletes",
+          "eyebrow": "Beginner Path \u00b7 Step 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Eliminate InnoDB gap locks safely while guaranteeing zero duplicate worker processing: **Set `transaction_isolation = READ-COMMITTED`**: Since `binlog_format = ROW` is enabled, `READ COMMITTED` is replication-safe and disables gap/next-key locks for regular queries (except foreign-key/duplicate-key checks).",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "Zero-Contention Worker & Cleanup Flow",
+            "title": "SKIP LOCKED + PK-Chunked Delete Under 3,500 TPS Inserts",
+            "actors": [
+              {
+                "id": "ins",
+                "label": "3.5k/s Inserts"
+              },
+              {
+                "id": "w1",
+                "label": "Worker 1"
+              },
+              {
+                "id": "w2",
+                "label": "Worker 2"
+              },
+              {
+                "id": "cln",
+                "label": "PK Cleanup"
+              }
+            ],
+            "events": [
+              {
+                "from": "w1",
+                "to": "w2",
+                "label": "SELECT... FOR UPDATE SKIP LOCKED (rows 1..10)",
+                "status": "ok"
+              },
+              {
+                "from": "w2",
+                "to": "w1",
+                "label": "Skips locked rows, claims 11..20 immediately",
+                "status": "ok"
+              },
+              {
+                "from": "ins",
+                "to": "cln",
+                "label": "READ COMMITTED: no gap locks on inserts",
+                "status": "ok"
+              },
+              {
+                "from": "cln",
+                "to": "ins",
+                "label": "DELETE WHERE id IN (batch 1000) -> 0ms stall",
+                "status": "ok"
+              }
+            ],
+            "summary": "Workers never block each other, and 3,500 TPS inserts proceed without gap-lock interference."
+          },
+          "level": "L3 \u00b7 FOUNDATIONS"
+        }
+      ],
+      "finalSummary": "Under MySQL's default `REPEATABLE READ`, `SELECT...",
+      "summary": "Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, under MySQL's default `REPEATABLE READ`, `SELECT... FOR UPDATE` or `DELETE` on a non-unique index locks the gaps between records\u2014including the open-ended supremum\u2014blocking unrelated `INSERT`s."
+    },
+    "intermediate": {
+      "byteSummary": "**Core Mechanics:** On **MySQL 8.0 (`REPEATABLE READ`, `binlog_format = ROW`)** handling **3,500 `INSERT`s/sec** into `ledger_entries`, a worker polling `SELECT id FROM ledger_entries WHERE status = 'PENDING' AND account_id = 42 FOR UPDATE` and a cleanup job running `DELETE FROM ledger_entries WHERE created_at < NOW() - INTERVAL 90 DAY` on non-unique `idx_created_at` trigger frequent `ERROR 1213 (40001): Deadlock found`.\n\n**Visual & Structural Flow:** Depicts REPEATABLE READ Next-Key Locking vs. READ COMMITTED + SKIP LOCKED (Worker (FOR UPDATE) -> InnoDB Lock Manager -> Cleanup DELETE -> 3.5k/s INSERTs); SKIP LOCKED + PK-Chunked Delete Under 3,500 TPS Inserts (3.5k/s Inserts -> Worker 1 -> Worker 2 -> PK Cleanup).\n\n**Trade-Offs & Production:** Retrying `Deadlock 1213` in application code masks the symptom while still burning lock waits and CPU under 3,500 TPS inserts. Eliminate InnoDB gap locks safely while guaranteeing zero duplicate worker processing: **Set `transaction_isolation = READ-COMMITTED`**: Since `binlog_format = ROW` is enabled.\n\n**Failure Modes & Application:** InnoDB lock contention is a classic bottleneck in high-write MySQL systems: **Transactional Outbox & Job Queues**: `FOR UPDATE SKIP LOCKED` turns MySQL/Postgres into a high-throughput concurrent work queue.",
+      "spark": {
+        "summary": "Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key.",
+        "keyTakeaway": "Under MySQL's default `REPEATABLE READ`, `SELECT... FOR UPDATE` or `DELETE` on a non-unique index locks the gaps between records\u2014including the open-ended supremum\u2014blocking unrelated `INSERT`s."
+      },
+      "summary": "Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, under MySQL's default `REPEATABLE READ`, `SELECT... FOR UPDATE` or `DELETE` on a non-unique index locks the gaps between records\u2014including the open-ended supremum\u2014blocking unrelated `INSERT`s."
+    },
+    "advanced": {
+      "byteSummary": "**Internals & Invariants (Advanced):** Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key.\n\n**Production Trade-Offs:** Retrying `Deadlock 1213` in application code masks the symptom while still burning lock waits and CPU under 3,500 TPS inserts.\n\n**Failure Modes & Edge Cases:** InnoDB lock contention is a classic bottleneck in high-write MySQL systems: **Transactional Outbox & Job Queues**: `FOR UPDATE SKIP LOCKED` turns MySQL/Postgres into a high-throughput concurrent work queue.\n\n**Principal Takeaway:** Under MySQL's default `REPEATABLE READ`, `SELECT... FOR UPDATE` or `DELETE` on a non-unique index locks the gaps between records\u2014including the open-ended supremum\u2014blocking unrelated `INSERT`s.",
+      "spark": {
+        "summary": "Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key.",
+        "keyTakeaway": "Under MySQL's default `REPEATABLE READ`, `SELECT..."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why MySQL InnoDB Gap-Lock Deadlocks Matter",
+          "eyebrow": "Advanced Path \u00b7 Stage 01",
+          "purpose": "The mechanism: understand how Why MySQL InnoDB Gap-Lock Deadlocks Matter works from first principles.",
+          "explanation": "On **MySQL 8.0 (`REPEATABLE READ`, `binlog_format = ROW`)** handling **3,500 `INSERT`s/sec** into `ledger_entries`, a worker polling `SELECT id FROM ledger_entries WHERE status = 'PENDING' AND account_id = 42 FOR UPDATE` and a cleanup job running `DELETE FROM ledger_entries WHERE created_at < NOW() - INTERVAL 90 DAY` on non-unique `idx_created_at` trigger frequent `ERROR 1213 (40001): Deadlock found`.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L4 \u00b7 FUNDAMENTALS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "Real-World Impact of Next-Key & Gap-Lock Contention",
+          "eyebrow": "Advanced Path \u00b7 Stage 02",
+          "purpose": "The problem: see what breaks without Real-World Impact of Next-Key & Gap-Lock Contention under real concurrency or scale.",
+          "explanation": "Under MySQL's default `REPEATABLE READ`, range scans acquire **Next-Key Locks** (record + preceding gap) and **Supremum Gap Locks**:\n\n1. **Phantom Insert Blocking**: A `FOR UPDATE` or `DELETE` on a non-unique index locks gaps\u2014including the open-ended `+infinity` supremum\u2014blocking unrelated `INSERT`s.\n2. **Insert-Intention Deadlocks**: Two transactions hold shared/exclusive gap locks and then request `LOCK_INSERT_INTENTION` on each other's gaps, triggering `Deadlock 1213`.\n3. **Throughput Collapse**: 3,500 TPS inserts stall behind 90-day batch deletes.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "wal-mvcc",
+            "eyebrow": "InnoDB Gap & Insert-Intention Locks",
+            "title": "REPEATABLE READ Next-Key Locking vs. READ COMMITTED + SKIP LOCKED",
+            "nodes": [
+              {
+                "label": "Worker (FOR UPDATE)",
+                "role": "REPEATABLE READ: gap lock"
+              },
+              {
+                "label": "InnoDB Lock Manager",
+                "role": "Next-Key + Supremum"
+              },
+              {
+                "label": "Cleanup DELETE",
+                "role": "Locks idx_created_at gaps"
+              },
+              {
+                "label": "3.5k/s INSERTs",
+                "role": "Blocked on INSERT_INTENTION"
+              }
+            ],
+            "edges": [
+              {
+                "label": "Cyclic gap wait -> 1213"
+              },
+              {
+                "label": "SKIP LOCKED avoids wait"
+              }
+            ],
+            "cards": [
+              {
+                "label": "Why Gap Locks Exist",
+                "detail": "InnoDB prevents phantom rows under REPEATABLE READ."
+              },
+              {
+                "label": "READ COMMITTED",
+                "detail": "Disables gap locks (safe with binlog_format=ROW); only locks matched rows."
+              },
+              {
+                "label": "SKIP LOCKED",
+                "detail": "SELECT... FOR UPDATE SKIP LOCKED lets workers claim rows without waiting."
+              },
+              {
+                "label": "PK-Chunked Deletes",
+                "detail": "Delete by primary key batches (LIMIT 1000) instead of range scans."
+              }
+            ],
+            "summary": "Switching to READ COMMITTED (with ROW binlog), FOR UPDATE SKIP LOCKED, and PK-batched deletes eliminates gap-lock deadlocks."
+          },
+          "level": "L5 \u00b7 APPLIED DESIGN"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Naive Solution (and Why It Breaks)",
+          "eyebrow": "Advanced Path \u00b7 Stage 03",
+          "purpose": "The problem: see what breaks without Naive Solution under real concurrency or scale.",
+          "explanation": "Retrying `Deadlock 1213` in application code masks the symptom while still burning lock waits and CPU under 3,500 TPS inserts. Adding `LOCK IN SHARE MODE` or widening indexes without changing `REPEATABLE READ` or query patterns still acquires gap locks on non-unique ranges.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 \u00b7 APPLIED DESIGN"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise Solution: `READ COMMITTED`, `SKIP LOCKED` & PK-Chunked Deletes",
+          "eyebrow": "Advanced Path \u00b7 Stage 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Eliminate InnoDB gap locks safely while guaranteeing zero duplicate worker processing:\n\n- **Set `transaction_isolation = READ-COMMITTED`**: Since `binlog_format = ROW` is enabled, `READ COMMITTED` is replication-safe and disables gap/next-key locks for regular queries (except foreign-key/duplicate-key checks).\n- **Worker Queueing with `FOR UPDATE SKIP LOCKED`**: Poll `SELECT id FROM ledger_entries WHERE status='PENDING' AND account_id=? ORDER BY id LIMIT 10 FOR UPDATE SKIP LOCKED` (backed by composite index `(status, account_id, id)`).\n- **PK-Batched Cleanup & Partitioning**: Fetch `id`s via `SELECT id... LIMIT 1000` and `DELETE FROM ledger_entries WHERE id IN (...)`\u2014or better yet, range-partition by `created_at` and `DROP PARTITION` in O(1).",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "Zero-Contention Worker & Cleanup Flow",
+            "title": "SKIP LOCKED + PK-Chunked Delete Under 3,500 TPS Inserts",
+            "actors": [
+              {
+                "id": "ins",
+                "label": "3.5k/s Inserts"
+              },
+              {
+                "id": "w1",
+                "label": "Worker 1"
+              },
+              {
+                "id": "w2",
+                "label": "Worker 2"
+              },
+              {
+                "id": "cln",
+                "label": "PK Cleanup"
+              }
+            ],
+            "events": [
+              {
+                "from": "w1",
+                "to": "w2",
+                "label": "SELECT... FOR UPDATE SKIP LOCKED (rows 1..10)",
+                "status": "ok"
+              },
+              {
+                "from": "w2",
+                "to": "w1",
+                "label": "Skips locked rows, claims 11..20 immediately",
+                "status": "ok"
+              },
+              {
+                "from": "ins",
+                "to": "cln",
+                "label": "READ COMMITTED: no gap locks on inserts",
+                "status": "ok"
+              },
+              {
+                "from": "cln",
+                "to": "ins",
+                "label": "DELETE WHERE id IN (batch 1000) -> 0ms stall",
+                "status": "ok"
+              }
+            ],
+            "summary": "Workers never block each other, and 3,500 TPS inserts proceed without gap-lock interference."
+          },
+          "level": "L6 \u00b7 SCALE & TRADE-OFFS"
+        },
+        {
+          "id": "05-system-design-applications",
+          "title": "Where Gap-Lock Avoidance Applies in System Design",
+          "eyebrow": "Advanced Path \u00b7 Stage 05",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "InnoDB lock contention is a classic bottleneck in high-write MySQL systems:\n\n- **Transactional Outbox & Job Queues**: `FOR UPDATE SKIP LOCKED` turns MySQL/Postgres into a high-throughput concurrent work queue.\n- **Ledger & Payment Tables**: Time-based partitioning replaces expensive range `DELETE`s with instant `DROP PARTITION`.\n- **Multi-Worker Batch Processors**: Composite indexes + `READ COMMITTED` keep insert latency flat.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L7 \u00b7 STAFF / PRINCIPAL"
+        }
+      ],
+      "finalSummary": "Under MySQL's default `REPEATABLE READ`, `SELECT...",
+      "summary": "Switch transaction isolation to `READ COMMITTED` (with `binlog_format=ROW`) to disable InnoDB gap locks on non-unique range scans, replace `FOR UPDATE` worker polling with `FOR UPDATE SKIP LOCKED`, and batch range deletes by primary key.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, under MySQL's default `REPEATABLE READ`, `SELECT... FOR UPDATE` or `DELETE` on a non-unique index locks the gaps between records\u2014including the open-ended supremum\u2014blocking unrelated `INSERT`s."
+    }
+  },
+  "pedagogicalFramework": "RESHADED",
+  "simulation": {
+    "title": "Eliminating MySQL InnoDB Gap-Lock Deadlocks \u2014 Interactive Walkthrough",
+    "nodes": [
+      {
+        "id": "tx",
+        "label": "Client Tx",
+        "role": "Snapshot Read/Write"
+      },
+      {
+        "id": "plan",
+        "label": "Query Planner",
+        "role": "Index & Lock Order"
+      },
+      {
+        "id": "wal",
+        "label": "WAL Buffer",
+        "role": "Group Commit"
+      },
+      {
+        "id": "disk",
+        "label": "Storage Pages",
+        "role": "MVCC / Vacuum"
+      }
+    ],
+    "edges": [
+      {
+        "from": "tx",
+        "to": "plan",
+        "label": "SQL query"
+      },
+      {
+        "from": "plan",
+        "to": "wal",
+        "label": "append redo"
+      },
+      {
+        "from": "wal",
+        "to": "disk",
+        "label": "checkpoint flush"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Why MySQL InnoDB Gap-Lock Deadlocks Matter",
+        "actionLabel": "SQL query",
+        "status": "healthy",
+        "activeNodeIds": [
+          "tx",
+          "plan"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "phase": "SQL query",
+          "p99_ms": 6,
+          "status": "nominal"
+        },
+        "explanation": "Client Tx sends work to Query Planner (Why MySQL InnoDB Gap-Lock Deadlocks Matter)."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Real-World Impact of Next-Key & Gap-Lock Contention",
+        "actionLabel": "append redo",
+        "status": "healthy",
+        "activeNodeIds": [
+          "plan",
+          "wal"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "phase": "append redo",
+          "p99_ms": 14,
+          "throughput": "peak"
+        },
+        "explanation": "Query Planner coordinates with WAL Buffer while preserving the core invariant (Real-World Impact of Next-Key & Gap-Lock Contention)."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Naive Solution (and Why It Breaks)",
+        "actionLabel": "Handle spike or partial fault",
+        "status": "warning",
+        "activeNodeIds": [
+          "wal",
+          "disk"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Contention / Fallback",
+          "p99_ms": 48,
+          "guarded": "true"
+        },
+        "explanation": "Under load skew or dependency lag, Storage Pages absorbs pressure without cascading (Naive Solution (and Why It Breaks))."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Where Gap-Lock Avoidance Applies in System Design",
+        "actionLabel": "Converge within SLO",
+        "status": "healthy",
+        "activeNodeIds": [
+          "tx",
+          "plan",
+          "wal",
+          "disk"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Converged",
+          "p99_ms": 9,
+          "errors": 0
+        },
+        "explanation": "The system stabilizes cleanly within its latency and correctness budget (Where Gap-Lock Avoidance Applies in System Design)."
+      }
+    ]
+  },
+  "prerequisites": [
+    {
+      "title": "RESHADED Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Eliminating MySQL InnoDB Gap-Lock Deadlocks before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ]
+}

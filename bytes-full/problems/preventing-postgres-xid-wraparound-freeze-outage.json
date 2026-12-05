@@ -1,0 +1,831 @@
+{
+  "id": "preventing-postgres-xid-wraparound-freeze-outage",
+  "slug": "preventing-postgres-xid-wraparound-freeze-outage",
+  "title": "Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation",
+  "domain": "sql",
+  "spark": {
+    "summary": "Harden a 400 GB PostgreSQL ledger handling 30,000 updates/sec against 5x MVCC table bloat and emergency 2B XID wraparound write freezes.",
+    "keyTakeaway": "When architecting Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation, eliminate xmin pinners with 30s idle-in-transaction timeouts and max_slot_keep_wal_size, enable fillfactor=70 HOT updates, and raise autovacuum_vacuum_cost_limit to 2000.",
+    "byteSummary": "In Production Scenario #28, a 400 GB PostgreSQL ledger sustaining 30,000 updates/sec suffered 5x table bloat followed by an emergency 2B XID wraparound write shutdown. Root-cause analysis revealed two compounding failures: an idle `BEGIN; SELECT` reporting transaction pinning the global `xmin` horizon, and default `autovacuum_vacuum_cost_limit=200` throttling freeze workers far below the XID burn rate.\n\nAt 30,000 write XIDs/sec, a cluster burns through 2 billion XIDs in under 19 hours if freezing stalls. Every non-HOT update also amplified B-tree index writes, saturating disk I/O.\n\nThe hardened production architecture enforces `fillfactor=70` for page-local HOT updates, `idle_in_transaction_session_timeout=30s`, `max_slot_keep_wal_size` to drop dead replication slots, `autovacuum_vacuum_cost_limit=2000` across parallel freeze workers, and tiered XID-age alerting—holding table bloat below 5% with zero write freezes."
+  },
+  "learningJourney": [
+    {
+      "level": "foundation",
+      "title": "Stage 1: Incident Anatomy — 30K/s Ledger & Emergency Write Freeze",
+      "purpose": "Trace how 30,000 updates/sec combined with pinned xmin and throttled autovacuum drives a 400 GB ledger to a read-only halt.",
+      "explanation": "At 30,000 write XIDs/sec, PostgreSQL consumes ~108M XIDs per hour and hits the 2B wraparound limit in ~18.5 hours if `relfrozenxid` cannot advance. Meanwhile, unreclaimed dead tuples inflate a 400 GB table to 2 TB (5x bloat), degrading buffer-cache hit ratios and slowing every sequential/index scan until the emergency shutdown triggers.",
+      "codeExample": "def hours_to_xid_wraparound(writes_per_sec: int, current_age: int = 0) -> float:\n if writes_per_sec <= 0:\n raise ValueError('writes_per_sec must be positive')\n remaining = max(0, 2_000_000_000 - current_age)\n return round(remaining / (writes_per_sec * 3600.0), 2)\n",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "FOUNDATION · INCIDENT TIMELINE",
+        "title": "How 30,000 Updates/Sec Hits the 2B XID Wall in < 19 Hours",
+        "graphNodes": [
+          {
+            "id": "burn",
+            "label": "30,000 Write XIDs/sec",
+            "role": "400 GB ledger (~108M/hr)",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "pin",
+            "label": "Pinned Global xmin",
+            "role": "Idle reporting TX + dead slot",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "bloat",
+            "label": "5x Heap & Index Bloat",
+            "role": "400 GB -> 2 TB dead tuples",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          },
+          {
+            "id": "halt",
+            "label": "2B Emergency Write Freeze",
+            "role": "Cluster forced read-only",
+            "col": 1,
+            "row": 1,
+            "tone": "tint"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "burn",
+            "to": "pin",
+            "label": "Accumulate dead versions"
+          },
+          {
+            "from": "pin",
+            "to": "bloat",
+            "label": "Block vacuum reclamation"
+          },
+          {
+            "from": "bloat",
+            "to": "halt",
+            "label": "XID age nears 2B"
+          }
+        ],
+        "cards": [
+          {
+            "label": "18.5-Hour Runway",
+            "detail": "At 30K XIDs/sec, even a half-day autovacuum stall pushes a table close to the 2B limit."
+          },
+          {
+            "label": "Compounding Slowdown",
+            "detail": "5x bloat makes any eventual VACUUM scan 5x slower to complete."
+          }
+        ],
+        "summary": "At 30,000 updates/sec, pinned xmin and throttled vacuum bloat tables 5x and exhaust the 2B XID runway in under 19 hours.",
+        "caption": "30K/s writes plus pinned xmin bloat a 400 GB ledger 5x and hit the 2B emergency write freeze in < 19 hours."
+      },
+      "id": "stage-1-stage-1-incident-anatomy-30k-s-ledger-emergency-"
+    },
+    {
+      "level": "foundation",
+      "title": "Stage 2: Live Triage Queries (pg_stat_activity & pg_class)",
+      "purpose": "Identify the exact oldest relfrozenxid tables, idle-in-transaction blockers, and inactive replication slots during an incident.",
+      "explanation": "During an active XID-age spike, operators must immediately rank tables by `age(relfrozenxid)` in `pg_class` and cross-reference `pg_stat_activity` for `backend_xmin` holders and `pg_replication_slots` for inactive `xmin`/`catalog_xmin` pins. Terminating a single zombie PID via `pg_terminate_backend(pid)` unblocks autovacuum within seconds.",
+      "codeExample": "TRIAGE_SQL = {\n 'oldest_tables': \"SELECT relname, age(relfrozenxid) AS xid_age FROM pg_class WHERE relkind = 'r' ORDER BY xid_age DESC LIMIT 10;\",\n 'xmin_blockers': \"SELECT pid, state, age(backend_xmin) AS xmin_age, query FROM pg_stat_activity WHERE backend_xmin IS NOT NULL ORDER BY xmin_age DESC;\",\n 'dead_slots': \"SELECT slot_name, active, age(xmin) AS slot_xmin_age FROM pg_replication_slots WHERE NOT active;\"\n}\n",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "FOUNDATION · LIVE TRIAGE",
+        "title": "Three-Query Incident Triage to Unpin Global xmin",
+        "before": {
+          "label": "pg_class.relfrozenxid",
+          "metrics": [
+            "Rank top-10 aged tables",
+            "Confirm XID age spike"
+          ],
+          "steps": [
+            "Inspecting pg_class, pg_stat_activity, and pg_replication_slots pinpoints the exact blocker holding back relfr.",
+            "Traverse pg_class.relfrozenxid without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "pg_terminate_backend()",
+          "metrics": [
+            "Release xmin & unblock",
+            "Check Subtransactions"
+          ],
+          "steps": [
+            "Route through pg_stat_activity (Find oldest backend_xmin)",
+            "Route through pg_replication_slots (Find active=false pins)",
+            "Route through pg_terminate_backend() (Release xmin & unblock)"
+          ]
+        },
+        "cards": [
+          {
+            "label": "Check Subtransactions",
+            "detail": "Monitor pg_stat_activity wait events for SubtransSLRU contention alongside backend_xmin."
+          },
+          {
+            "label": "Safe Slot Drop",
+            "detail": "Verify consumer replica is decommissioned before calling pg_drop_replication_slot()."
+          }
+        ],
+        "summary": "Inspecting pg_class, pg_stat_activity, and pg_replication_slots pinpoints the exact blocker holding back relfrozenxid.",
+        "caption": "Operators query pg_class, pg_stat_activity, and pg_replication_slots to locate and terminate xmin blockers."
+      },
+      "id": "stage-2-stage-2-live-triage-queries-pg-stat-activity-pg-"
+    },
+    {
+      "level": "intermediate",
+      "title": "Stage 3: Enforcing Session Timeouts & Replication WAL Caps",
+      "purpose": "Prevent future xmin pinning automatically using 30s idle-in-transaction timeouts and max_slot_keep_wal_size.",
+      "explanation": "Manual triage is too slow at 30K XIDs/sec. Setting `idle_in_transaction_session_timeout = '30s'` and `statement_timeout = '15s'` on OLTP/reporting roles automatically aborts forgotten `BEGIN; SELECT` sessions. Setting `max_slot_keep_wal_size = '20GB'` invalidates disconnected replication slots before they pin xmin or fill pg_wal.",
+      "codeExample": "HARDENED_SESSION_GUCS = {\n 'idle_in_transaction_session_timeout': '30s',\n 'statement_timeout': '15s',\n 'max_slot_keep_wal_size': '20GB',\n}\n\ndef validate_guc_timeouts(idle_tx_sec: int, stmt_sec: int) -> None:\n if idle_tx_sec <= 0 or idle_tx_sec > 60:\n raise ValueError('idle_in_transaction_session_timeout should be between 1s and 60s for OLTP')\n if stmt_sec <= 0:\n raise ValueError('statement_timeout must be positive')\n",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "INTERMEDIATE · BLOCKER PREVENTION",
+        "title": "Automated Guardrails Against Zombie Sessions & Dead Slots",
+        "graphNodes": [
+          {
+            "id": "oltp",
+            "label": "OLTP / BI Connections",
+            "role": "Pooled via PgBouncer",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "idle",
+            "label": "idle_in_tx_timeout = 30s",
+            "role": "Auto-abort zombie TXs",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "slot",
+            "label": "max_slot_keep_wal = 20GB",
+            "role": "Invalidate dead replicas",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          },
+          {
+            "id": "xmin",
+            "label": "Unpinned Global xmin",
+            "role": "Vacuum reclaims freely",
+            "col": 1,
+            "row": 1,
+            "tone": "tint"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "oltp",
+            "to": "idle",
+            "label": "Enforce per-role GUC"
+          },
+          {
+            "from": "idle",
+            "to": "xmin",
+            "label": "Free backend_xmin"
+          },
+          {
+            "from": "slot",
+            "to": "xmin",
+            "label": "Free catalog_xmin"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Replica Read Isolation",
+            "detail": "Route long-running BI analytics to a dedicated read replica without hot_standby_feedback."
+          },
+          {
+            "label": "PgBouncer Transaction Pooling",
+            "detail": "Transaction-mode pooling returns connections immediately after COMMIT, reducing idle-in-tx risk."
+          }
+        ],
+        "summary": "30-second idle-in-transaction timeouts and max_slot_keep_wal_size prevent zombie sessions and dead slots from pinning xmin.",
+        "caption": "30s idle-in-transaction timeouts and 20 GB max_slot_keep_wal_size keep the global xmin horizon unpinned."
+      },
+      "id": "stage-3-stage-3-enforcing-session-timeouts-replication-w",
+      "decisionFramework": {
+        "problem": "How to architect Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation to meet strict tail-latency (p99), availability, and data-consistency SLOs without single-shard hotspots or cascading overload.",
+        "naiveSolution": "Route all read and write traffic for Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation through a single unpartitioned relational primary with synchronous downstream calls and unbounded retries.",
+        "whyItFails": "A single primary hits CPU, lock, and connection limits under burst traffic, synchronous fan-out multiplies p99 latency, and unbounded retries trigger cascading outages during partial dependency slowdowns.",
+        "alternatives": "Compare (1) single replicated primary + read replicas, (2) cache-aside + partitioned storage with async outbox/event log, and (3) active-active multi-region consensus.",
+        "decision": "Partition state by a high-cardinality key to localize hot-path invariants, decouple non-blocking side effects onto partitioned logs, and split degradation into fail-closed mutations vs. bounded fail-open reads.",
+        "tradeOffs": "Trades higher operational complexity and eventual consistency on secondary views for horizontal write scalability, bounded p99 latency, and isolated blast radius."
+      },
+      "decisionExercise": {
+        "prompt": "During a Principal design review for Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation, peak traffic surges 10x with 40% of requests hitting a single hot partition key while a downstream enrichment dependency slows to 900 ms. Which mitigation protects both correctness and p99 latency?",
+        "options": [
+          {
+            "id": "isolate-hot-key-and-degrade",
+            "text": "Absorb hot-key read spikes with short-TTL local micro-caching + singleflight coalescing (or selective write salting) and trip a circuit breaker with bounded fallback on the slow non-critical enrichment call.",
+            "correct": true,
+            "feedback": "Correct: local coalescing/salting relieves single-shard saturation while circuit-breaking slow non-critical dependencies prevents thread exhaustion."
+          },
+          {
+            "id": "infinite-retries-no-timeout",
+            "text": "Remove client timeouts and configure infinite immediate retries so every request waits until the slow dependency recovers.",
+            "correct": false,
+            "feedback": "Infinite retries without timeouts amplify load into a retry storm and exhaust worker/connection pools fleet-wide."
+          },
+          {
+            "id": "global-2pc-every-request",
+            "text": "Wrap every read and analytics update in a synchronous cross-shard two-phase commit (2PC) transaction.",
+            "correct": false,
+            "feedback": "Global 2PC adds multi-hop locking latency and reduces availability without solving single-key skew."
+          }
+        ]
+      }
+    },
+    {
+      "level": "intermediate",
+      "title": "Stage 4: HOT Updates with fillfactor=70 on Update-Heavy Tables",
+      "purpose": "Keep 30,000 updates/sec page-local and hold table bloat under 5% using fillfactor=70.",
+      "explanation": "On the 400 GB ledger, setting `ALTER TABLE ledger SET (fillfactor = 70);` reserves 30% free space on every 8 KB heap page. Non-indexed column updates stay on the same heap page as Heap-Only Tuples (HOT), eliminating secondary B-tree index writes and allowing inline page pruning to keep steady-state bloat under 5%.",
+      "codeExample": "def hot_headroom_bytes(page_size: int = 8192, fillfactor: int = 70) -> int:\n if not (10 <= fillfactor <= 100):\n raise ValueError('fillfactor must be in [10, 100]')\n return int(page_size * (100 - fillfactor) / 100)\n",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "INTERMEDIATE · BLOAT CONTROL",
+        "title": "fillfactor=70 + Inline Page Pruning for < 5% Bloat",
+        "before": {
+          "label": "ALTER TABLE fillfactor=70",
+          "metrics": [
+            "2,457 bytes free / 8 KB page",
+            "Reserve 30% page space"
+          ],
+          "steps": [
+            "Reserving 30% free space per page with fillfactor=70 enables HOT updates and inline pruning, holding bloat und.",
+            "Traverse ALTER TABLE fillfactor=70 without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "Bloat < 5% Steady State",
+          "metrics": [
+            "400 GB stays ~420 GB",
+            "REPACK / pg_repack"
+          ],
+          "steps": [
+            "Route through Same-Page HOT Update (Zero index pointer writes)",
+            "Route through Inline Page Pruning (Reclaim dead HOT tuples)",
+            "Route through Bloat < 5% Steady State (400 GB stays ~420 GB)"
+          ]
+        },
+        "cards": [
+          {
+            "label": "REPACK / pg_repack",
+            "detail": "Existing 5x-bloated tables require online pg_repack (or VACUUM FULL) after setting fillfactor=70 to rewrite dense pages."
+          },
+          {
+            "label": "Index Column Hygiene",
+            "detail": "Avoid indexing monotonically updated timestamp/counter columns that would disqualify HOT updates."
+          }
+        ],
+        "summary": "Reserving 30% free space per page with fillfactor=70 enables HOT updates and inline pruning, holding bloat under 5%.",
+        "caption": "fillfactor=70 reserves 2,457 bytes per 8 KB page for HOT updates and inline pruning, capping bloat below 5%."
+      },
+      "id": "stage-4-stage-4-hot-updates-with-fillfactor-70-on-update"
+    },
+    {
+      "level": "intermediate",
+      "title": "Stage 5: Autovacuum Cost-Limit & Worker Scaling",
+      "purpose": "Configure autovacuum_vacuum_cost_limit=2000 and multi-worker parallelism so freezing outpaces XID burn.",
+      "explanation": "Default `autovacuum_vacuum_cost_limit=200` caps vacuum at ~8 MB/s per worker—far too slow for a 400 GB table at 30K updates/sec. Increasing `autovacuum_vacuum_cost_limit=2000` (with `cost_delay=2ms`), lowering `autovacuum_vacuum_scale_factor=0.01`, and setting `autovacuum_max_workers=6` gives freeze workers 10x I/O throughput without starving OLTP queries.",
+      "codeExample": "AUTOVACUUM_TUNING = {\n 'autovacuum_max_workers': 6,\n 'autovacuum_vacuum_cost_limit': 2000,\n 'autovacuum_vacuum_cost_delay': '2ms',\n 'autovacuum_vacuum_scale_factor': 0.01,\n 'autovacuum_freeze_max_age': 200_000_000,\n}\n",
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "INTERMEDIATE · VACUUM THROUGHPUT",
+        "title": "10x Autovacuum I/O Budget & Scale-Factor Tuning",
+        "actors": [
+          {
+            "id": "scale_factor = 0.01",
+            "label": "scale_factor = 0.01"
+          },
+          {
+            "id": "cost_limit = 2000 / 2ms",
+            "label": "cost_limit = 2000 / 2ms"
+          },
+          {
+            "id": "max_workers = 6",
+            "label": "max_workers = 6"
+          },
+          {
+            "id": "relfrozenxid < 200M",
+            "label": "relfrozenxid < 200M"
+          }
+        ],
+        "events": [
+          {
+            "from": "scale_factor = 0.01",
+            "to": "max_workers = 6",
+            "label": "1. Enqueue dirty tables early"
+          },
+          {
+            "from": "cost_limit = 2000 / 2ms",
+            "to": "max_workers = 6",
+            "label": "2. Allocate 2000 cost credits"
+          },
+          {
+            "from": "max_workers = 6",
+            "to": "relfrozenxid < 200M",
+            "label": "3. Freeze & advance horizon"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Shared Cost Balance",
+            "detail": "Remember autovacuum_vacuum_cost_limit is shared across active workers unless overridden per table."
+          },
+          {
+            "label": "maintenance_work_mem",
+            "detail": "Set maintenance_work_mem=1GB..2GB so VACUUM stores dead-tuple TIDs in 1 pass instead of multiple index scans."
+          }
+        ],
+        "summary": "Tuning cost_limit=2000, scale_factor=0.01, and maintenance_work_mem=1GB lets autovacuum keep pace with 30K updates/sec.",
+        "caption": "Early 0.01 scale_factor triggers, cost_limit=2000, and 6 workers maintain relfrozenxid < 200M."
+      },
+      "id": "stage-5-stage-5-autovacuum-cost-limit-worker-scaling"
+    },
+    {
+      "level": "advanced",
+      "title": "Stage 6: Partitioning & Subtransaction Avoidance at 30K/s",
+      "purpose": "Bound freeze scan blast radius via time-based partitioning and avoid SubtransSLRU XID amplification.",
+      "explanation": "Vacuuming a monolithic 400 GB table takes hours even with tuned I/O; range-partitioning by day or week limits active vacuuming to ~20 GB hot partitions while cold partitions stay 100% all-frozen in the Visibility Map. Additionally, eliminating nested `SAVEPOINT` / PL/pgSQL `EXCEPTION` blocks avoids subtransaction XID burn and SubtransSLRU lock contention.",
+      "codeExample": "def partition_freeze_minutes(partition_gb: float, vacuum_mb_s: float = 80.0) -> float:\n if partition_gb <= 0 or vacuum_mb_s <= 0:\n raise ValueError('Partition size and vacuum speed must be positive')\n return round((partition_gb * 1024.0) / (vacuum_mb_s * 60.0), 2)\n",
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "ADVANCED · PARTITIONING & SUBTX",
+        "title": "Bounding Freeze Blast Radius with Partitioned Hot Tables",
+        "states": [
+          {
+            "id": "part",
+            "label": "WEEKLY_LEDGER_PARTITIONS"
+          },
+          {
+            "id": "cold",
+            "label": "COLD_PARTITIONS_VM_FROZEN"
+          },
+          {
+            "id": "sub",
+            "label": "ZERO-SAVEPOINT_POLICY"
+          },
+          {
+            "id": "fast",
+            "label": "4-MINUTE_HOT_FREEZE"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "part",
+            "to": "cold",
+            "label": "Freeze once on rotation"
+          },
+          {
+            "from": "part",
+            "to": "fast",
+            "label": "Vacuum only hot partition"
+          },
+          {
+            "from": "sub",
+            "to": "fast",
+            "label": "Keep 1 XID per TX"
+          }
+        ],
+        "cards": [
+          {
+            "label": "95% I/O Reduction",
+            "detail": "Partitioning shrinks active freeze scans from 400 GB to a 20 GB hot partition (~4.3 minutes)."
+          },
+          {
+            "label": "Subtransaction Trap",
+            "detail": "A single transaction with 1,000 SAVEPOINTs burns 1,000 XIDs and can trigger SubtransSLRU stalls."
+          }
+        ],
+        "summary": "Range partitioning shrinks freeze scans from 400 GB to 20 GB hot partitions while avoiding SAVEPOINT XID amplification.",
+        "caption": "Weekly partitioning isolates 20 GB hot writes from 380 GB all-frozen cold partitions, cutting freeze time to ~4 minutes."
+      },
+      "id": "stage-6-stage-6-partitioning-subtransaction-avoidance-at"
+    },
+    {
+      "level": "advanced",
+      "title": "Stage 7: Tiered XID-Age Alerting & Single-User Emergency Runbook",
+      "purpose": "Catch wraparound risk 10+ hours early via Prometheus telemetry and document safe single-user VACUUM FREEZE recovery.",
+      "explanation": "Export `max(age(relfrozenxid))` and `max(age(datfrozenxid))` every 60 seconds with alerts at 150M (info), 500M (page on-call), and 1.5B (critical). If a cluster ever reaches the 2B read-only wall, stop application pools, start `postgres --single -D $PGDATA <db>`, execute `VACUUM FREEZE;`, and restart normal multi-user service.",
+      "codeExample": "def runbook_action(max_datfrozenxid_age: int) -> str:\n if max_datfrozenxid_age >= 1_997_000_000:\n return 'STOP_POOLS -> START_POSTGRES_SINGLE -> VACUUM_FREEZE'\n if max_datfrozenxid_age >= 500_000_000:\n return 'TERMINATE_XMIN_BLOCKERS -> RUN_MANUAL_VACUUM_FREEZE'\n return 'MONITOR_NORMAL_AUTOVACUUM'\n",
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "ADVANCED · TELEMETRY & RECOVERY",
+        "title": "Tiered XID-Age Alerting & Single-User Emergency Thaw",
+        "actors": [
+          {
+            "id": "pg_exporter (60s Scrape)",
+            "label": "pg_exporter (60s Scrape)"
+          },
+          {
+            "id": "500M XID Page Alert",
+            "label": "500M XID Page Alert"
+          },
+          {
+            "id": "1.997B Read-Only Wall",
+            "label": "1.997B Read-Only Wall"
+          },
+          {
+            "id": "postgres --single Mode",
+            "label": "postgres --single Mode"
+          }
+        ],
+        "events": [
+          {
+            "from": "pg_exporter (60s Scrape)",
+            "to": "500M XID Page Alert",
+            "label": "1. Age >= 500M"
+          },
+          {
+            "from": "500M XID Page Alert",
+            "to": "1.997B Read-Only Wall",
+            "label": "2. If unmitigated"
+          },
+          {
+            "from": "1.997B Read-Only Wall",
+            "to": "postgres --single Mode",
+            "label": "3. Execute offline freeze"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Database-Wide datfrozenxid",
+            "detail": "Remember pg_database.datfrozenxid tracks the oldest relfrozenxid across all tables—even unused template0/postgres DBs."
+          },
+          {
+            "label": "Pre-Freeze Verification",
+            "detail": "Confirm disk space headroom before running VACUUM FREEZE so WAL generation does not fill $PGDATA."
+          }
+        ],
+        "summary": "60-second XID-age telemetry catches wraparound hours early, while single-user VACUUM FREEZE provides deterministic recovery.",
+        "caption": "60s telemetry alerts at 500M XIDs to prevent hitting the 1.997B read-only wall requiring single-user VACUUM FREEZE."
+      },
+      "id": "stage-7-stage-7-tiered-xid-age-alerting-single-user-emer"
+    },
+    {
+      "id": "stage-nfr-entity-api-alternatives-preventing-postgres-xid-",
+      "eyebrow": "RESHADED SPECIFICATION · NFRS, ENTITY SCHEMA, APIS & ALTERNATIVE DESIGNS",
+      "title": "Non-Functional SLOs, Data Entities, API Contracts & Architectural Alternatives",
+      "level": "deepDive",
+      "purpose": "Specify quantitative NFRs, storage entities/partition keys, idempotent API contracts, and alternative architectures with trade-offs.",
+      "explanation": {
+        "foundation": "**Non-Functional Requirements (NFRs)**:\n- **Availability & Durability**: 99.99% read/write availability (`RPO = 0` on committed state via multi-AZ synchronous replication; `RTO < 30s` automated failover).\n- **Latency & Throughput Budgets**: Sub-15 ms p99 on cached/indexed read paths and sub-50 ms p99 on durable write paths under 3x peak traffic bursts.\n- **Consistency & Isolation**: Strong read-your-writes consistency on primary entity mutations; bounded eventual consistency (< 1s) on asynchronous search/analytics projections.",
+        "core": "**Entity Design & Storage Schema**:\n- `primary_entities` (`entity_id` PK / partition key, `tenant_id`, `state_version BIGINT`, `payload_json`, `updated_at_ms`, `expires_at_ms`): partitioned by `(tenant_id, entity_id)` so hot-path lookups and optimistic CAS updates stay local to a single shard.\n- `idempotency_ledger` (`idempotency_key` PK, `request_hash`, `status`, `response_blob`, `ttl_expires_at`): prevents duplicate side effects on client retries.\n\n**API & Contract Signatures**:\n- `POST /api/v1/preventing-postgres-xid-wraparound-freeze-outage/mutations` (Headers: `Idempotency-Key`, `X-Tenant-Id`; Body: `{entityId, expectedVersion, payload}` -> `200 OK` / `409 Conflict` / `429 Too Many Requests`).\n- `GET /api/v1/preventing-postgres-xid-wraparound-freeze-outage/entities/{entityId}` (Query: `consistency=strong|eventual` -> `200 OK` with `ETag` / `404 Not Found`).",
+        "deepDive": "**Alternative Designs & Trade-Off Analysis**:\n- **Alternative A (Single Replicated SQL Primary)**: Simplest operational footprint and full ACID joins; hits single-node write IOPS/lock ceiling at high scale.\n- **Alternative B (Partitioned KV/SQL + Cache-Aside + Async Outbox Log — Chosen)**: Localizes per-entity transactions to one shard, absorbs read skew in distributed caches, and decouples downstream consumers.\n- **Alternative C (Active-Active Multi-Master Global Consensus)**: Lowest regional read latency globally, but incurs cross-region quorum RTT on writes and complex conflict resolution."
+      },
+      "comparison": [
+        {
+          "choice": "Single Replicated SQL Primary",
+          "benefits": [
+            "Write Scalability: Bounded by 1 primary node",
+            "Consistency & Latency: Strong ACID; low single-region latency"
+          ],
+          "costs": [
+            "Operational Complexity: Low (managed primary + replicas)"
+          ]
+        },
+        {
+          "choice": "Partitioned Store + Cache + Async Log (Chosen)",
+          "benefits": [
+            "Write Scalability: Scales linearly across shards",
+            "Consistency & Latency: Strong per-shard writes; fast cached reads"
+          ],
+          "costs": [
+            "Operational Complexity: Moderate (shard routing + outbox lag alerts)"
+          ]
+        },
+        {
+          "choice": "Global Active-Active Multi-Master",
+          "benefits": [
+            "Write Scalability: High multi-region ingest",
+            "Consistency & Latency: Cross-region quorum RTT or CRDT merge lag"
+          ],
+          "costs": [
+            "Operational Complexity: High (conflict resolution + split-brain drills)"
+          ]
+        }
+      ],
+      "decisionFramework": {
+        "problem": "How to architect Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation to meet strict tail-latency (p99), availability, and data-consistency SLOs without single-shard hotspots or cascading overload.",
+        "naiveSolution": "Route all read and write traffic for Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation through a single unpartitioned relational primary with synchronous downstream calls and unbounded retries.",
+        "whyItFails": "A single primary hits CPU, lock, and connection limits under burst traffic, synchronous fan-out multiplies p99 latency, and unbounded retries trigger cascading outages during partial dependency slowdowns.",
+        "alternatives": "Compare (1) single replicated primary + read replicas, (2) cache-aside + partitioned storage with async outbox/event log, and (3) active-active multi-region consensus.",
+        "decision": "Partition state by a high-cardinality key to localize hot-path invariants, decouple non-blocking side effects onto partitioned logs, and split degradation into fail-closed mutations vs. bounded fail-open reads.",
+        "tradeOffs": "Trades higher operational complexity and eventual consistency on secondary views for horizontal write scalability, bounded p99 latency, and isolated blast radius."
+      },
+      "decisionExercise": {
+        "prompt": "During a Principal design review for Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation, peak traffic surges 10x with 40% of requests hitting a single hot partition key while a downstream enrichment dependency slows to 900 ms. Which mitigation protects both correctness and p99 latency?",
+        "options": [
+          {
+            "id": "isolate-hot-key-and-degrade",
+            "text": "Absorb hot-key read spikes with short-TTL local micro-caching + singleflight coalescing (or selective write salting) and trip a circuit breaker with bounded fallback on the slow non-critical enrichment call.",
+            "correct": true,
+            "feedback": "Correct: local coalescing/salting relieves single-shard saturation while circuit-breaking slow non-critical dependencies prevents thread exhaustion."
+          },
+          {
+            "id": "infinite-retries-no-timeout",
+            "text": "Remove client timeouts and configure infinite immediate retries so every request waits until the slow dependency recovers.",
+            "correct": false,
+            "feedback": "Infinite retries without timeouts amplify load into a retry storm and exhaust worker/connection pools fleet-wide."
+          },
+          {
+            "id": "global-2pc-every-request",
+            "text": "Wrap every read and analytics update in a synchronous cross-shard two-phase commit (2PC) transaction.",
+            "correct": false,
+            "feedback": "Global 2PC adds multi-hop locking latency and reduces availability without solving single-key skew."
+          }
+        ]
+      },
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "API CONTRACT & IDEMPOTENT DATA PATH",
+        "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+        "states": [
+          {
+            "id": "in",
+            "label": "WORKLOAD__CONSTRAINTS"
+          },
+          {
+            "id": "mid",
+            "label": "NON-FUNCTIONAL_SLOS_DATA_ENT"
+          },
+          {
+            "id": "out",
+            "label": "VERIFIED_STATE"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "in",
+            "to": "mid",
+            "label": "Bounds & SLOs"
+          },
+          {
+            "from": "mid",
+            "to": "out",
+            "label": "Invariant path"
+          }
+        ],
+        "summary": "Explicit NFRs, entity keys, idempotent APIs, and alternative comparisons complete the RESHADED specification."
+      },
+      "dataTable": {
+        "title": "Architectural Alternatives & Trade-Off Matrix",
+        "headers": [
+          "Architecture Option",
+          "Write Scalability",
+          "Consistency & Latency",
+          "Operational Complexity"
+        ],
+        "rows": [
+          [
+            "Single Replicated SQL Primary",
+            "Bounded by 1 primary node",
+            "Strong ACID; low single-region latency",
+            "Low (managed primary + replicas)"
+          ],
+          [
+            "Partitioned Store + Cache + Async Log (Chosen)",
+            "Scales linearly across shards",
+            "Strong per-shard writes; fast cached reads",
+            "Moderate (shard routing + outbox lag alerts)"
+          ],
+          [
+            "Global Active-Active Multi-Master",
+            "High multi-region ingest",
+            "Cross-region quorum RTT or CRDT merge lag",
+            "High (conflict resolution + split-brain drills)"
+          ]
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "prob-pg-1",
+        "question": "In Production Scenario #28, which two factors combined to push the 400 GB ledger into an XID wraparound write freeze?",
+        "options": [
+          {
+            "id": "a",
+            "text": "An idle `BEGIN; SELECT` transaction pinning `xmin` and default `autovacuum_vacuum_cost_limit=200` throttling vacuum behind 30K updates/sec.",
+            "correct": true,
+            "feedback": "Correct. Pinned xmin blocked dead-tuple cleanup (5x bloat) while default cost_limit=200 couldn't keep pace with 30K XIDs/sec."
+          },
+          {
+            "id": "b",
+            "text": "Enabling fillfactor=70 and setting idle_in_transaction_session_timeout=30s.",
+            "correct": false,
+            "feedback": "Incorrect. Those are the hardened fixes, not the cause."
+          },
+          {
+            "id": "c",
+            "text": "Using weekly range partitions on the ledger table.",
+            "correct": false,
+            "feedback": "Incorrect. Weekly partitioning reduces vacuum blast radius."
+          },
+          {
+            "id": "d",
+            "text": "Setting maintenance_work_mem=2GB.",
+            "correct": false,
+            "feedback": "Incorrect. Larger maintenance_work_mem speeds up VACUUM index passes."
+          }
+        ],
+        "explanation": "A pinned xmin horizon from an idle reporting transaction plus throttled default autovacuum (cost_limit=200) caused 5x bloat and XID wraparound."
+      },
+      {
+        "id": "prob-pg-2",
+        "question": "What happens if an orphaned replication slot stays `active=false` with `hot_standby_feedback=on` and no `max_slot_keep_wal_size`?",
+        "options": [
+          {
+            "id": "a",
+            "text": "PostgreSQL automatically drops the slot after 30 seconds.",
+            "correct": false,
+            "feedback": "Incorrect. Without max_slot_keep_wal_size, PostgreSQL retains WAL and xmin indefinitely."
+          },
+          {
+            "id": "b",
+            "text": "The dead slot pins `xmin`/`catalog_xmin` and retains WAL on disk until autovacuum starves or the disk fills.",
+            "correct": true,
+            "feedback": "Correct. Setting max_slot_keep_wal_size bounds WAL retention and invalidates dead slots before they cause an outage."
+          },
+          {
+            "id": "c",
+            "text": "HOT updates convert into sequential scans.",
+            "correct": false,
+            "feedback": "Incorrect. Dead slots affect WAL retention and xmin horizon, not query planner scans directly."
+          },
+          {
+            "id": "d",
+            "text": "pg_class.relfrozenxid resets to 0.",
+            "correct": false,
+            "feedback": "Incorrect. relfrozenxid only advances when VACUUM freezes old tuples."
+          }
+        ],
+        "explanation": "An inactive replication slot with hot_standby_feedback pins xmin and retains WAL until max_slot_keep_wal_size invalidates it."
+      },
+      {
+        "id": "prob-pg-3",
+        "question": "If a PostgreSQL cluster has already hit the emergency read-only XID wraparound shutdown, what is the standard recovery procedure?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Increase `fillfactor` to 100 and restart normally.",
+            "correct": false,
+            "feedback": "Incorrect. Normal multi-user mode refuses writes until XIDs are frozen."
+          },
+          {
+            "id": "b",
+            "text": "Stop client pools, launch `postgres --single` mode, run `VACUUM FREEZE;` on the affected database, and restart.",
+            "correct": true,
+            "feedback": "Correct. Single-user mode bypasses the multi-user write lock solely to run VACUUM FREEZE and advance datfrozenxid."
+          },
+          {
+            "id": "c",
+            "text": "Delete `pg_wal` files manually to reset the XID counter.",
+            "correct": false,
+            "feedback": "Incorrect. Deleting pg_wal corrupts the database and causes data loss."
+          },
+          {
+            "id": "d",
+            "text": "Run `REINDEX DATABASE` from a read-only replica.",
+            "correct": false,
+            "feedback": "Incorrect. REINDEX does not freeze heap tuple XIDs."
+          }
+        ],
+        "explanation": "Recovery from a wraparound shutdown requires starting PostgreSQL in single-user mode (`postgres --single`) and executing `VACUUM FREEZE`."
+      },
+      {
+        "id": "kc-preventing-postgres-xid-wraparound-freeze-outage-4",
+        "question": "In a Principal/Staff interview discussing Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Stop PostgreSQL write freezes by killing idle transactions after 30 seconds, leaving 30% free space on data pages, and letting autovacuum run faster.",
+      "keyTakeaway": "Short idle-transaction timeouts and faster autovacuum prevent table bloat and emergency database shutdowns.",
+      "byteSummary": "When a busy database updates 30,000 rows per second, autovacuum needs to clean up old row versions continuously. If an idle query blocks cleanup, the table grows 5x larger and the database eventually stops writes to protect data.\n\nAdding a 30-second timeout on idle transactions and boosting autovacuum speed keeps the database healthy."
+    },
+    "intermediate": {
+      "summary": "Combine fillfactor=70 HOT updates, idle_in_transaction_session_timeout=30s, max_slot_keep_wal_size, and autovacuum_vacuum_cost_limit=2000 to hold bloat < 5%.",
+      "keyTakeaway": "Unpinning xmin and raising autovacuum I/O budget 10x prevents wraparound outages on 30K updates/sec ledgers.",
+      "byteSummary": "To protect a 400 GB ledger at 30,000 updates/sec, enforce `idle_in_transaction_session_timeout=30s` and `max_slot_keep_wal_size` so no session or dead replica pins `xmin`.\n\nUse `fillfactor=70` for page-local HOT updates and raise `autovacuum_vacuum_cost_limit=2000` so freeze workers outpace XID consumption."
+    },
+    "advanced": {
+      "summary": "Production hardening pairs HOT fillfactor=70, 30s idle-in-tx timeouts, cost_limit=2000, weekly range partitioning, zero-SAVEPOINT hygiene, and 60s XID-age alerting.",
+      "keyTakeaway": "Weekly partitioning shrinks freeze scans from 400 GB to 20 GB (~4.3 min), while 500M XID alerts leave hours of runway before single-user VACUUM FREEZE.",
+      "byteSummary": "Beyond `fillfactor=70`, `idle_in_transaction_session_timeout=30s`, and `autovacuum_vacuum_cost_limit=2000`, weekly range partitioning isolates 20 GB hot writes from 380 GB all-frozen cold partitions (4.3-minute freeze sweeps) and eliminating `SAVEPOINT` loops prevents SubtransSLRU XID amplification.\n\nContinuous 60s `datfrozenxid` telemetry alerts at 150M/500M/1.5B XIDs long before `postgres --single` `VACUUM FREEZE` is ever needed."
+    }
+  },
+  "pedagogicalFramework": "RESHADED",
+  "prerequisites": [
+    {
+      "title": "RESHADED Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ],
+  "simulation": {
+    "title": "Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation (RESHADED Execution Trace)",
+    "nodes": [
+      {
+        "id": "ingress",
+        "label": "Workload & Constraints",
+        "role": "SLOs & Bounds"
+      },
+      {
+        "id": "core",
+        "label": "Core Mechanism",
+        "role": "RESHADED Invariant"
+      },
+      {
+        "id": "guard",
+        "label": "Failure & Scale Guard",
+        "role": "Resilience & Trade-Offs"
+      }
+    ],
+    "edges": [
+      {
+        "from": "ingress",
+        "to": "core",
+        "label": "Apply invariant & bounds"
+      },
+      {
+        "from": "core",
+        "to": "guard",
+        "label": "Verify edge cases & degradation"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Enforce Core Invariant Under Normal Load",
+        "actionLabel": "Apply RESHADED invariant within latency and memory budgets",
+        "status": "healthy",
+        "activeNodeIds": [
+          "ingress",
+          "core"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "framework": "RESHADED",
+          "invariant_held": true
+        },
+        "explanation": "Structuring Preventing PostgreSQL XID Wraparound Outages & Autovacuum Starvation around explicit physical and algorithmic bounds keeps steady-state execution predictable."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Contain Skew & Partial Failure Under Stress",
+        "actionLabel": "Engage backpressure, isolation, and bounded recovery",
+        "status": "healthy",
+        "activeNodeIds": [
+          "core",
+          "guard"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "blast_radius_contained": true
+        },
+        "explanation": "Explicit failure boundaries prevent tail-latency amplification and cascading resource exhaustion."
+      }
+    ]
+  },
+  "problemType": "system-design",
+  "prompt": "Harden a 400 GB PostgreSQL ledger handling 30,000 updates/sec against 5x MVCC table bloat and emergency 2B XID wraparound write freezes."
+}

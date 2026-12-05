@@ -1,0 +1,393 @@
+{
+  "id": "eaddrnotavail-time-wait-port-exhaustion",
+  "title": "Resolving EADDRNOTAVAIL & 60s TIME_WAIT Port Exhaustion at 30,000 RPS",
+  "spark": {
+    "summary": "Outbound REST calls fail with EADDRNOTAVAIL within 1 second of a 30,000 RPS burst despite low CPU and RAM.",
+    "keyTakeaway": "When outbound RPCs fail with EADDRNOTAVAIL under load, inspect ss -tan TIME_WAIT counts and replace per-request HTTP clients with a singleton Keep-Alive / HTTP/2 pool.",
+    "byteSummary": "When an API router instantiates a fresh HTTP client per request, every call burns an ephemeral port into 60-second TIME_WAIT. At 30,000 RPS, all 28,232 ports saturate in 0.94 seconds, causing immediate EADDRNOTAVAIL failures.\n\nSwitching to a singleton bounded Keep-Alive or HTTP/2 pool drops port usage to 200 sockets (0.71%) and eliminates TIME_WAIT churn."
+  },
+  "learningJourney": [
+    {
+      "id": "foundation",
+      "title": "Diagnosing EADDRNOTAVAIL with ss -tan",
+      "explanation": "Running ss -s shows ~28,000 sockets in TIME_WAIT to the same destination IP:port while CPU sits under 25%.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Ephemeral Port Saturation",
+        "title": "Per-Request Client vs. Singleton Connection Pool",
+        "before": {
+          "label": "Per-Request HTTP Client (30,000 RPS)",
+          "metrics": [
+            "28,232 sockets in TIME_WAIT",
+            "connect() fails with EADDRNOTAVAIL in 0.94s"
+          ]
+        },
+        "after": {
+          "label": "Singleton Keep-Alive / HTTP2 Pool",
+          "metrics": [
+            "200 sockets in ESTABLISHED (0.71% port usage)",
+            "0 TIME_WAIT churn"
+          ]
+        }
+      },
+      "eyebrow": "STAGE 01"
+    },
+    {
+      "id": "core",
+      "title": "Deploying Bounded Java/Python Client Pools",
+      "explanation": "Replace per-call HttpClient / httpx.Client creation with a process-wide singleton pool.",
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "Pooled Socket Lifecycle",
+        "title": "Bounded Connection Pool Reuse Cycle",
+        "states": [
+          {
+            "id": "idle",
+            "label": "Idle Pool",
+            "sublabel": "Up to 200 ESTABLISHED sockets",
+            "tone": "blue"
+          },
+          {
+            "id": "acquired",
+            "label": "Acquired Socket",
+            "sublabel": "Leased to outbound request",
+            "tone": "green"
+          },
+          {
+            "id": "inflight",
+            "label": "In-Flight I/O",
+            "sublabel": "Send request & read response",
+            "tone": "green"
+          },
+          {
+            "id": "returned",
+            "label": "Returned to Pool",
+            "sublabel": "Reused without TCP handshake or TIME_WAIT",
+            "tone": "blue"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "idle",
+            "to": "acquired",
+            "label": "lease connection"
+          },
+          {
+            "from": "acquired",
+            "to": "inflight",
+            "label": "write HTTP request"
+          },
+          {
+            "from": "inflight",
+            "to": "returned",
+            "label": "read response"
+          },
+          {
+            "from": "returned",
+            "to": "idle",
+            "label": "keep-alive reuse"
+          }
+        ]
+      },
+      "code": {
+        "language": "java",
+        "snippet": "PoolingHttpClientConnectionManager cm = new PoolingHttpClientConnectionManager();\ncm.setMaxTotal(200);\ncm.setDefaultMaxPerRoute(200);\nCloseableHttpClient client = HttpClients.custom().setConnectionManager(cm).build();"
+      },
+      "eyebrow": "STAGE 02",
+      "markdownContent": "```java\nPoolingHttpClientConnectionManager cm = new PoolingHttpClientConnectionManager();\ncm.setMaxTotal(200);\ncm.setDefaultMaxPerRoute(200);\nCloseableHttpClient client = HttpClients.custom().setConnectionManager(cm).build();\n```"
+    },
+    {
+      "id": "deepDive",
+      "title": "Preventing Synchronized Idle-Expiry Storms",
+      "explanation": "Stagger keepalive_expiry across pods so 200 connections do not close simultaneously. [INSERT YOUR BENCHMARK / PROD NOTE] for p99 improvement.",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Egress Pool Topology",
+        "title": "Singleton Pool with Jittered Keep-Alive Expiry",
+        "graphNodes": [
+          {
+            "id": "router",
+            "label": "API Router Pod",
+            "role": "30,000 RPS Ingress",
+            "col": 0,
+            "row": 0,
+            "tone": "blue"
+          },
+          {
+            "id": "pool",
+            "label": "Singleton Pool",
+            "role": "maxTotal=200 + Jittered Expiry",
+            "col": 1,
+            "row": 0,
+            "tone": "green"
+          },
+          {
+            "id": "kernel",
+            "label": "Linux TCP Stack",
+            "role": "200 ESTABLISHED / 0 TIME_WAIT",
+            "col": 2,
+            "row": 0,
+            "tone": "blue"
+          },
+          {
+            "id": "upstream",
+            "label": "Downstream Service",
+            "role": "dst_ip:dst_port",
+            "col": 3,
+            "row": 0,
+            "tone": "green"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "router",
+            "to": "pool",
+            "label": "borrow socket"
+          },
+          {
+            "from": "pool",
+            "to": "kernel",
+            "label": "reuse fd"
+          },
+          {
+            "from": "kernel",
+            "to": "upstream",
+            "label": "persistent Keep-Alive / HTTP2"
+          }
+        ]
+      },
+      "comparison": [
+        {
+          "choice": "Unpooled Client (Per-Request)",
+          "benefits": [
+            "Zero shared connection state across requests",
+            "No idle-expiry coordination required"
+          ],
+          "costs": [
+            "TIME_WAIT Sockets: ~28,232",
+            "EADDRNOTAVAIL Rate: 95%+ after 0.94s"
+          ]
+        },
+        {
+          "choice": "Pooled Keep-Alive / HTTP2 (Singleton)",
+          "benefits": [
+            "TIME_WAIT Sockets: ~0",
+            "EADDRNOTAVAIL Rate: 0%"
+          ],
+          "costs": [
+            "Must bound maxTotal and defaultMaxPerRoute (e.g., 200)",
+            "Requires jittered keepalive_expiry to avoid synchronized FIN storms"
+          ]
+        }
+      ],
+      "eyebrow": "STAGE 03",
+      "decisionFramework": {
+        "problem": "How to sustain 30,000 RPS outbound REST/RPC traffic without exhausting the host's 28,232 ephemeral ports into 60-second TIME_WAIT or triggering synchronized idle-expiry FIN storms.",
+        "naiveSolution": "Instantiate a fresh HTTP client per request or set a uniform idle keepalive_expiry across all pods without connection pooling.",
+        "whyItFails": "Per-request clients close every TCP connection after one call, filling all 28,232 ephemeral ports in 0.94s and causing EADDRNOTAVAIL; uniform keepalive_expiry causes all 200 pooled sockets to close and reconnect simultaneously.",
+        "alternatives": "Tuning kernel tcp_tw_reuse or adding more downstream servers vs. process-wide bounded Keep-Alive/HTTP2 connection pooling with jittered idle expiry.",
+        "decision": "Use a process-wide singleton bounded Keep-Alive or HTTP/2 connection pool (e.g., maxTotal=200, defaultMaxPerRoute=200) with staggered keepalive_expiry across pods for any service seeing EADDRNOTAVAIL or high TIME_WAIT counts on egress.",
+        "tradeOffs": "Eliminates TIME_WAIT port exhaustion and handshake overhead in exchange for managing pool bounds, health/idle eviction, and inbound listener limits separately (somaxconn/ulimit)."
+      },
+      "decisionExercise": {
+        "prompt": "Why didn't scaling the downstream server add more ephemeral ports on the client?",
+        "options": [
+          {
+            "id": "opt-1",
+            "text": "The 28,232 ephemeral port limit is per (src_ip, dst_ip, dst_port) tuple on the client host; only client connection reuse or multiple distinct destination endpoints relieves it.",
+            "correct": true,
+            "feedback": "Correct: ephemeral ports are allocated on the client host per 4-tuple (or 3-tuple for a fixed destination VIP:port), so scaling backend replicas behind the same VIP does not expand client ephemeral ports."
+          },
+          {
+            "id": "opt-2",
+            "text": "The downstream server's somaxconn limit blocks the client from opening more than 28,232 connections.",
+            "correct": false,
+            "feedback": "somaxconn caps the server's listen backlog for pending SYNs, not the client host's local ephemeral port range."
+          },
+          {
+            "id": "opt-3",
+            "text": "Scaling the downstream server forces HTTP/1.1 clients to downgrade to Connection: close.",
+            "correct": false,
+            "feedback": "Downstream scaling does not force Connection: close; EADDRNOTAVAIL occurs locally on the client before a packet is sent."
+          }
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "pkc-32-1",
+        "question": "Which symptom immediately points to ephemeral port exhaustion rather than downstream CPU saturation?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Client-side EADDRNOTAVAIL with ~28,000 TIME_WAIT sockets and <25% CPU",
+            "correct": true,
+            "feedback": "Correct: connect() fails locally before a packet even leaves the host."
+          },
+          {
+            "id": "b",
+            "text": "HTTP 503 from the downstream server",
+            "correct": false,
+            "feedback": "HTTP 503 means a TCP connection succeeded and the server responded."
+          }
+        ],
+        "explanation": "EADDRNOTAVAIL is a local kernel error when no ephemeral source port is available."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "EADDRNOTAVAIL means the client ran out of temporary ports because it closed too many connections too fast.",
+      "keyTakeaway": "When seeing EADDRNOTAVAIL, reuse a single shared HTTP client pool.",
+      "byteSummary": "Reuse connections instead of creating a new client per request."
+    },
+    "intermediate": {
+      "summary": "Per-request HTTP clients fill 28,232 ports into 60s TIME_WAIT in 0.94s at 30k RPS; singleton Keep-Alive/HTTP2 pools keep usage at 0.71%.",
+      "keyTakeaway": "When resolving TIME_WAIT port exhaustion, move HTTP/gRPC clients to process-wide bounded pools.",
+      "byteSummary": "Bounded Keep-Alive pools eliminate EADDRNOTAVAIL and handshake overhead."
+    },
+    "advanced": {
+      "summary": "Process-wide Keep-Alive/HTTP2 pools with jittered keepalive_expiry prevent both 0.94s ephemeral port saturation and synchronized FIN storms.",
+      "keyTakeaway": "When operating 30k+ RPS egress gateways, audit all HTTP/SDK clients for accidental per-request instantiation and enforce HTTP/2 multiplexing.",
+      "byteSummary": "0 TIME_WAIT churn + 0ms handshake tax."
+    }
+  },
+  "references": [
+    {
+      "title": "AbstractAlgorithms",
+      "url": "https://www.abstractalgorithms.dev/"
+    }
+  ],
+  "slug": "eaddrnotavail-time-wait-port-exhaustion",
+  "problemType": "system-design",
+  "difficulty": "intermediate",
+  "prompt": "Outbound REST calls fail with EADDRNOTAVAIL within 1 second of a 30,000 RPS burst despite low CPU and RAM.",
+  "prerequisites": [
+    {
+      "title": "Linux ss / netstat socket state inspection",
+      "summary": "Core prerequisite: Linux ss / netstat socket state inspection."
+    },
+    {
+      "title": "HTTP Keep-Alive vs. Connection: close",
+      "summary": "Core prerequisite: HTTP Keep-Alive vs. Connection: close."
+    }
+  ],
+  "simulation": {
+    "title": "Recovery After Singleton Pool Rollout",
+    "nodes": [
+      {
+        "id": "n1",
+        "label": "API Router",
+        "role": "30,000 RPS Caller"
+      },
+      {
+        "id": "n2",
+        "label": "Singleton Pool",
+        "role": "max_connections=200"
+      },
+      {
+        "id": "n3",
+        "label": "Ephemeral Port Table",
+        "role": "Linux Kernel TCP Stack"
+      },
+      {
+        "id": "n4",
+        "label": "Downstream API",
+        "role": "Target IP:Port"
+      }
+    ],
+    "edges": [
+      {
+        "from": "n1",
+        "to": "n2",
+        "label": "acquire socket"
+      },
+      {
+        "from": "n2",
+        "to": "n3",
+        "label": "bind / reuse fd"
+      },
+      {
+        "from": "n3",
+        "to": "n4",
+        "label": "TCP Keep-Alive"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Pre-Rollout Ephemeral Port Saturation",
+        "actionLabel": "connect() fails",
+        "status": "warning",
+        "activeNodeIds": [
+          "n1",
+          "n3"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "time_wait_sockets": 28232,
+          "established_sockets": 0,
+          "eaddrnotavail_rate": "95%+"
+        },
+        "explanation": "Per-request HTTP clients exhaust all 28,232 ephemeral ports in 0.94s, causing connect() to fail locally with EADDRNOTAVAIL."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Deploy Singleton Bounded Pool",
+        "actionLabel": "acquire socket",
+        "status": "healthy",
+        "activeNodeIds": [
+          "n1",
+          "n2"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "max_connections": 200,
+          "new_time_wait_per_sec": 0,
+          "pool_mode": "Keep-Alive / HTTP2"
+        },
+        "explanation": "Deploy process-wide singleton pool (max_connections=200) so outbound requests reuse persistent sockets instead of opening new ones."
+      },
+      {
+        "stepNumber": 3,
+        "title": "60-Second TIME_WAIT Drain",
+        "actionLabel": "drain TIME_WAIT",
+        "status": "warning",
+        "activeNodeIds": [
+          "n2",
+          "n3"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "time_wait_sockets": 9400,
+          "established_sockets": 200,
+          "drain_window_s": 60
+        },
+        "explanation": "Existing TIME_WAIT sockets from prior per-request connections expire and drain over the 60-second kernel window while new traffic reuses the 200 pooled sockets."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Steady-State Port Utilization",
+        "actionLabel": "TCP Keep-Alive",
+        "status": "healthy",
+        "activeNodeIds": [
+          "n1",
+          "n2",
+          "n3",
+          "n4"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "time_wait_sockets": 0,
+          "established_sockets": 200,
+          "port_utilization_pct": 0.71,
+          "eaddrnotavail_rate": "0%"
+        },
+        "explanation": "Steady-state ports stabilize at 200 ESTABLISHED sockets (0.71% of ephemeral port capacity) with 0 TIME_WAIT churn and 0% EADDRNOTAVAIL errors."
+      }
+    ]
+  },
+  "pedagogicalFramework": "RESHADED"
+}

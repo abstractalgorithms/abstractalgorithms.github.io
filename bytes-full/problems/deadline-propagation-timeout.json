@@ -1,0 +1,983 @@
+{
+  "id": "deadline-propagation-timeout",
+  "slug": "deadline-propagation-timeout",
+  "title": "Deadline Propagation & Request Timeout Budgets",
+  "problemType": "architecture",
+  "difficulty": "medium",
+  "prompt": "Checkout traffic (4,500 RPS, 3,000 ms p99 SLA) flows through Envoy (30 s) -> OrderService (45 s) -> InventoryService (60 s, 3 retries) -> PricingDB (30 s). When PricingDB slows to 12 s on 12% of calls (540 RPS), Envoy returns 504 at 30 s while backends pin 56,700 threads/connections for up to 195 s, exhausting 2,000 HikariCP connections in 90 s. Fix timeout inversion.",
+  "spark": {
+    "summary": "Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504.",
+    "keyTakeaway": "When a single bottleneck threatens end-to-end availability, propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to the remaining budget minus hop overhead, and enforce a 10% retry budget.",
+    "byteSummary": "**Core Mechanics:** In a 4-hop microservice tree (`4,500 RPS`, `45 ms` normal latency = `202` active threads), teams often configure each layer's timeout independently—putting `30 s` at Envoy, `45 s` at `OrderService`, and `60 s` with `3` retries at `InventoryService`.\n\n**Visual & Structural Flow:** Depicts Zombie 195s Work vs. Monotonic Deadline Cancellation (Envoy (3,000ms) -> OrderService -> InventoryService -> PricingDB); Relative Budget Clamping from Envoy Edge to JDBC Statement (Envoy Edge -> Hop Interceptor -> gRPC Context -> JDBC / MySQL).\n\n**Trade-Offs & Production:** Passing an absolute UTC epoch timestamp (`X-Deadline-Epoch`) breaks when nodes have `150 ms` (or multi-second) NTP clock skew, causing downstream servers to reject valid requests immediately. Monotonic deadline propagation is built into modern RPC and service-mesh stacks: **Google Stubby / gRPC**: `grpc-timeout` automatically decrements across hops and cancels downstream RPC trees when a client disconnects.\n\n**Failure Modes & Application:** Monotonic deadline propagation is built into modern RPC and service-mesh stacks: **Google Stubby / gRPC**: `grpc-timeout` automatically decrements across hops and cancels downstream RPC trees when a client disconnects."
+  },
+  "learningJourney": [
+    {
+      "id": "01-why-this-problem-matters",
+      "eyebrow": "STAGE 01 · WHY IT MATTERS",
+      "title": "Why inverted timeouts turn minor slowdowns into total outages",
+      "level": "L4 · FUNDAMENTALS",
+      "explanation": {
+        "foundation": "Think of **Why inverted timeouts turn minor slowdowns into total outages** as the intuition layer for Deadline Propagation & Request Timeout Budgets: The mechanism: understand how Why inverted timeouts turn minor slowdowns into total outages works from first principles.",
+        "core": "In a 4-hop microservice tree (`4,500 RPS`, `45 ms` normal latency = `202` active threads), teams often configure each layer's timeout independently—putting `30 s` at Envoy, `45 s` at `OrderService`, and `60 s` with `3` retries at `InventoryService`. That **timeout inversion** guarantees downstream services keep burning CPU and DB connections long after the user already received a `504 Gateway Timeout`.",
+        "deepDive": "Under heavy load or partial failure, why inverted timeouts turn minor slowdowns into total outages becomes a critical lever for predictable latency and correctness. Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504."
+      },
+      "purpose": "The mechanism: understand how Why inverted timeouts turn minor slowdowns into total outages works from first principles."
+    },
+    {
+      "id": "02-what-is-the-impact",
+      "eyebrow": "STAGE 02 · IMPACT",
+      "title": "56,700 pinned threads (28x connection pool exhaustion) and 27x retry storms",
+      "level": "L5 · APPLIED DESIGN",
+      "explanation": {
+        "foundation": "When `PricingDB` slows to `12 s` on just `12%` of requests (`540 RPS`):",
+        "core": "1. **Zombie Work**: `540 RPS × ~105 s` avg zombie hold = `56,700` blocked threads/connections, exceeding the cluster's `2,000` HikariCP connections (`50 × 40 pods`) by **28x** in 90 seconds.\n2. **Retry Amplification**: 3 retries across 3 hops can multiply 1 failing request into `27` downstream calls.\n3. **Orphaned DB Queries**: Even if HTTP threads abort, MySQL/PostgreSQL keeps executing uncancelled SQL.",
+        "deepDive": "In production deployments of Deadline Propagation & Request Timeout Budgets, watch how 56,700 pinned threads (28x connection pool exhaustion) and 27x retry storms interacts with tail latency, retry amplification, and partial failures. Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504."
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "Timeout Inversion vs. Deadline Budget",
+        "title": "Zombie 195s Work vs. Monotonic Deadline Cancellation",
+        "actors": [
+          {
+            "id": "envoy",
+            "label": "Envoy (3,000ms)"
+          },
+          {
+            "id": "ord",
+            "label": "OrderService"
+          },
+          {
+            "id": "inv",
+            "label": "InventoryService"
+          },
+          {
+            "id": "db",
+            "label": "PricingDB"
+          }
+        ],
+        "events": [
+          {
+            "from": "envoy",
+            "to": "ord",
+            "label": "x-envoy-upstream-rq-timeout-ms: 3000",
+            "status": "ok"
+          },
+          {
+            "from": "ord",
+            "to": "inv",
+            "label": "grpc-timeout: 2850m (-150ms hop)",
+            "status": "ok"
+          },
+          {
+            "from": "inv",
+            "to": "db",
+            "label": "MAX_EXECUTION_TIME=2700ms + cancel()",
+            "status": "warn"
+          },
+          {
+            "from": "inv",
+            "to": "ord",
+            "label": "Budget < 2x p99 -> skip retry, fail fast",
+            "status": "ok"
+          }
+        ],
+        "summary": "Decrementing relative remaining deadlines across every hop and SQL driver stops zombie work before the edge expires."
+      },
+      "purpose": "The problem: see what breaks without 56,700 pinned threads under real concurrency or scale.",
+      "decisionFramework": {
+        "problem": "How to implement Deadline Propagation & Request Timeout Budgets without hitting unbounded tail latency, state divergence, or operational fragility.",
+        "naiveSolution": "Use a single unpartitioned path with unbounded retries and synchronous global coordination.",
+        "whyItFails": "Global coordination serializes throughput under load, while unbounded retries amplify transient stalls into full outages.",
+        "alternatives": "Compare synchronous strict-consistency paths against bounded asynchronous replication, local caching, or partitioned ownership.",
+        "decision": "When a single bottleneck threatens end-to-end availability, propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to the remaining budget minus hop overhead, and enforce a 10% retry budget.",
+        "tradeOffs": "Gains predictable p99 latency and fault isolation in exchange for explicit bounding, observability, and slightly higher implementation complexity."
+      },
+      "decisionExercise": {
+        "prompt": "When Deadline Propagation & Request Timeout Budgets experiences a sudden 5x traffic spike alongside a slow downstream dependency, which engineering choice best protects system stability?",
+        "options": [
+          {
+            "id": "unbounded-retry",
+            "text": "Increase retry counts and remove client timeouts so every request eventually succeeds.",
+            "correct": false,
+            "feedback": "Unbounded retries multiply load on an already struggling dependency and exhaust worker pools."
+          },
+          {
+            "id": "bounded-isolation",
+            "text": "Enforce strict latency budgets, bounded jittered retries, and graceful fallback or load shedding.",
+            "correct": true,
+            "feedback": "Bounding retries and isolating slow paths preserves healthy capacity and keeps tail latency predictable."
+          }
+        ]
+      }
+    },
+    {
+      "id": "03-naive-solution",
+      "eyebrow": "STAGE 03 · NAIVE SOLUTION",
+      "title": "Naive fixes (absolute UTC epochs & blind multi-hop retries)",
+      "level": "L5 · APPLIED DESIGN",
+      "explanation": {
+        "foundation": "Think of **Naive fixes (absolute UTC epochs & blind multi-hop retries)** as the intuition layer for Deadline Propagation & Request Timeout Budgets: Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+        "core": "Passing an absolute UTC epoch timestamp (`X-Deadline-Epoch`) breaks when nodes have `150 ms` (or multi-second) NTP clock skew, causing downstream servers to reject valid requests immediately. Meanwhile, enabling 3 retries at every hop compounds latency and load exponentially.",
+        "deepDive": "Under heavy load or partial failure, naive fixes (absolute utc epochs & blind multi-hop retries) becomes a critical lever for predictable latency and correctness. Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504."
+      },
+      "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Component Topology",
+        "title": "Naive fixes (absolute UTC epochs & blind multi-hop retries)",
+        "graphNodes": [
+          {
+            "id": "client",
+            "label": "Caller",
+            "role": "ingress",
+            "col": 0,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "entry",
+            "label": "Router / API",
+            "role": "compute",
+            "col": 1,
+            "row": 0,
+            "tone": "tint"
+          },
+          {
+            "id": "worker",
+            "label": "Processor",
+            "role": "storage",
+            "col": 2,
+            "row": 0,
+            "tone": "tint"
+          },
+          {
+            "id": "store",
+            "label": "State Layer",
+            "role": "control",
+            "col": 0,
+            "row": 1,
+            "tone": "tint"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "client",
+            "to": "entry",
+            "label": "request",
+            "style": "solid",
+            "tone": "green"
+          },
+          {
+            "from": "entry",
+            "to": "worker",
+            "label": "dispatch",
+            "style": "solid",
+            "tone": "green"
+          },
+          {
+            "from": "worker",
+            "to": "store",
+            "label": "read/write",
+            "style": "solid",
+            "tone": "green"
+          }
+        ]
+      }
+    },
+    {
+      "id": "04-enterprise-solution",
+      "eyebrow": "STAGE 04 · ENTERPRISE SOLUTION",
+      "title": "Enterprise solution: Relative Deadline Budgets + DB Cancellation + 10% Retry Cap",
+      "level": "L6 · SCALE & TRADE-OFFS",
+      "explanation": {
+        "foundation": "Enforce strict monotonic budgets across Java 21, gRPC, Envoy, and JDBC:",
+        "core": "- **Relative Remaining Duration**: Propagate `grpc-timeout` / `x-envoy-upstream-rq-timeout-ms` (relative ms, immune to `150 ms` NTP skew), subtracting `50-100 ms` hop overhead at each boundary.\n- **Clamp Every Downstream Call**: Set `timeout = min(remaining_budget - hop_overhead_ms, local_max_timeout)`.\n- **Cancel SQL Execution**: Propagate gRPC context cancellation into `Statement.setQueryTimeout()`, `Statement.cancel()`, MySQL `/*+ MAX_EXECUTION_TIME(ms) */`, and `innodb_lock_wait_timeout=5`.\n- **Bounded Retry Budget**: Retry at a single layer only if `remaining_budget >= 2 * p99_hop` and total retries stay within a `10%` Envoy `retry_budget`.",
+        "deepDive": "In production deployments of Deadline Propagation & Request Timeout Budgets, watch how enterprise solution: relative deadline budgets + db cancellation + 10% retry cap interacts with tail latency, retry amplification, and partial failures. Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504."
+      },
+      "sectionDiagram": {
+        "kind": "wal-mvcc",
+        "eyebrow": "Budget Enforcement Stack",
+        "title": "Relative Budget Clamping from Envoy Edge to JDBC Statement",
+        "nodes": [
+          {
+            "label": "Envoy Edge",
+            "role": "3,000ms budget + 10% retry_budget"
+          },
+          {
+            "label": "Hop Interceptor",
+            "role": "min(rem - 75ms, local_max)"
+          },
+          {
+            "label": "gRPC Context",
+            "role": "Skips retry if rem < 2x p99"
+          },
+          {
+            "label": "JDBC / MySQL",
+            "role": "setQueryTimeout + Statement.cancel()"
+          }
+        ],
+        "edges": [
+          {
+            "label": "relative ms header"
+          },
+          {
+            "label": "propagates cancel"
+          }
+        ],
+        "summary": "Relative duration headers neutralize NTP skew while JDBC cancellation frees DB connections immediately on expiry."
+      },
+      "markdownContent": "```java\n// Clamp downstream gRPC + JDBC timeout to remaining request budget\nlong remainingMs = DeadlineContext.remainingMillis(3_000L); // default edge cap\nlong hopBudgetMs = Math.min(remainingMs - 75L, 2_500L);\nif (hopBudgetMs <= 50L) {\n throw new DeadlineExceededException(\"Insufficient budget: \" + remainingMs + \"ms\");\n}\ntry (PreparedStatement ps = conn.prepareStatement(\n \"SELECT /*+ MAX_EXECUTION_TIME(\" + hopBudgetMs + \") */ price FROM pricing WHERE sku = ?\")) {\n ps.setQueryTimeout((int) Math.max(1, Math.ceil(hopBudgetMs / 1000.0)));\n Context.current().addListener(ctx -> { try { ps.cancel(); } catch (SQLException ignored) {} }, cancelExec);\n return ps.executeQuery();\n}\n```",
+      "purpose": "Operational control: configure bounds, failure handling, and safe production defaults."
+    },
+    {
+      "id": "05-system-design-applications",
+      "eyebrow": "STAGE 05 · SYSTEM DESIGN APPLICATIONS",
+      "title": "Where deadline propagation is used in production",
+      "level": "L7 · STAFF / PRINCIPAL",
+      "explanation": {
+        "foundation": "Monotonic deadline propagation is built into modern RPC and service-mesh stacks:",
+        "core": "- **Google Stubby / gRPC**: `grpc-timeout` automatically decrements across hops and cancels downstream RPC trees when a client disconnects.\n- **Envoy Service Mesh**: `x-envoy-upstream-rq-timeout-ms` and `retry_budget` prevent retry amplification across deep microservice graphs.",
+        "deepDive": "In production deployments of Deadline Propagation & Request Timeout Budgets, watch how where deadline propagation is used in production interacts with tail latency, retry amplification, and partial failures. Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504."
+      },
+      "supportingConcepts": [
+        {
+          "slug": "grpc-streaming-rpc",
+          "title": "Concept: gRPC & Streaming RPC",
+          "kind": "concept"
+        },
+        {
+          "slug": "service-mesh-fundamentals",
+          "title": "Concept: Service Mesh Fundamentals",
+          "kind": "concept"
+        },
+        {
+          "slug": "graceful-degradation",
+          "title": "Concept: Graceful Degradation",
+          "kind": "concept"
+        },
+        {
+          "slug": "cascading-gateway-timeouts",
+          "title": "System Design: Cascading 504 Gateway Timeouts",
+          "kind": "problem"
+        }
+      ],
+      "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win."
+    },
+    {
+      "id": "stage-nfr-entity-api-alternatives-deadline-propagation-tim",
+      "eyebrow": "RESHADED SPECIFICATION · NFRS, ENTITY SCHEMA, APIS & ALTERNATIVE DESIGNS",
+      "title": "Non-Functional SLOs, Data Entities, API Contracts & Architectural Alternatives",
+      "level": "deepDive",
+      "purpose": "Specify quantitative NFRs, storage entities/partition keys, idempotent API contracts, and alternative architectures with trade-offs.",
+      "explanation": {
+        "foundation": "**Non-Functional Requirements (NFRs)**:\n- **Availability & Durability**: 99.99% read/write availability (`RPO = 0` on committed state via multi-AZ synchronous replication; `RTO < 30s` automated failover).\n- **Latency & Throughput Budgets**: Sub-15 ms p99 on cached/indexed read paths and sub-50 ms p99 on durable write paths under 3x peak traffic bursts.\n- **Consistency & Isolation**: Strong read-your-writes consistency on primary entity mutations; bounded eventual consistency (< 1s) on asynchronous search/analytics projections.",
+        "core": "**Entity Design & Storage Schema**:\n- `primary_entities` (`entity_id` PK / partition key, `tenant_id`, `state_version BIGINT`, `payload_json`, `updated_at_ms`, `expires_at_ms`): partitioned by `(tenant_id, entity_id)` so hot-path lookups and optimistic CAS updates stay local to a single shard.\n- `idempotency_ledger` (`idempotency_key` PK, `request_hash`, `status`, `response_blob`, `ttl_expires_at`): prevents duplicate side effects on client retries.\n\n**API & Contract Signatures**:\n- `POST /api/v1/deadline-propagation-timeout/mutations` (Headers: `Idempotency-Key`, `X-Tenant-Id`; Body: `{entityId, expectedVersion, payload}` -> `200 OK` / `409 Conflict` / `429 Too Many Requests`).\n- `GET /api/v1/deadline-propagation-timeout/entities/{entityId}` (Query: `consistency=strong|eventual` -> `200 OK` with `ETag` / `404 Not Found`).",
+        "deepDive": "**Alternative Designs & Trade-Off Analysis**:\n- **Alternative A (Single Replicated SQL Primary)**: Simplest operational footprint and full ACID joins; hits single-node write IOPS/lock ceiling at high scale.\n- **Alternative B (Partitioned KV/SQL + Cache-Aside + Async Outbox Log — Chosen)**: Localizes per-entity transactions to one shard, absorbs read skew in distributed caches, and decouples downstream consumers.\n- **Alternative C (Active-Active Multi-Master Global Consensus)**: Lowest regional read latency globally, but incurs cross-region quorum RTT on writes and complex conflict resolution."
+      },
+      "comparison": [
+        {
+          "choice": "Single Replicated SQL Primary",
+          "benefits": [
+            "Write Scalability: Bounded by 1 primary node",
+            "Consistency & Latency: Strong ACID; low single-region latency"
+          ],
+          "costs": [
+            "Operational Complexity: Low (managed primary + replicas)"
+          ]
+        },
+        {
+          "choice": "Partitioned Store + Cache + Async Log (Chosen)",
+          "benefits": [
+            "Write Scalability: Scales linearly across shards",
+            "Consistency & Latency: Strong per-shard writes; fast cached reads"
+          ],
+          "costs": [
+            "Operational Complexity: Moderate (shard routing + outbox lag alerts)"
+          ]
+        },
+        {
+          "choice": "Global Active-Active Multi-Master",
+          "benefits": [
+            "Write Scalability: High multi-region ingest",
+            "Consistency & Latency: Cross-region quorum RTT or CRDT merge lag"
+          ],
+          "costs": [
+            "Operational Complexity: High (conflict resolution + split-brain drills)"
+          ]
+        }
+      ],
+      "decisionFramework": {
+        "problem": "How to architect Deadline Propagation & Request Timeout Budgets to meet strict tail-latency (p99), availability, and data-consistency SLOs without single-shard hotspots or cascading overload.",
+        "naiveSolution": "Route all read and write traffic for Deadline Propagation & Request Timeout Budgets through a single unpartitioned relational primary with synchronous downstream calls and unbounded retries.",
+        "whyItFails": "A single primary hits CPU, lock, and connection limits under burst traffic, synchronous fan-out multiplies p99 latency, and unbounded retries trigger cascading outages during partial dependency slowdowns.",
+        "alternatives": "Compare (1) single replicated primary + read replicas, (2) cache-aside + partitioned storage with async outbox/event log, and (3) active-active multi-region consensus.",
+        "decision": "Partition state by a high-cardinality key to localize hot-path invariants, decouple non-blocking side effects onto partitioned logs, and split degradation into fail-closed mutations vs. bounded fail-open reads.",
+        "tradeOffs": "Trades higher operational complexity and eventual consistency on secondary views for horizontal write scalability, bounded p99 latency, and isolated blast radius."
+      },
+      "decisionExercise": {
+        "prompt": "During a Principal design review for Deadline Propagation & Request Timeout Budgets, peak traffic surges 10x with 40% of requests hitting a single hot partition key while a downstream enrichment dependency slows to 900 ms. Which mitigation protects both correctness and p99 latency?",
+        "options": [
+          {
+            "id": "isolate-hot-key-and-degrade",
+            "text": "Absorb hot-key read spikes with short-TTL local micro-caching + singleflight coalescing (or selective write salting) and trip a circuit breaker with bounded fallback on the slow non-critical enrichment call.",
+            "correct": true,
+            "feedback": "Correct: local coalescing/salting relieves single-shard saturation while circuit-breaking slow non-critical dependencies prevents thread exhaustion."
+          },
+          {
+            "id": "infinite-retries-no-timeout",
+            "text": "Remove client timeouts and configure infinite immediate retries so every request waits until the slow dependency recovers.",
+            "correct": false,
+            "feedback": "Infinite retries without timeouts amplify load into a retry storm and exhaust worker/connection pools fleet-wide."
+          },
+          {
+            "id": "global-2pc-every-request",
+            "text": "Wrap every read and analytics update in a synchronous cross-shard two-phase commit (2PC) transaction.",
+            "correct": false,
+            "feedback": "Global 2PC adds multi-hop locking latency and reduces availability without solving single-key skew."
+          }
+        ]
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "API CONTRACT & IDEMPOTENT DATA PATH",
+        "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+        "actors": [
+          {
+            "id": "Client",
+            "label": "Client"
+          },
+          {
+            "id": "API Gateway",
+            "label": "API Gateway"
+          },
+          {
+            "id": "Primary Shard",
+            "label": "Primary Shard"
+          },
+          {
+            "id": "Async Log",
+            "label": "Async Log"
+          }
+        ],
+        "events": [
+          {
+            "from": "Client",
+            "to": "API Gateway",
+            "label": "1. POST /mutations (Idempotency-Key, expectedVersion)"
+          },
+          {
+            "from": "API Gateway",
+            "to": "Primary Shard",
+            "label": "2. Atomic CAS write + outbox record"
+          },
+          {
+            "from": "Primary Shard",
+            "to": "Async Log",
+            "label": "3. Publish domain event asynchronously"
+          },
+          {
+            "from": "API Gateway",
+            "to": "Client",
+            "label": "4. Return 200 OK with ETag & stateVersion"
+          }
+        ],
+        "summary": "Explicit NFRs, entity keys, idempotent APIs, and alternative comparisons complete the RESHADED specification."
+      },
+      "dataTable": {
+        "title": "Architectural Alternatives & Trade-Off Matrix",
+        "headers": [
+          "Architecture Option",
+          "Write Scalability",
+          "Consistency & Latency",
+          "Operational Complexity"
+        ],
+        "rows": [
+          [
+            "Single Replicated SQL Primary",
+            "Bounded by 1 primary node",
+            "Strong ACID; low single-region latency",
+            "Low (managed primary + replicas)"
+          ],
+          [
+            "Partitioned Store + Cache + Async Log (Chosen)",
+            "Scales linearly across shards",
+            "Strong per-shard writes; fast cached reads",
+            "Moderate (shard routing + outbox lag alerts)"
+          ],
+          [
+            "Global Active-Active Multi-Master",
+            "High multi-region ingest",
+            "Cross-region quorum RTT or CRDT merge lag",
+            "High (conflict resolution + split-brain drills)"
+          ]
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeCheck": {
+      "question": "Why should deadline propagation transmit a *relative remaining duration* (e.g., `grpc-timeout: 1200m`) rather than an absolute UTC timestamp?",
+      "options": [
+        {
+          "id": "a",
+          "text": "Relative durations are immune to NTP clock skew across hosts, whereas absolute timestamps can cause a drifting downstream node to reject valid requests immediately",
+          "correct": true,
+          "feedback": "Correct: subtracting hop overhead from relative remaining time works safely even with 150 ms+ NTP skew."
+        },
+        {
+          "id": "b",
+          "text": "Relative durations automatically cancel running MySQL `UPDATE` statements without `Statement.cancel()`",
+          "correct": false,
+          "feedback": "You still must propagate cancellation to JDBC (`setQueryTimeout`, `Statement.cancel()`, `MAX_EXECUTION_TIME`)."
+        },
+        {
+          "id": "c",
+          "text": "Absolute UTC timestamps cannot be parsed by HTTP/2 headers",
+          "correct": false,
+          "feedback": "HTTP/2 headers can carry any ASCII string; the issue is clock skew between distributed nodes."
+        }
+      ]
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-deadline-propagation-timeout-1",
+        "question": "Why should deadline propagation transmit a *relative remaining duration* (e.g., `grpc-timeout: 1200m`) rather than an absolute UTC timestamp?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Relative durations are immune to NTP clock skew across hosts, whereas absolute timestamps can cause a drifting downstream node to reject valid requests immediately",
+            "correct": true,
+            "feedback": "Correct: subtracting hop overhead from relative remaining time works safely even with 150 ms+ NTP skew."
+          },
+          {
+            "id": "b",
+            "text": "Relative durations automatically cancel running MySQL `UPDATE` statements without `Statement.cancel()`",
+            "correct": false,
+            "feedback": "You still must propagate cancellation to JDBC (`setQueryTimeout`, `Statement.cancel()`, `MAX_EXECUTION_TIME`)."
+          },
+          {
+            "id": "c",
+            "text": "Absolute UTC timestamps cannot be parsed by HTTP/2 headers",
+            "correct": false,
+            "feedback": "HTTP/2 headers can carry any ASCII string; the issue is clock skew between distributed nodes."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Deadline Propagation & Request Timeout Budgets."
+      },
+      {
+        "id": "kc-deadline-propagation-timeout-2",
+        "question": "Regarding 'Why inverted timeouts turn minor slowdowns into total outages', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "b",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          },
+          {
+            "id": "c",
+            "text": "In a 4-hop microservice tree (4,500 RPS, 45 ms normal latency = 202 active threads), teams often configure each layer's timeout independently—putting 30 s at Envoy, 45 s at…",
+            "correct": true,
+            "feedback": "Correct: In a 4-hop microservice tree (4,500 RPS, 45 ms normal latency = 202 active threads), teams often configure each layer's timeout independently—putting 30 s at Envoy, 45 s at…"
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Deadline Propagation & Request Timeout Budgets."
+      },
+      {
+        "id": "kc-deadline-propagation-timeout-3",
+        "question": "Regarding '56,700 pinned threads (28x connection pool exhaustion) and 27x retry storms', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "When PricingDB slows to 12 s on just 12% of requests (540 RPS): 1.",
+            "correct": true,
+            "feedback": "Correct: When PricingDB slows to 12 s on just 12% of requests (540 RPS): 1."
+          },
+          {
+            "id": "b",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "c",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Deadline Propagation & Request Timeout Budgets."
+      },
+      {
+        "id": "kc-deadline-propagation-timeout-4",
+        "question": "In a Principal/Staff interview discussing Deadline Propagation & Request Timeout Budgets under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "**The Core Idea (Beginner):** In a 4-hop microservice tree (`4,500 RPS`, `45 ms` normal latency = `202` active threads), teams often configure each layer's timeout independently—putting `30 s` at Envoy, `45 s` at `OrderService`, and `60 s` with `3` retries at `InventoryService`.\n\n**How It Flows:** Think of Deadline Propagation & Request Timeout Budgets as a clear step-by-step chain: Envoy (3,000ms) -> OrderService -> InventoryService -> PricingDB -> Envoy Edge.\n\n**Why Beginners Should Care:** Propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to the remaining budget minus hop overhead, and enforce a 10% retry budget.",
+      "spark": {
+        "summary": "In a 4-hop microservice tree (`4,500 RPS`, `45 ms` normal latency = `202` active threads), teams often configure each layer's timeout independently—putting `30 s` at Envoy, `45 s` at `OrderService`, and `60 s` with `3` retries at `InventoryService`.",
+        "keyTakeaway": "Propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why inverted timeouts turn minor slowdowns into total outages",
+          "eyebrow": "Beginner Path · Step 01",
+          "purpose": "The mechanism: understand how Why inverted timeouts turn minor slowdowns into total outages works from first principles.",
+          "explanation": "In a 4-hop microservice tree (`4,500 RPS`, `45 ms` normal latency = `202` active threads), teams often configure each layer's timeout independently—putting `30 s` at Envoy, `45 s` at `OrderService`, and `60 s` with `3` retries at `InventoryService`. That **timeout inversion** guarantees downstream services keep burning CPU and DB connections long after the user already received a `504 Gateway Timeout`.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "56,700 pinned threads (28x connection pool exhaustion) and 27x retry storms",
+          "eyebrow": "Beginner Path · Step 02",
+          "purpose": "The problem: see what breaks without 56,700 pinned threads under real concurrency or scale.",
+          "explanation": "When `PricingDB` slows to `12 s` on just `12%` of requests (`540 RPS`): 1. **Zombie Work**: `540 RPS × ~105 s` avg zombie hold = `56,700` blocked threads/connections, exceeding the cluster's `2,000` HikariCP connections (`50 × 40 pods`) by **28x** in 90 seconds. 2.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "Timeout Inversion vs. Deadline Budget",
+            "title": "Zombie 195s Work vs. Monotonic Deadline Cancellation",
+            "actors": [
+              {
+                "id": "envoy",
+                "label": "Envoy (3,000ms)"
+              },
+              {
+                "id": "ord",
+                "label": "OrderService"
+              },
+              {
+                "id": "inv",
+                "label": "InventoryService"
+              },
+              {
+                "id": "db",
+                "label": "PricingDB"
+              }
+            ],
+            "events": [
+              {
+                "from": "envoy",
+                "to": "ord",
+                "label": "x-envoy-upstream-rq-timeout-ms: 3000",
+                "status": "ok"
+              },
+              {
+                "from": "ord",
+                "to": "inv",
+                "label": "grpc-timeout: 2850m (-150ms hop)",
+                "status": "ok"
+              },
+              {
+                "from": "inv",
+                "to": "db",
+                "label": "MAX_EXECUTION_TIME=2700ms + cancel()",
+                "status": "warn"
+              },
+              {
+                "from": "inv",
+                "to": "ord",
+                "label": "Budget < 2x p99 -> skip retry, fail fast",
+                "status": "ok"
+              }
+            ],
+            "summary": "Decrementing relative remaining deadlines across every hop and SQL driver stops zombie work before the edge expires."
+          },
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Naive fixes (absolute UTC epochs & blind multi-hop retries)",
+          "eyebrow": "Beginner Path · Step 03",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "Passing an absolute UTC epoch timestamp (`X-Deadline-Epoch`) breaks when nodes have `150 ms` (or multi-second) NTP clock skew, causing downstream servers to reject valid requests immediately. Meanwhile, enabling 3 retries at every hop compounds latency and load exponentially.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: Relative Deadline Budgets + DB Cancellation + 10% Retry Cap",
+          "eyebrow": "Beginner Path · Step 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Enforce strict monotonic budgets across Java 21, gRPC, Envoy, and JDBC: **Relative Remaining Duration**: Propagate `grpc-timeout` / `x-envoy-upstream-rq-timeout-ms` (relative ms, immune to `150 ms` NTP skew), subtracting `50-100 ms` hop overhead at each boundary. **Clamp Every Downstream Call**: Set `timeout = min(remaining_budget - hop_overhead_ms, local_max_timeout)`.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "wal-mvcc",
+            "eyebrow": "Budget Enforcement Stack",
+            "title": "Relative Budget Clamping from Envoy Edge to JDBC Statement",
+            "nodes": [
+              {
+                "label": "Envoy Edge",
+                "role": "3,000ms budget + 10% retry_budget"
+              },
+              {
+                "label": "Hop Interceptor",
+                "role": "min(rem - 75ms, local_max)"
+              },
+              {
+                "label": "gRPC Context",
+                "role": "Skips retry if rem < 2x p99"
+              },
+              {
+                "label": "JDBC / MySQL",
+                "role": "setQueryTimeout + Statement.cancel()"
+              }
+            ],
+            "edges": [
+              {
+                "label": "relative ms header"
+              },
+              {
+                "label": "propagates cancel"
+              }
+            ],
+            "summary": "Relative duration headers neutralize NTP skew while JDBC cancellation frees DB connections immediately on expiry."
+          },
+          "level": "L3 · FOUNDATIONS"
+        }
+      ],
+      "finalSummary": "Propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to.",
+      "summary": "Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to the remaining budget minus hop overhead, and enforce a 10% retry budget."
+    },
+    "intermediate": {
+      "byteSummary": "**Core Mechanics:** In a 4-hop microservice tree (`4,500 RPS`, `45 ms` normal latency = `202` active threads), teams often configure each layer's timeout independently—putting `30 s` at Envoy, `45 s` at `OrderService`, and `60 s` with `3` retries at `InventoryService`.\n\n**Visual & Structural Flow:** Depicts Zombie 195s Work vs. Monotonic Deadline Cancellation (Envoy (3,000ms) -> OrderService -> InventoryService -> PricingDB); Relative Budget Clamping from Envoy Edge to JDBC Statement (Envoy Edge -> Hop Interceptor -> gRPC Context -> JDBC / MySQL).\n\n**Trade-Offs & Production:** Passing an absolute UTC epoch timestamp (`X-Deadline-Epoch`) breaks when nodes have `150 ms` (or multi-second) NTP clock skew, causing downstream servers to reject valid requests immediately. Monotonic deadline propagation is built into modern RPC and service-mesh stacks: **Google Stubby / gRPC**: `grpc-timeout` automatically decrements across hops and cancels downstream RPC trees when a client disconnects.\n\n**Failure Modes & Application:** Monotonic deadline propagation is built into modern RPC and service-mesh stacks: **Google Stubby / gRPC**: `grpc-timeout` automatically decrements across hops and cancels downstream RPC trees when a client disconnects.",
+      "spark": {
+        "summary": "Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504.",
+        "keyTakeaway": "Propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to the remaining budget minus hop overhead, and enforce a 10% retry budget."
+      },
+      "summary": "Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to the remaining budget minus hop overhead, and enforce a 10% retry budget."
+    },
+    "advanced": {
+      "byteSummary": "**Internals & Invariants (Advanced):** Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504.\n\n**Production Trade-Offs:** Passing an absolute UTC epoch timestamp (`X-Deadline-Epoch`) breaks when nodes have `150 ms` (or multi-second) NTP clock skew, causing downstream servers to reject valid requests immediately.\n\n**Failure Modes & Edge Cases:** Monotonic deadline propagation is built into modern RPC and service-mesh stacks: **Google Stubby / gRPC**: `grpc-timeout` automatically decrements across hops and cancels downstream RPC trees when a client disconnects.\n\n**Principal Takeaway:** Propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to the remaining budget minus hop overhead, and enforce a 10% retry budget.",
+      "spark": {
+        "summary": "Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504.",
+        "keyTakeaway": "Propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to the remaining budget minus hop overhead, and enforce a 10% retry budget."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why inverted timeouts turn minor slowdowns into total outages",
+          "eyebrow": "Advanced Path · Stage 01",
+          "purpose": "The mechanism: understand how Why inverted timeouts turn minor slowdowns into total outages works from first principles.",
+          "explanation": "In a 4-hop microservice tree (`4,500 RPS`, `45 ms` normal latency = `202` active threads), teams often configure each layer's timeout independently—putting `30 s` at Envoy, `45 s` at `OrderService`, and `60 s` with `3` retries at `InventoryService`. That **timeout inversion** guarantees downstream services keep burning CPU and DB connections long after the user already received a `504 Gateway Timeout`.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L4 · FUNDAMENTALS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "56,700 pinned threads (28x connection pool exhaustion) and 27x retry storms",
+          "eyebrow": "Advanced Path · Stage 02",
+          "purpose": "The problem: see what breaks without 56,700 pinned threads under real concurrency or scale.",
+          "explanation": "When `PricingDB` slows to `12 s` on just `12%` of requests (`540 RPS`):\n\n1. **Zombie Work**: `540 RPS × ~105 s` avg zombie hold = `56,700` blocked threads/connections, exceeding the cluster's `2,000` HikariCP connections (`50 × 40 pods`) by **28x** in 90 seconds.\n2. **Retry Amplification**: 3 retries across 3 hops can multiply 1 failing request into `27` downstream calls.\n3. **Orphaned DB Queries**: Even if HTTP threads abort, MySQL/PostgreSQL keeps executing uncancelled SQL.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "Timeout Inversion vs. Deadline Budget",
+            "title": "Zombie 195s Work vs. Monotonic Deadline Cancellation",
+            "actors": [
+              {
+                "id": "envoy",
+                "label": "Envoy (3,000ms)"
+              },
+              {
+                "id": "ord",
+                "label": "OrderService"
+              },
+              {
+                "id": "inv",
+                "label": "InventoryService"
+              },
+              {
+                "id": "db",
+                "label": "PricingDB"
+              }
+            ],
+            "events": [
+              {
+                "from": "envoy",
+                "to": "ord",
+                "label": "x-envoy-upstream-rq-timeout-ms: 3000",
+                "status": "ok"
+              },
+              {
+                "from": "ord",
+                "to": "inv",
+                "label": "grpc-timeout: 2850m (-150ms hop)",
+                "status": "ok"
+              },
+              {
+                "from": "inv",
+                "to": "db",
+                "label": "MAX_EXECUTION_TIME=2700ms + cancel()",
+                "status": "warn"
+              },
+              {
+                "from": "inv",
+                "to": "ord",
+                "label": "Budget < 2x p99 -> skip retry, fail fast",
+                "status": "ok"
+              }
+            ],
+            "summary": "Decrementing relative remaining deadlines across every hop and SQL driver stops zombie work before the edge expires."
+          },
+          "level": "L5 · APPLIED DESIGN"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Naive fixes (absolute UTC epochs & blind multi-hop retries)",
+          "eyebrow": "Advanced Path · Stage 03",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "Passing an absolute UTC epoch timestamp (`X-Deadline-Epoch`) breaks when nodes have `150 ms` (or multi-second) NTP clock skew, causing downstream servers to reject valid requests immediately. Meanwhile, enabling 3 retries at every hop compounds latency and load exponentially.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 · APPLIED DESIGN"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: Relative Deadline Budgets + DB Cancellation + 10% Retry Cap",
+          "eyebrow": "Advanced Path · Stage 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Enforce strict monotonic budgets across Java 21, gRPC, Envoy, and JDBC:\n\n- **Relative Remaining Duration**: Propagate `grpc-timeout` / `x-envoy-upstream-rq-timeout-ms` (relative ms, immune to `150 ms` NTP skew), subtracting `50-100 ms` hop overhead at each boundary.\n- **Clamp Every Downstream Call**: Set `timeout = min(remaining_budget - hop_overhead_ms, local_max_timeout)`.\n- **Cancel SQL Execution**: Propagate gRPC context cancellation into `Statement.setQueryTimeout()`, `Statement.cancel()`, MySQL `/*+ MAX_EXECUTION_TIME(ms) */`, and `innodb_lock_wait_timeout=5`.\n- **Bounded Retry Budget**: Retry at a single layer only if `remaining_budget >= 2 * p99_hop` and total retries stay within a `10%` Envoy `retry_budget`.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "wal-mvcc",
+            "eyebrow": "Budget Enforcement Stack",
+            "title": "Relative Budget Clamping from Envoy Edge to JDBC Statement",
+            "nodes": [
+              {
+                "label": "Envoy Edge",
+                "role": "3,000ms budget + 10% retry_budget"
+              },
+              {
+                "label": "Hop Interceptor",
+                "role": "min(rem - 75ms, local_max)"
+              },
+              {
+                "label": "gRPC Context",
+                "role": "Skips retry if rem < 2x p99"
+              },
+              {
+                "label": "JDBC / MySQL",
+                "role": "setQueryTimeout + Statement.cancel()"
+              }
+            ],
+            "edges": [
+              {
+                "label": "relative ms header"
+              },
+              {
+                "label": "propagates cancel"
+              }
+            ],
+            "summary": "Relative duration headers neutralize NTP skew while JDBC cancellation frees DB connections immediately on expiry."
+          },
+          "level": "L6 · SCALE & TRADE-OFFS"
+        },
+        {
+          "id": "05-system-design-applications",
+          "title": "Where deadline propagation is used in production",
+          "eyebrow": "Advanced Path · Stage 05",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "Monotonic deadline propagation is built into modern RPC and service-mesh stacks:\n\n- **Google Stubby / gRPC**: `grpc-timeout` automatically decrements across hops and cancels downstream RPC trees when a client disconnects.\n- **Envoy Service Mesh**: `x-envoy-upstream-rq-timeout-ms` and `retry_budget` prevent retry amplification across deep microservice graphs.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L7 · STAFF / PRINCIPAL"
+        }
+      ],
+      "finalSummary": "Propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to the remaining budget minus hop overhead, and enforce a 10% retry budget.",
+      "summary": "Timeout inversion (downstream timeouts larger than upstream timeouts) lets backend services and databases keep grinding on zombie requests for 100-195 seconds after Envoy already returned 504.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, propagate monotonic relative remaining deadlines (`grpc-timeout` / `X-Timeout-Remaining-Ms`), clamp every RPC and SQL query (`Statement.setQueryTimeout` + `MAX_EXECUTION_TIME`) to the remaining budget minus hop overhead, and enforce a 10% retry budget."
+    }
+  },
+  "pedagogicalFramework": "RESHADED",
+  "simulation": {
+    "title": "Deadline Propagation & Request Timeout Budgets — Interactive Walkthrough",
+    "nodes": [
+      {
+        "id": "client",
+        "label": "Caller",
+        "role": "Input Workload"
+      },
+      {
+        "id": "entry",
+        "label": "Router / API",
+        "role": "Admission Control"
+      },
+      {
+        "id": "worker",
+        "label": "Processor",
+        "role": "Domain Logic"
+      },
+      {
+        "id": "store",
+        "label": "State Layer",
+        "role": "Durable Store"
+      }
+    ],
+    "edges": [
+      {
+        "from": "client",
+        "to": "entry",
+        "label": "request"
+      },
+      {
+        "from": "entry",
+        "to": "worker",
+        "label": "dispatch"
+      },
+      {
+        "from": "worker",
+        "to": "store",
+        "label": "read/write"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Why inverted timeouts turn minor slowdowns into total outages",
+        "actionLabel": "request",
+        "status": "healthy",
+        "activeNodeIds": [
+          "client",
+          "entry"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "phase": "request",
+          "p99_ms": 6,
+          "status": "nominal"
+        },
+        "explanation": "Caller sends work to Router / API (Why inverted timeouts turn minor slowdowns into total outages)."
+      },
+      {
+        "stepNumber": 2,
+        "title": "56,700 pinned threads (28x connection pool exhaustion) and 27x retry storms",
+        "actionLabel": "dispatch",
+        "status": "healthy",
+        "activeNodeIds": [
+          "entry",
+          "worker"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "phase": "dispatch",
+          "p99_ms": 14,
+          "throughput": "peak"
+        },
+        "explanation": "Router / API coordinates with Processor while preserving the core invariant (56,700 pinned threads (28x connection pool exhaustion) and 27x retry storms)."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Naive fixes (absolute UTC epochs & blind multi-hop retries)",
+        "actionLabel": "Handle spike or partial fault",
+        "status": "warning",
+        "activeNodeIds": [
+          "worker",
+          "store"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Contention / Fallback",
+          "p99_ms": 48,
+          "guarded": "true"
+        },
+        "explanation": "Under load skew or dependency lag, State Layer absorbs pressure without cascading (Naive fixes (absolute UTC epochs & blind multi-hop retries))."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Where deadline propagation is used in production",
+        "actionLabel": "Converge within SLO",
+        "status": "healthy",
+        "activeNodeIds": [
+          "client",
+          "entry",
+          "worker",
+          "store"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Converged",
+          "p99_ms": 9,
+          "errors": 0
+        },
+        "explanation": "The system stabilizes cleanly within its latency and correctness budget (Where deadline propagation is used in production)."
+      }
+    ]
+  },
+  "prerequisites": [
+    {
+      "title": "RESHADED Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Deadline Propagation & Request Timeout Budgets before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ]
+}

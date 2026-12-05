@@ -1,0 +1,1063 @@
+{
+  "id": "concept-jwt-validation-pitfalls",
+  "slug": "jwt-validation-pitfalls",
+  "name": "JWT Validation Pitfalls & Hardening (RFC 8725)",
+  "domain": "Security & Auth",
+  "tagline": "Preventing catastrophic JWT signature bypasses by enforcing server-side algorithm allowlists, pinned JWKS URLs, and strict iss/aud/exp claims.",
+  "purpose": "Build a progressive mental model of JWT security\u2014from alg:none and RS256-to-HS256 key confusion to kid SQL/path injection, jku SSRF, and JWKS cache-busting DoS.",
+  "spark": {
+    "summary": "Stateless JSON Web Tokens fail catastrophically when verifiers trust header fields (`alg`, `kid`, `jku`), skip audience/issuer checks, or confuse asymmetric public keys with HMAC secrets.",
+    "keyTakeaway": "When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification.",
+    "byteSummary": "**Core Mechanics:** A signed JWT (`JWS`) has three Base64URL segments: `header.payload.signature`.\n\n**Visual & Structural Flow:** Depicts How RS256-to-HS256 Forgery Works \u2014 And How Allowlists Block It (Attacker -> Naive Verifier -> Hardened Verifier); API Gateway (Pinned JWKS Cache) -> Rate-Limited IdP -> Internal mTLS (Bearer JWT -> Envoy jwt_authn -> Pinned JWKS URL -> Internal Service).\n\n**Trade-Offs & Production:** Compare `ES256`/`RS256`, `HS256`, and opaque reference tokens across key distribution, revocation, and CPU cost. Terminate JWT validation at the API Gateway (Envoy `jwt_authn` with `remote_jwks` + `async_fetch`), and forward verified internal claims via mTLS.\n\n**Failure Modes & Application:** Defend against `alg: none`, RS256-to-HS256 key confusion (CVE-2015-9235), `kid` SQL/path injection, `jku` SSRF, and JWKS cache-busting DoS; pair short-lived JWTs with a Redis `jti` blocklist when instant revocation is required."
+  },
+  "learningJourney": [
+    {
+      "id": "01-what-it-is",
+      "eyebrow": "STAGE 01 \u00b7 WHAT IT IS",
+      "title": "What Makes JWT Headers Dangerous When Trusted Blindly",
+      "level": "L4 \u00b7 FUNDAMENTALS",
+      "explanation": {
+        "foundation": "A signed JWT (`JWS`) has three Base64URL segments: `header.payload.signature`. Because the **header is unauthenticated** until the signature is verified, trusting it lets an attacker dictate how the token is validated\u2014via `alg` (algorithm), `kid` (key ID), or optional `jku` (JWKS URL).",
+        "core": "Naive verifiers that obey those header hints fall victim to three classic exploits: **`alg: none`** (stripping the signature), **Key Confusion (CVE-2015-9235)** (forging an `HS256` token signed with the server's *public* RSA key), and **`jku` SSRF** (pointing the verifier to an attacker-hosted JWKS).",
+        "deepDive": "In CVE-2015-9235 (`jsonwebtoken` < 4.2.2) and similar early JWT libraries, the verifier passed a single key parameter without an explicit algorithm allowlist. When an attacker changed the header to `alg: HS256` and signed the forged payload using the server's public RSA PEM bytes as the HMAC secret, the verifier switched from RSA signature verification to HMAC verification and accepted the token. Similarly, `alg: none` with an empty signature bypassed authentication entirely whenever libraries treated `none` as a valid signing mode."
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "Key Confusion Attack",
+        "title": "How RS256-to-HS256 Forgery Works \u2014 And How Allowlists Block It",
+        "actors": [
+          {
+            "id": "atk",
+            "label": "Attacker"
+          },
+          {
+            "id": "srv",
+            "label": "Naive Verifier"
+          },
+          {
+            "id": "sec",
+            "label": "Hardened Verifier"
+          }
+        ],
+        "events": [
+          {
+            "from": "atk",
+            "label": "Sign admin JWT with HS256(pubKey)",
+            "to": "srv",
+            "status": "fail"
+          },
+          {
+            "from": "srv",
+            "label": "Reads header alg=HS256 -> FORGED!",
+            "to": "srv",
+            "status": "fail"
+          },
+          {
+            "from": "atk",
+            "label": "Send same forged token",
+            "to": "sec",
+            "status": "warn"
+          },
+          {
+            "from": "sec",
+            "label": "Enforce algorithms=['RS256'] -> 401",
+            "to": "atk",
+            "status": "ok"
+          }
+        ],
+        "summary": "Always hardcode the expected algorithm list server-side\u2014never read `alg` from the untrusted JWT header."
+      },
+      "purpose": "The mechanism: understand why trusting unauthenticated JWT headers breaks signature verification."
+    },
+    {
+      "id": "02-why-we-need-it",
+      "eyebrow": "STAGE 02 \u00b7 WHY WE NEED IT",
+      "title": "Why `kid` Injection, `jku` SSRF & Missing `aud` Checks Breach APIs",
+      "level": "L4 \u00b7 FUNDAMENTALS",
+      "explanation": {
+        "foundation": "Pinning `alg` blocks signature-stripping and key confusion, but it does not stop header injection, server-side request forgery (SSRF), cross-service token replay, or availability attacks against your Identity Provider (IdP).",
+        "core": "Even with `alg` pinned, four other pitfalls break production auth: (1) interpolating `kid` into SQL or a file path (`../../dev/null` signs with empty key), (2) missing `aud` validation lets a token minted for `service-a` be replayed against `billing-api`, (3) unencrypted JWS payloads are readable by anyone (Base64 != encryption), and (4) unknown `kid`s triggering live JWKS fetches enable **JWKS cache-busting DoS**.",
+        "deepDive": "Each of these failures turns a local cryptographic check into an external exploit or outage vector: `jku`/`x5u` headers let attackers probe internal metadata endpoints (`169.254.169.254`), unsanitized `kid` lookups leak database rows or local files, and a flood of tokens with random `kid` values forces unthrottled verifiers to hammer the IdP's `/.well-known/jwks.json` endpoint\u2014exhausting connection pools and spiking auth p99 latency."
+      },
+      "ideas": [
+        {
+          "title": "Pin Trusted JWKS + Rate-Limit Refreshes",
+          "description": "Ignore `jku`/`x5u` headers completely. Fetch keys only from your pinned IdP URL, cache for 5\u201315 minutes, and rate-limit unknown-`kid` refreshes (max once per 60s)."
+        },
+        {
+          "title": "Validate `iss`, `aud`, `exp`, `nbf`",
+          "description": "Require `iss` == your IdP, `aud` == this exact service, and `exp`/`nbf` within bounded clock skew (`<= 60s`)."
+        }
+      ],
+      "purpose": "The problem: see how `kid` injection, `jku` SSRF, missing `aud` checks, and JWKS cache-busting break production APIs.",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Request & State Flow",
+        "title": "Why `kid` Injection, `jku` SSRF & Missing `aud` Checks Breach APIs",
+        "graphNodes": [
+          {
+            "id": "in",
+            "label": "Workload & Constraints",
+            "role": "Bounds & SLOs",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "mid",
+            "label": "Why `kid` Injection, `jku` SSRF & Mi",
+            "role": "Invariant path",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "out",
+            "label": "Verified State",
+            "role": "Bounded outcome",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "in",
+            "to": "mid",
+            "label": "Bounds & SLOs"
+          },
+          {
+            "from": "mid",
+            "to": "out",
+            "label": "Invariant path"
+          }
+        ]
+      },
+      "decisionFramework": {
+        "problem": "How to verify JWTs across distributed services without falling prey to header-driven signature bypasses, SSRF, cross-service replay, or JWKS cache-busting DoS.",
+        "naiveSolution": "Read `alg`, `jku`, and `kid` directly from the unverified JWT header and fetch remote keys synchronously on every cache miss.",
+        "whyItFails": "Attackers can forge `HS256` signatures with public RSA keys, redirect `jku` fetches to internal endpoints, replay tokens across services lacking `aud` checks, or flood unknown `kid` values to overwhelm the IdP.",
+        "alternatives": "Compare local JWKS caching with a 60s unknown-`kid` refresh cooldown, background async JWKS pre-fetching at the edge gateway, or opaque reference tokens backed by Redis introspection.",
+        "decision": "When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints with rate-limited refreshes, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification.",
+        "tradeOffs": "Eliminates header-based exploits and IdP thundering herds, at the cost of a bounded key-rotation propagation window (typically 60s\u2013600s) and explicit `aud` configuration per service."
+      },
+      "decisionExercise": {
+        "prompt": "During a traffic spike, an attacker sends 10,000 requests/sec with randomized `kid` values in JWT headers. Your verifier currently triggers a synchronous HTTPS fetch to the IdP JWKS endpoint whenever a `kid` is missing from cache. Which change best protects availability without breaking legitimate key rotation?",
+        "options": [
+          {
+            "id": "unbounded-fetch",
+            "text": "Increase the IdP HTTP client timeout and retry unknown `kid` fetches 3 times so rotated keys are never missed.",
+            "correct": false,
+            "feedback": "Synchronous retries on unknown `kid` values amplify the cache-busting flood and exhaust worker threads and IdP capacity."
+          },
+          {
+            "id": "cooldown-cache",
+            "text": "Rate-limit unknown-`kid` JWKS refreshes with a 60s cooldown (or background `async_fetch`) and immediately reject unknown `kid`s with 401 while the cooldown is active.",
+            "correct": true,
+            "feedback": "A refresh cooldown bounds IdP traffic to at most 1 fetch per interval, neutralizing cache-busting DoS while still picking up legitimate key rotations."
+          }
+        ]
+      }
+    },
+    {
+      "id": "03-where-it-is-used",
+      "eyebrow": "STAGE 03 \u00b7 WHERE IT IS USED",
+      "title": "Where Stateless JWTs Fit (and Where Opaque Session Tokens Win)",
+      "level": "L5 \u00b7 APPLIED DESIGN",
+      "explanation": {
+        "foundation": "Stateless JWTs are not a universal replacement for session cookies: choosing them trades instant revocation for zero per-request auth-store lookups.",
+        "core": "Short-lived JWTs excel for stateless microservice/gateway auth; opaque reference tokens win when instant global logout is mandatory.",
+        "deepDive": "For service-to-service and edge API auth with 5\u201315 minute TTLs, locally verified `ES256`/`RS256` JWTs keep auth latency under 1 ms without hitting a central database. For browser sessions requiring immediate permission downgrade or forced logout, opaque session IDs backed by Redis (or short-lived JWTs paired with a Redis `jti` revocation blocklist) prevent stale tokens from remaining valid until `exp`."
+      },
+      "comparison": [
+        {
+          "choice": "Good Candidate: Short-Lived Service/API Auth (5\u201315 min)",
+          "benefits": [
+            "Local `ES256`/`RS256` verification via cached JWKS eliminates per-request IdP hops."
+          ],
+          "costs": [
+            "Compromised tokens stay valid until `exp` unless paired with a Redis revocation blocklist."
+          ]
+        },
+        {
+          "choice": "Avoid: Long-Lived Browser Sessions Needing Instant Revocation",
+          "benefits": [
+            "Opaque session IDs backed by Redis/DB revoke immediately on logout or role downgrade."
+          ],
+          "costs": [
+            "Stateless JWTs cannot be revoked mid-TTL without re-introducing stateful lookups."
+          ]
+        },
+        {
+          "choice": "Avoid: Sensitive PII in Unencrypted JWS",
+          "benefits": [
+            "Keep payloads minimal (`sub`, `scope`, `exp`) or use JWE if confidential claims are required."
+          ],
+          "costs": [
+            "Putting JWTs in URLs leaks tokens into browser history, proxy logs, and `Referer` headers."
+          ]
+        }
+      ],
+      "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win."
+    },
+    {
+      "id": "04-how-it-is-managed",
+      "eyebrow": "STAGE 04 \u00b7 HOW IT IS MANAGED",
+      "title": "RFC 8725 Hardened JWT Verification in Python",
+      "level": "L5 \u00b7 APPLIED DESIGN",
+      "explanation": {
+        "foundation": "Hardening JWT verification means locking down both cryptographic parsing and outbound JWKS network behavior before any claim is trusted.",
+        "core": "Use an RFC 8725-compliant library (`PyJWT >= 2.8`, `nimbus-jose-jwt`, `jose`), pin `algorithms=['ES256', 'RS256']`, require `exp`, `iss`, and `aud`, and transmit tokens strictly in `Authorization: Bearer` headers.",
+        "deepDive": "Configure explicit HTTP timeouts (e.g., `timeout=5`) on `PyJWKClient`, bound clock-skew `leeway` to `<= 30\u201360s`, reject empty or malformed tokens before network calls, and rate-limit unknown-`kid` JWKS refreshes (e.g., at most once per 60s) so an attacker cannot trigger an IdP DoS."
+      },
+      "markdownContent": "```python\nimport time\nimport threading\nimport jwt\nfrom jwt import PyJWKClient, PyJWKClientError, InvalidTokenError\n\n# Pinned IdP JWKS endpoint (never read jku/x5u from token) with bounded HTTP timeout\nJWKS_CLIENT = PyJWKClient(\n \"https://auth.example.com/.well-known/jwks.json\",\n cache_keys=True,\n lifespan=600,\n timeout=5,\n)\n_refresh_lock = threading.Lock()\n_last_unknown_kid_refresh = 0.0\nREFRESH_COOLDOWN_SECONDS = 60\n\ndef verify_access_token(token: str) -> dict:\n if not token or not isinstance(token, str):\n raise InvalidTokenError(\"Missing or empty bearer token\")\n\n try:\n signing_key = JWKS_CLIENT.get_signing_key_from_jwt(token)\n except PyJWKClientError:\n now = time.monotonic()\n with _refresh_lock:\n global _last_unknown_kid_refresh\n if now - _last_unknown_kid_refresh < REFRESH_COOLDOWN_SECONDS:\n raise InvalidTokenError(\"Unknown kid rejected during JWKS refresh cooldown\")\n _last_unknown_kid_refresh = now\n signing_key = JWKS_CLIENT.get_signing_key_from_jwt(token)\n\n return jwt.decode(\n token,\n signing_key.key,\n algorithms=[\"ES256\", \"RS256\"], # Strict server-side allowlist; blocks alg=none & HS256\n audience=\"https://api.example.com/billing\",\n issuer=\"https://auth.example.com/\",\n options={\"require\": [\"exp\", \"iss\", \"aud\", \"sub\"]},\n leeway=30,\n )\n```",
+      "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Design Trade-Off",
+        "title": "RFC 8725 Hardened JWT Verification in Python",
+        "before": {
+          "label": "Long-Lived Bearer + Implicit Trust",
+          "metrics": [
+            "Stolen token works everywhere",
+            "JWKS rotation triggers 500s",
+            "Confused-deputy escalation"
+          ]
+        },
+        "after": {
+          "label": "Short-Lived mTLS + Scoped Claims",
+          "metrics": [
+            "Stale-while-revalidate JWKS",
+            "Strict alg/aud/iss pinning",
+            "Least-privilege hop attenuation"
+          ]
+        }
+      }
+    },
+    {
+      "id": "05-alternatives",
+      "eyebrow": "STAGE 05 \u00b7 ALTERNATIVES",
+      "title": "Alternatives: Asymmetric JWT (ES256) vs. Symmetric (HS256) vs. Opaque Tokens",
+      "level": "L6 \u00b7 SCALE & TRADE-OFFS",
+      "explanation": {
+        "foundation": "Choosing between `ES256`, `RS256`, `HS256`, and opaque tokens determines your key-distribution blast radius, per-request CPU/network cost, and revocation latency.",
+        "core": "Compare token formats across key distribution, revocation, and CPU cost.",
+        "deepDive": "Asymmetric tokens (`ES256`/`RS256`) isolate signing keys to the IdP so a compromised resource server cannot mint tokens, whereas `HS256` shares a single secret across every verifier. Opaque tokens eliminate client-visible claims and support instant revocation, at the cost of a synchronous Redis or auth-store lookup per request."
+      },
+      "comparison": [
+        {
+          "choice": "Asymmetric JWT (`ES256` / `RS256`)",
+          "benefits": [
+            "Resource servers only hold public keys; a compromised API pod cannot mint tokens."
+          ],
+          "costs": [
+            "Much slower signature math than `HS256` (<1 \u00b5s): `RS256` verification takes ~30\u201350 \u00b5s (signing ~1\u20132 ms), while `ES256` verification takes ~100\u2013150 \u00b5s with smaller 64-byte signatures and faster ~50\u2013100 \u00b5s signing."
+          ]
+        },
+        {
+          "choice": "Symmetric JWT (`HS256`)",
+          "benefits": [
+            "Fastest signing/verification; requires >=256 bits of CSPRNG secret entropy."
+          ],
+          "costs": [
+            "Every verifier shares the signing secret, expanding blast radius if one service is breached."
+          ]
+        },
+        {
+          "choice": "Opaque Reference Token + Redis Introspection",
+          "benefits": [
+            "Instant global revocation and zero payload exposure to browsers."
+          ],
+          "costs": [
+            "Adds a Redis/auth-store network lookup on every API request."
+          ]
+        }
+      ],
+      "purpose": "The trade-off: compare competing approaches across latency, consistency, and operational cost.",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Component Topology",
+        "title": "Alternatives: Asymmetric JWT (ES256) vs. Symmetric (HS256) vs. Opaque Tokens",
+        "graphNodes": [
+          {
+            "id": "client",
+            "label": "Client",
+            "role": "ingress",
+            "col": 0,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "pep",
+            "label": "Edge Gateway",
+            "role": "compute",
+            "col": 1,
+            "row": 0,
+            "tone": "tint"
+          },
+          {
+            "id": "idp",
+            "label": "JWKS / Vault",
+            "role": "storage",
+            "col": 2,
+            "row": 0,
+            "tone": "tint"
+          },
+          {
+            "id": "api",
+            "label": "Target Service",
+            "role": "control",
+            "col": 0,
+            "row": 1,
+            "tone": "tint"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "client",
+            "to": "pep",
+            "label": "Bearer / mTLS",
+            "style": "solid",
+            "tone": "green"
+          },
+          {
+            "from": "pep",
+            "to": "idp",
+            "label": "key lookup",
+            "style": "solid",
+            "tone": "green"
+          },
+          {
+            "from": "pep",
+            "to": "api",
+            "label": "scoped call",
+            "style": "solid",
+            "tone": "green"
+          }
+        ]
+      }
+    },
+    {
+      "id": "06-production-architecture",
+      "eyebrow": "STAGE 06 \u00b7 PRODUCTION ARCHITECTURE",
+      "title": "Production Auth: Edge Gateway JWKS Cache + Short-Lived Claims",
+      "level": "L7 \u00b7 STAFF / PRINCIPAL",
+      "explanation": {
+        "foundation": "Centralizing JWT verification at an edge proxy prevents individual microservices from drifting into insecure library defaults or unthrottled JWKS fetches.",
+        "core": "Terminate JWT validation at the API Gateway (Envoy `jwt_authn`), cache JWKS with `remote_jwks` (`cache_duration` + `async_fetch`), and forward verified internal claims via mTLS.",
+        "deepDive": "At 50k RPS, synchronous JWKS misses or per-pod fetches overwhelm the IdP, whereas local `ES256` verification (~100\u2013150 \u00b5s/req) keeps auth on the gateway with zero IdP hops. In Envoy's `jwt_authn` filter, configuring `remote_jwks` with `cache_duration` (default 10m) and `async_fetch` proactively refreshes keys on the main thread before expiry\u2014with `failed_refetch_duration` backing off failed IdP calls\u2014so request-path threads never stall on JWKS misses and stale cached keys still validate existing tokens if the IdP is briefly unreachable (while unknown/expired signatures fail closed). The trade-off is that the gateway becomes a critical auth enforcement tier: internal services must authenticate the gateway via mTLS and trust its forwarded identity headers (or re-verify claims locally for defense in depth)."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Gateway Auth Flow",
+        "title": "API Gateway (Pinned JWKS Cache) -> Rate-Limited IdP -> Internal mTLS",
+        "before": {
+          "label": "Bearer JWT",
+          "metrics": [
+            "Authorization Header",
+            "Authorization Header"
+          ],
+          "steps": [
+            "Centralizing JWT verification at an edge proxy prevents individual microservices from drifting into insecure l.",
+            "Traverse Bearer JWT without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "Internal Service",
+          "metrics": [
+            "Verified mTLS Claims",
+            "No Header Trust"
+          ],
+          "steps": [
+            "Route through Envoy jwt_authn (Pinned ES256 + aud/iss)",
+            "Route through Pinned JWKS URL (60s Refresh Cooldown)",
+            "Route through Internal Service (Verified mTLS Claims)"
+          ]
+        },
+        "cards": [
+          {
+            "label": "No Header Trust",
+            "detail": "Gateway ignores jku/x5u and rejects any alg outside [ES256, RS256]."
+          },
+          {
+            "label": "kid DoS Shield",
+            "detail": "Unknown kid triggers at most 1 JWKS refresh per 60s, blocking cache-busting floods."
+          },
+          {
+            "label": "Strict Scoping",
+            "detail": "aud claim binds each token to its intended target service."
+          }
+        ],
+        "summary": "Centralizing RFC 8725 validation at the gateway with a rate-limited JWKS cache eliminates per-service auth bugs."
+      },
+      "purpose": "Production architecture: see how the components compose end to end under real load."
+    },
+    {
+      "id": "07-problems-and-further-reading",
+      "eyebrow": "STAGE 07 \u00b7 PROBLEMS SOLVED & FURTHER DEEP DIVE",
+      "title": "TLS Rotation, HTTP Security & Idempotent APIs",
+      "level": "L7 \u00b7 STAFF / PRINCIPAL",
+      "explanation": {
+        "foundation": "Token verification sits on top of transport security and HTTP caching\u2014mistakes in TLS key rotation or `Cache-Control` headers can undermine even strict RFC 8725 JWT validation.",
+        "core": "Explore automated certificate rotation, HTTP semantics, and API security patterns.",
+        "deepDive": "Connect JWKS key rotation discipline to automated TLS certificate rotation, avoid handshake storms when edge proxies reload credentials, and enforce `Cache-Control: no-store` on authenticated responses so CDNs or shared proxies never cache user-scoped JWT payloads."
+      },
+      "supportingConcepts": [
+        {
+          "slug": "automated-tls-certificate",
+          "title": "Problem: Automated TLS Certificate Rotation",
+          "kind": "problem"
+        },
+        {
+          "slug": "tls-handshake-storms",
+          "title": "Problem: Mitigating TLS Handshake Storms",
+          "kind": "problem"
+        },
+        {
+          "slug": "http-semantics-caching",
+          "title": "Concept: HTTP Semantics & Caching",
+          "kind": "concept"
+        }
+      ],
+      "purpose": "Applied problems: connect these internals to concrete system design and debugging scenarios."
+    }
+  ],
+  "practice": {
+    "knowledgeCheck": {
+      "question": "An API verifies JWTs using `jwt.decode(token, public_key)` without specifying an explicit `algorithms` allowlist. How can an attacker forge an admin token?",
+      "options": [
+        {
+          "id": "a",
+          "text": "Set `alg: 'HS256'` in the JWT header and sign the forged admin payload using the server's publicly known RSA `public_key` as the HMAC secret",
+          "correct": true,
+          "feedback": "Correct: this is the classic RS256-to-HS256 Key Confusion attack (CVE-2015-9235)."
+        },
+        {
+          "id": "b",
+          "text": "Encrypt the payload with AES-256",
+          "correct": false,
+          "feedback": "JWS verification expects a signature, not JWE encryption."
+        },
+        {
+          "id": "c",
+          "text": "Send the token in a query parameter instead of a header",
+          "correct": false,
+          "feedback": "Transport location does not alter signature verification."
+        }
+      ]
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-jwt-validation-pitfalls-1",
+        "question": "An API verifies JWTs using `jwt.decode(token, public_key)` without specifying an explicit `algorithms` allowlist. How can an attacker forge an admin token?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Set `alg: 'HS256'` in the JWT header and sign the forged admin payload using the server's publicly known RSA `public_key` as the HMAC secret",
+            "correct": true,
+            "feedback": "Correct: this is the classic RS256-to-HS256 Key Confusion attack (CVE-2015-9235)."
+          },
+          {
+            "id": "b",
+            "text": "Encrypt the payload with AES-256",
+            "correct": false,
+            "feedback": "JWS verification expects a signature, not JWE encryption."
+          },
+          {
+            "id": "c",
+            "text": "Send the token in a query parameter instead of a header",
+            "correct": false,
+            "feedback": "Transport location does not alter signature verification."
+          }
+        ],
+        "explanation": "Grounded in PRIME principles for JWT Validation Pitfalls & Hardening (RFC 8725)."
+      },
+      {
+        "id": "kc-jwt-validation-pitfalls-2",
+        "question": "A microservice validates JWTs using a local JWKS cache, but triggers an immediate HTTPS fetch to the IdP whenever an incoming token specifies an unknown `kid`. How can an attacker exploit this behavior, and what is the fix?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Send a flood of requests with randomized `kid` headers to cause a JWKS cache-busting DoS against the IdP; fix by rate-limiting unknown-`kid` refreshes (e.g., 60s cooldown) or using background async JWKS refreshes.",
+            "correct": true,
+            "feedback": "Correct: unbounded cache-miss fetches turn unknown `kid`s into an amplification attack against your IdP. A refresh cooldown or background `async_fetch` bounds IdP traffic."
+          },
+          {
+            "id": "b",
+            "text": "Use the unknown `kid` to bypass signature verification and mint an admin token; fix by switching from `RS256` to `HS256`.",
+            "correct": false,
+            "feedback": "Incorrect: an unknown `kid` still fails signature verification, and switching to `HS256` expands secret blast radius rather than fixing JWKS cache-busting."
+          },
+          {
+            "id": "c",
+            "text": "Force the verifier to read the public key from `jku`; fix by increasing the JWKS HTTP client timeout.",
+            "correct": false,
+            "feedback": "Incorrect: `jku` SSRF is a separate header-trust bug, and increasing HTTP timeouts worsens thread exhaustion during a flood."
+          }
+        ],
+        "explanation": "Grounded in PRIME principles for JWT Validation Pitfalls & Hardening (RFC 8725)."
+      },
+      {
+        "id": "kc-jwt-validation-pitfalls-3",
+        "question": "A user obtains a valid `ES256` JWT minted by your IdP for `https://api.example.com/profile` and replays it against `https://api.example.com/billing`. Both services share the same IdP and JWKS endpoint. Which missing check allows this cross-service replay?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Missing `leeway` configuration on `exp`",
+            "correct": false,
+            "feedback": "Incorrect: `exp` leeway only bounds clock skew; a freshly minted token will pass `exp` checks on any service."
+          },
+          {
+            "id": "b",
+            "text": "Missing `aud` (audience) claim validation",
+            "correct": true,
+            "feedback": "Correct: without verifying that `aud` matches this exact target service (`https://api.example.com/billing`), any token signed by the same IdP can be replayed across services."
+          },
+          {
+            "id": "c",
+            "text": "Missing `jku` header validation",
+            "correct": false,
+            "feedback": "Incorrect: `jku` should be ignored completely in favor of a pinned JWKS URL; it does not scope a token to a target service."
+          }
+        ],
+        "explanation": "Grounded in PRIME principles for JWT Validation Pitfalls & Hardening (RFC 8725)."
+      },
+      {
+        "id": "kc-jwt-validation-pitfalls-4",
+        "question": "In a Principal/Staff interview discussing JWT Validation Pitfalls & Hardening (RFC 8725) under PRIME, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "PRIME prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "**Core Intuition (Beginner):** A JWT's header (`alg`, `kid`, `jku`) is unverified input until the signature passes\u2014so letting the header choose the verification algorithm or key URL lets attackers forge tokens.\n\n**The Mental Model:** Never trust what a token claims about how to check it. Hardcode allowed algorithms (`ES256`/`RS256`) on the server, fetch public keys only from a pinned IdP JWKS URL, and verify `iss`, `aud`, and `exp` on every request.\n\n**Key Takeaway:** When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification.",
+      "spark": {
+        "summary": "A JWT's header is unauthenticated until the signature is verified\u2014so trusting `alg`, `kid`, or `jku` from the token lets attackers bypass signatures or trigger SSRF.",
+        "keyTakeaway": "When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification."
+      },
+      "learningJourney": [
+        {
+          "id": "01-what-it-is",
+          "title": "What Makes JWT Headers Dangerous When Trusted Blindly",
+          "eyebrow": "Beginner Path \u00b7 Step 01",
+          "purpose": "The mechanism: understand why trusting unauthenticated JWT headers breaks signature verification.",
+          "explanation": "A signed JWT (`JWS`) has three Base64URL segments: `header.payload.signature`. Because the **header is unauthenticated** until the signature is verified, trusting it lets an attacker dictate how the token is validated\u2014via `alg` (algorithm), `kid` (key ID), or optional `jku` (JWKS URL).",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "Key Confusion Attack",
+            "title": "How RS256-to-HS256 Forgery Works \u2014 And How Allowlists Block It",
+            "actors": [
+              {
+                "id": "atk",
+                "label": "Attacker"
+              },
+              {
+                "id": "srv",
+                "label": "Naive Verifier"
+              },
+              {
+                "id": "sec",
+                "label": "Hardened Verifier"
+              }
+            ],
+            "events": [
+              {
+                "from": "atk",
+                "label": "Sign admin JWT with HS256(pubKey)",
+                "to": "srv",
+                "status": "fail"
+              },
+              {
+                "from": "srv",
+                "label": "Reads header alg=HS256 -> FORGED!",
+                "to": "srv",
+                "status": "fail"
+              },
+              {
+                "from": "atk",
+                "label": "Send same forged token",
+                "to": "sec",
+                "status": "warn"
+              },
+              {
+                "from": "sec",
+                "label": "Enforce algorithms=['RS256'] -> 401",
+                "to": "atk",
+                "status": "ok"
+              }
+            ],
+            "summary": "Always hardcode the expected algorithm list server-side\u2014never read `alg` from the untrusted JWT header."
+          },
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "02-why-we-need-it",
+          "title": "Why `kid` Injection, `jku` SSRF & Missing `aud` Checks Breach APIs",
+          "eyebrow": "Beginner Path \u00b7 Step 02",
+          "purpose": "The problem: see how `kid` injection, `jku` SSRF, missing `aud` checks, and JWKS cache-busting break production APIs.",
+          "explanation": "Even with `alg` pinned, four other pitfalls break production auth: (1) interpolating `kid` into SQL or a file path (`../../dev/null` signs with empty key), (2) missing `aud` validation lets a token minted for `service-a` be replayed against `billing-api`, (3) unencrypted JWS payloads are readable by anyone (Base64 != encryption), and (4) unknown `kid`s triggering live JWKS fetches enable **JWKS cache-busting DoS**.",
+          "ideas": [
+            {
+              "title": "Pin Trusted JWKS + Rate-Limit Refreshes",
+              "description": "Ignore `jku`/`x5u` headers completely. Fetch keys only from your pinned IdP URL, cache for 5\u201315 minutes, and rate-limit unknown-`kid` refreshes (max once per 60s)."
+            },
+            {
+              "title": "Validate `iss`, `aud`, `exp`, `nbf`",
+              "description": "Require `iss` == your IdP, `aud` == this exact service, and `exp`/`nbf` within bounded clock skew (`<= 60s`)."
+            }
+          ],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "03-where-it-is-used",
+          "title": "Where Stateless JWTs Fit (and Where Opaque Session Tokens Win)",
+          "eyebrow": "Beginner Path \u00b7 Step 03",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "Short-lived JWTs excel for stateless microservice/gateway auth; opaque reference tokens win when instant global logout is mandatory.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "06-production-architecture",
+          "title": "Production Auth: Edge Gateway JWKS Cache + Short-Lived Claims",
+          "eyebrow": "Beginner Path \u00b7 Step 04",
+          "purpose": "Production architecture: see how the components compose end to end under real load.",
+          "explanation": "Terminate JWT validation at the API Gateway (Envoy `jwt_authn`), cache JWKS with a 60s refresh cooldown against `kid` floods, and forward verified internal claims via mTLS.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "cache-tier",
+            "eyebrow": "Gateway Auth Flow",
+            "title": "API Gateway (Pinned JWKS Cache) -> Rate-Limited IdP -> Internal mTLS",
+            "nodes": [
+              {
+                "id": "cli",
+                "label": "Bearer JWT",
+                "role": "Authorization Header"
+              },
+              {
+                "id": "gw",
+                "label": "Envoy jwt_authn",
+                "role": "Pinned ES256 + aud/iss"
+              },
+              {
+                "id": "idp",
+                "label": "Pinned JWKS URL",
+                "role": "60s Refresh Cooldown"
+              },
+              {
+                "id": "svc",
+                "label": "Internal Service",
+                "role": "Verified mTLS Claims"
+              }
+            ],
+            "edges": [
+              {
+                "label": "Cached public key"
+              },
+              {
+                "label": "Zero jku/alg trust"
+              }
+            ],
+            "cards": [
+              {
+                "label": "No Header Trust",
+                "detail": "Gateway ignores jku/x5u and rejects any alg outside [ES256, RS256]."
+              },
+              {
+                "label": "kid DoS Shield",
+                "detail": "Unknown kid triggers at most 1 JWKS refresh per 60s, blocking cache-busting floods."
+              },
+              {
+                "label": "Strict Scoping",
+                "detail": "aud claim binds each token to its intended target service."
+              }
+            ],
+            "summary": "Centralizing RFC 8725 validation at the gateway with a rate-limited JWKS cache eliminates per-service auth bugs."
+          },
+          "level": "L3 \u00b7 FOUNDATIONS"
+        }
+      ],
+      "finalSummary": "When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification.",
+      "summary": "Stateless JSON Web Tokens fail catastrophically when verifiers trust header fields (`alg`, `kid`, `jku`), skip audience/issuer checks, or confuse asymmetric public keys with HMAC secrets.",
+      "keyTakeaway": "When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification."
+    },
+    "intermediate": {
+      "byteSummary": "**Production Mechanics (Intermediate):** Pin `algorithms=['ES256', 'RS256']`, require `exp`/`iss`/`aud`, bound clock-skew `leeway <= 30\u201360s`, and set explicit JWKS HTTP timeouts (`timeout=5`) with a 60s unknown-`kid` refresh cooldown.\n\n**Latency & Format Trade-Offs:** `RS256` verifies in ~30\u201350 \u00b5s (signing ~1\u20132 ms), `ES256` verifies in ~100\u2013150 \u00b5s with 64-byte signatures (~50\u2013100 \u00b5s signing), and `HS256` runs in <1 \u00b5s at the cost of a shared secret blast radius.\n\n**Gateway & Revocation:** Terminate JWT validation at Envoy `jwt_authn` (`remote_jwks` + `async_fetch`), forward verified claims over mTLS, and pair short-lived JWTs (5\u201315m) with a Redis `jti` blocklist\u2014or use opaque reference tokens\u2014when instant logout is required.",
+      "spark": {
+        "summary": "Production JWT hardening combines strict `alg`/`iss`/`aud`/`exp` enforcement with bounded JWKS caching, 60s unknown-`kid` refresh cooldowns, and short-lived TTLs.",
+        "keyTakeaway": "When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification."
+      },
+      "summary": "Production JWT hardening combines strict `alg`/`iss`/`aud`/`exp` enforcement with bounded JWKS caching, 60s unknown-`kid` refresh cooldowns, and short-lived TTLs.",
+      "keyTakeaway": "When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification."
+    },
+    "advanced": {
+      "byteSummary": "**Tail-Latency & DoS Physics (Advanced):** At high RPS, synchronous JWKS cache misses on unknown `kid`s turn into IdP amplification DoS; Envoy `jwt_authn` (`remote_jwks` + `async_fetch` + `failed_refetch_duration`) keeps key refreshes off the request path and backs off failing IdPs.\n\n**Degradation & Trust Boundaries:** Serve stale cached JWKS keys during brief IdP outages while failing closed on unknown or expired signatures, and terminate mTLS at internal services so forwarded gateway identity headers cannot be spoofed.\n\n**Principal Takeaway:** When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification.",
+      "spark": {
+        "summary": "At scale, JWT security is both cryptographic and operational: preventing header-driven forgery (`alg: none`, CVE-2015-9235, `jku` SSRF) while bounding JWKS cache-busting DoS, clock-skew windows, and gateway mTLS trust boundaries.",
+        "keyTakeaway": "When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification."
+      },
+      "learningJourney": [
+        {
+          "id": "01-what-it-is",
+          "title": "What Makes JWT Headers Dangerous When Trusted Blindly",
+          "eyebrow": "Advanced Path \u00b7 Stage 01",
+          "purpose": "The mechanism: understand why trusting unauthenticated JWT headers breaks signature verification.",
+          "explanation": "A signed JWT (`JWS`) has three Base64URL segments: `header.payload.signature`. Because the **header is unauthenticated** until the signature is verified, trusting it lets an attacker dictate how the token is validated\u2014via `alg`, `kid`, or `jku`.\n\nNaive verifiers that obey those header hints fall victim to **`alg: none`** (stripping the signature), **Key Confusion (CVE-2015-9235)** (forging an `HS256` token signed with the server's *public* RSA PEM bytes as the HMAC secret), and **`jku` SSRF** (pointing the verifier to an attacker-hosted JWKS).",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "Key Confusion Attack",
+            "title": "How RS256-to-HS256 Forgery Works \u2014 And How Allowlists Block It",
+            "actors": [
+              {
+                "id": "atk",
+                "label": "Attacker"
+              },
+              {
+                "id": "srv",
+                "label": "Naive Verifier"
+              },
+              {
+                "id": "sec",
+                "label": "Hardened Verifier"
+              }
+            ],
+            "events": [
+              {
+                "from": "atk",
+                "label": "Sign admin JWT with HS256(pubKey)",
+                "to": "srv",
+                "status": "fail"
+              },
+              {
+                "from": "srv",
+                "label": "Reads header alg=HS256 -> FORGED!",
+                "to": "srv",
+                "status": "fail"
+              },
+              {
+                "from": "atk",
+                "label": "Send same forged token",
+                "to": "sec",
+                "status": "warn"
+              },
+              {
+                "from": "sec",
+                "label": "Enforce algorithms=['RS256'] -> 401",
+                "to": "atk",
+                "status": "ok"
+              }
+            ],
+            "summary": "Always hardcode the expected algorithm list server-side\u2014never read `alg` from the untrusted JWT header."
+          },
+          "level": "L4 \u00b7 FUNDAMENTALS"
+        },
+        {
+          "id": "02-why-we-need-it",
+          "title": "Why `kid` Injection, `jku` SSRF & Missing `aud` Checks Breach APIs",
+          "eyebrow": "Advanced Path \u00b7 Stage 02",
+          "purpose": "The problem: see how `kid` injection, `jku` SSRF, missing `aud` checks, and JWKS cache-busting break production APIs.",
+          "explanation": "Even with `alg` pinned, four other pitfalls break production auth: (1) interpolating `kid` into SQL or a file path (`../../dev/null` signs with empty key), (2) missing `aud` validation lets a token minted for `service-a` be replayed against `billing-api`, (3) unencrypted JWS payloads are readable by anyone (Base64 != encryption), and (4) unknown `kid`s triggering live JWKS fetches enable **JWKS cache-busting DoS**.",
+          "caveats": null,
+          "ideas": [
+            {
+              "title": "Pin Trusted JWKS + Rate-Limit Refreshes",
+              "description": "Ignore `jku`/`x5u` headers completely. Fetch keys only from your pinned IdP URL, cache for 5\u201315 minutes, and rate-limit unknown-`kid` refreshes (max once per 60s)."
+            },
+            {
+              "title": "Validate `iss`, `aud`, `exp`, `nbf`",
+              "description": "Require `iss` == your IdP, `aud` == this exact service, and `exp`/`nbf` within bounded clock skew (`<= 60s`)."
+            }
+          ],
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L4 \u00b7 FUNDAMENTALS"
+        },
+        {
+          "id": "03-where-it-is-used",
+          "title": "Where Stateless JWTs Fit (and Where Opaque Session Tokens Win)",
+          "eyebrow": "Advanced Path \u00b7 Stage 03",
+          "purpose": "Scope boundary: identify where stateless JWTs fit and where stateful revocation wins.",
+          "explanation": "Short-lived `ES256`/`RS256` JWTs (5\u201315m TTL) eliminate per-request IdP hops for microservice and edge auth. When instant global logout or immediate permission downgrade is mandatory, opaque reference tokens backed by Redis (or short-lived JWTs paired with a Redis `jti` blocklist bounded by token `exp`) prevent stolen or downgraded credentials from remaining valid until expiry.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 \u00b7 APPLIED DESIGN"
+        },
+        {
+          "id": "04-how-it-is-managed",
+          "title": "RFC 8725 Hardened JWT Verification in Python",
+          "eyebrow": "Advanced Path \u00b7 Stage 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Use an RFC 8725-compliant library (`PyJWT >= 2.8`, `nimbus-jose-jwt`, `jose`), pin `algorithms=['ES256', 'RS256']`, require `exp`, `iss`, and `aud` with `leeway <= 30\u201360s`, and enforce explicit HTTP timeouts (`timeout=5`) plus a lock-guarded 60s unknown-`kid` refresh cooldown so cache-busting floods cannot exhaust worker threads or IdP pools.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 \u00b7 APPLIED DESIGN"
+        },
+        {
+          "id": "05-alternatives",
+          "title": "Alternatives: Asymmetric JWT (ES256) vs. Symmetric (HS256) vs. Opaque Tokens",
+          "eyebrow": "Advanced Path \u00b7 Stage 05",
+          "purpose": "The trade-off: compare competing approaches across latency, consistency, and operational cost.",
+          "explanation": "Asymmetric tokens isolate signing keys to the IdP: `RS256` verifies in ~30\u201350 \u00b5s (signing ~1\u20132 ms), while `ES256` verifies in ~100\u2013150 \u00b5s with compact 64-byte signatures and ~50\u2013100 \u00b5s signing. `HS256` runs in <1 \u00b5s but shares the signing secret across every verifier; opaque tokens add a Redis hop per request in exchange for instant revocation and zero client-visible claims.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L6 \u00b7 SCALE & TRADE-OFFS"
+        },
+        {
+          "id": "06-production-architecture",
+          "title": "Production Auth: Edge Gateway JWKS Cache + Short-Lived Claims",
+          "eyebrow": "Advanced Path \u00b7 Stage 06",
+          "purpose": "Production architecture: see how the components compose end to end under real load.",
+          "explanation": "Terminate JWT validation at Envoy `jwt_authn` using `remote_jwks` (`cache_duration` 10m, `async_fetch`, and `failed_refetch_duration` backoff). Pre-fetching on the main thread keeps p99 latency off the IdP network path and lets cached keys validate existing tokens during brief IdP outages, while unknown or expired signatures fail closed and internal services verify the gateway via mTLS.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "cache-tier",
+            "eyebrow": "Gateway Auth Flow",
+            "title": "API Gateway (Pinned JWKS Cache) -> Rate-Limited IdP -> Internal mTLS",
+            "nodes": [
+              {
+                "id": "cli",
+                "label": "Bearer JWT",
+                "role": "Authorization Header"
+              },
+              {
+                "id": "gw",
+                "label": "Envoy jwt_authn",
+                "role": "Pinned ES256 + aud/iss"
+              },
+              {
+                "id": "idp",
+                "label": "Pinned JWKS URL",
+                "role": "60s Refresh Cooldown"
+              },
+              {
+                "id": "svc",
+                "label": "Internal Service",
+                "role": "Verified mTLS Claims"
+              }
+            ],
+            "edges": [
+              {
+                "label": "Cached public key"
+              },
+              {
+                "label": "Zero jku/alg trust"
+              }
+            ],
+            "cards": [
+              {
+                "label": "No Header Trust",
+                "detail": "Gateway ignores jku/x5u and rejects any alg outside [ES256, RS256]."
+              },
+              {
+                "label": "kid DoS Shield",
+                "detail": "Unknown kid triggers at most 1 JWKS refresh per 60s, blocking cache-busting floods."
+              },
+              {
+                "label": "Strict Scoping",
+                "detail": "aud claim binds each token to its intended target service."
+              }
+            ],
+            "summary": "Centralizing RFC 8725 validation at the gateway with a rate-limited JWKS cache eliminates per-service auth bugs."
+          },
+          "level": "L7 \u00b7 STAFF / PRINCIPAL"
+        },
+        {
+          "id": "07-problems-and-further-reading",
+          "title": "TLS Rotation, HTTP Security & Idempotent APIs",
+          "eyebrow": "Advanced Path \u00b7 Stage 07",
+          "purpose": "Applied problems: connect these internals to concrete system design and debugging scenarios.",
+          "explanation": "Explore automated certificate rotation, HTTP semantics, and API security patterns.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L7 \u00b7 STAFF / PRINCIPAL"
+        }
+      ],
+      "finalSummary": "When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification.",
+      "summary": "Stateless JSON Web Tokens fail catastrophically when verifiers trust header fields (`alg`, `kid`, `jku`), skip audience/issuer checks, or confuse asymmetric public keys with HMAC secrets.",
+      "keyTakeaway": "When a service verifies JWTs across trust boundaries, enforce a strict server-side algorithm allowlist, pin trusted JWKS endpoints, and validate `iss`, `aud`, and `exp` so untrusted token headers can never dictate verification."
+    }
+  },
+  "pedagogicalFramework": "PRIME",
+  "prerequisites": [
+    {
+      "title": "PRIME Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for JWT Validation Pitfalls & Hardening (RFC 8725) before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ],
+  "simulation": {
+    "title": "JWT Validation Pitfalls & Hardening (RFC 8725) \u2014 Interactive Walkthrough",
+    "nodes": [
+      {
+        "id": "client",
+        "label": "Client",
+        "role": "Signed Credential"
+      },
+      {
+        "id": "pep",
+        "label": "Edge Gateway",
+        "role": "Token & Policy Check"
+      },
+      {
+        "id": "idp",
+        "label": "JWKS / Vault",
+        "role": "Key Rotation"
+      },
+      {
+        "id": "api",
+        "label": "Target Service",
+        "role": "Scoped Execution"
+      }
+    ],
+    "edges": [
+      {
+        "from": "client",
+        "to": "pep",
+        "label": "Bearer / mTLS"
+      },
+      {
+        "from": "pep",
+        "to": "idp",
+        "label": "key lookup"
+      },
+      {
+        "from": "pep",
+        "to": "api",
+        "label": "scoped call"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Parse Unverified Header & Enforce Algorithm Allowlist",
+        "actionLabel": "Bearer / mTLS",
+        "status": "healthy",
+        "activeNodeIds": [
+          "client",
+          "pep"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "phase": "Bearer / mTLS",
+          "p99_ms": 6,
+          "status": "nominal"
+        },
+        "explanation": "Client presents a Bearer JWT to the Edge Gateway, which rejects `alg: none` and `HS256` before any key lookup."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Verify Signature Against Pinned JWKS Cache",
+        "actionLabel": "key lookup",
+        "status": "healthy",
+        "activeNodeIds": [
+          "pep",
+          "idp"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "phase": "key lookup",
+          "p99_ms": 14,
+          "throughput": "peak"
+        },
+        "explanation": "Edge Gateway ignores `jku`/`x5u` headers and looks up `kid` in its locally cached, pinned JWKS set from the IdP."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Throttle Unknown-kid Floods With Refresh Cooldown",
+        "actionLabel": "Handle kid-flood spike",
+        "status": "warning",
+        "activeNodeIds": [
+          "idp",
+          "api"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Contention / Fallback",
+          "p99_ms": 48,
+          "guarded": "true"
+        },
+        "explanation": "Under an unknown-`kid` cache-busting flood, the gateway enforces its 60s JWKS refresh cooldown and immediately returns 401 without overloading the IdP."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Validate iss/aud/exp & Forward Scoped Claims via mTLS",
+        "actionLabel": "Converge within SLO",
+        "status": "healthy",
+        "activeNodeIds": [
+          "client",
+          "pep",
+          "idp",
+          "api"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Converged",
+          "p99_ms": 9,
+          "errors": 0
+        },
+        "explanation": "After verifying `iss`, `aud`, and `exp` within bounded clock skew, the gateway forwards attenuated identity claims over mTLS to the target service."
+      }
+    ]
+  }
+}

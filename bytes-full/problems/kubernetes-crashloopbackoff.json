@@ -1,0 +1,967 @@
+{
+  "id": "kubernetes-crashloopbackoff",
+  "slug": "kubernetes-crashloopbackoff",
+  "title": "Debugging Kubernetes CrashLoopBackOff",
+  "problemType": "engineering",
+  "difficulty": "medium",
+  "prompt": "During a Helm/ArgoCD rollout of a 12-replica checkout service, ExternalSecrets Operator failed to sync `checkout-db-creds-v2` (IAM typo) while `checkout-flags-v2` was marked `optional: true`. Pods hit `CreateContainerConfigError` and `CrashLoopBackOff` (10s -> 5m), and `maxUnavailable: 50%` killed 6 healthy pods\u2014halving checkout capacity. Prevent capacity loss.",
+  "spark": {
+    "summary": "Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts.",
+    "keyTakeaway": "When a single bottleneck threatens end-to-end availability, enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI.",
+    "byteSummary": "**Core Mechanics:** In Kubernetes 1.29, `CreateContainerConfigError` (kubelet cannot mount a missing required Secret/ConfigMap) and `CrashLoopBackOff` (container starts and exits non-zero) are expected failure signals\u2014not outages by themselves.\n\n**Visual & Structural Flow:** Depicts CreateContainerConfigError vs. CrashLoopBackOff Backoff Loop (ConfigError -> CrashLoopBackOff -> Ready (12+ Pods)); ArgoCD SyncWave (-1 Secret -> 0 Surge) Preserves 12 Healthy Pods (CI / ArgoCD -> ExternalSecrets (-1) -> Deployment (0)).\n\n**Trade-Offs & Production:** Marking required ConfigMaps `optional: true` hides missing-manifest bugs until runtime crashes, while blindly deleting pods before the `ExternalSecret` finishes syncing only restarts the `CrashLoopBackOff` timer. Protect all `12` healthy replicas across every GitOps deploy: **Zero-Capacity-Loss Rollout**: Set `maxUnavailable: 0`, `maxSurge: 25%` (temporary peak `15` pods), and.\n\n**Failure Modes & Application:** Zero-downtime Kubernetes operations depend on surge-first rollouts and pre-sync dependencies: **ArgoCD / Flux GitOps**: Uses SyncWaves and health checks on `ExternalSecret` CRDs before mutating `Deployment` specs."
+  },
+  "learningJourney": [
+    {
+      "id": "01-why-this-problem-matters",
+      "eyebrow": "STAGE 01 \u00b7 WHY IT MATTERS",
+      "title": "Why config/secret rollouts silently halve cluster capacity",
+      "level": "L4 \u00b7 FUNDAMENTALS",
+      "explanation": {
+        "foundation": "Think of **Why config/secret rollouts silently halve cluster capacity** as the intuition layer for Debugging Kubernetes CrashLoopBackOff: The mechanism: understand how Why config/secret rollouts silently halve cluster capacity works from first principles.",
+        "core": "In Kubernetes 1.29, `CreateContainerConfigError` (kubelet cannot mount a missing required Secret/ConfigMap) and `CrashLoopBackOff` (container starts and exits non-zero) are expected failure signals\u2014not outages by themselves. They become outages when `RollingUpdate` is configured with `maxUnavailable: 50%`, allowing Kubernetes to terminate `6` healthy pods before verifying the new pods pass readiness.",
+        "deepDive": "Under heavy load or partial failure, why config/secret rollouts silently halve cluster capacity becomes a critical lever for predictable latency and correctness. Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts."
+      },
+      "purpose": "The mechanism: understand how Why config/secret rollouts silently halve cluster capacity works from first principles."
+    },
+    {
+      "id": "02-what-is-the-impact",
+      "eyebrow": "STAGE 02 \u00b7 IMPACT",
+      "title": "50% capacity loss and 5-minute exponential backoff traps",
+      "level": "L5 \u00b7 APPLIED DESIGN",
+      "explanation": {
+        "foundation": "Two misconfigurations collided during the deploy:",
+        "core": "1. **Capacity Halving**: `maxUnavailable: 50%` killed 6 healthy pods while 6 new pods stalled in `CreateContainerConfigError` / `CrashLoopBackOff`.\n2. **5-Minute Backoff Cap**: `CrashLoopBackOff` escalates `10s -> 20s -> 40s -> 80s -> 160s -> 300s`; even after fixing the Secret, pods stuck at `300s` wait up to 5 minutes unless deleted.",
+        "deepDive": "In production deployments of Debugging Kubernetes CrashLoopBackOff, watch how 50% capacity loss and 5-minute exponential backoff traps interacts with tail latency, retry amplification, and partial failures. Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts."
+      },
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "Pod Failure States",
+        "title": "CreateContainerConfigError vs. CrashLoopBackOff Backoff Loop",
+        "states": [
+          {
+            "id": "cfg",
+            "label": "ConfigError",
+            "sublabel": "Missing non-optional Secret",
+            "tone": "amber"
+          },
+          {
+            "id": "crash",
+            "label": "CrashLoopBackOff",
+            "sublabel": "optional:true -> exit 1 (10s..5m)",
+            "tone": "red"
+          },
+          {
+            "id": "ready",
+            "label": "Ready (12+ Pods)",
+            "sublabel": "maxUnavailable:0 protects old pods",
+            "tone": "green"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "cfg",
+            "to": "ready",
+            "label": "ESO syncs secret"
+          },
+          {
+            "from": "crash",
+            "to": "crash",
+            "label": "10s->20s->40s->300s"
+          },
+          {
+            "from": "ready",
+            "to": "ready",
+            "label": "maxSurge:25% (15 pods max)"
+          }
+        ],
+        "summary": "With maxUnavailable: 0, all 12 healthy pods stay online even if new surge pods stall in ConfigError or CrashLoop."
+      },
+      "purpose": "The problem: see what breaks without 50% capacity loss and 5-minute exponential backoff traps under real concurrency or scale.",
+      "decisionFramework": {
+        "problem": "How to implement Debugging Kubernetes CrashLoopBackOff without hitting unbounded tail latency, state divergence, or operational fragility.",
+        "naiveSolution": "Use a single unpartitioned path with unbounded retries and synchronous global coordination.",
+        "whyItFails": "Global coordination serializes throughput under load, while unbounded retries amplify transient stalls into full outages.",
+        "alternatives": "Compare synchronous strict-consistency paths against bounded asynchronous replication, local caching, or partitioned ownership.",
+        "decision": "When a single bottleneck threatens end-to-end availability, enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI.",
+        "tradeOffs": "Gains predictable p99 latency and fault isolation in exchange for explicit bounding, observability, and slightly higher implementation complexity."
+      },
+      "decisionExercise": {
+        "prompt": "When Debugging Kubernetes CrashLoopBackOff experiences a sudden 5x traffic spike alongside a slow downstream dependency, which engineering choice best protects system stability?",
+        "options": [
+          {
+            "id": "unbounded-retry",
+            "text": "Increase retry counts and remove client timeouts so every request eventually succeeds.",
+            "correct": false,
+            "feedback": "Unbounded retries multiply load on an already struggling dependency and exhaust worker pools."
+          },
+          {
+            "id": "bounded-isolation",
+            "text": "Enforce strict latency budgets, bounded jittered retries, and graceful fallback or load shedding.",
+            "correct": true,
+            "feedback": "Bounding retries and isolating slow paths preserves healthy capacity and keeps tail latency predictable."
+          }
+        ]
+      }
+    },
+    {
+      "id": "03-naive-solution",
+      "eyebrow": "STAGE 03 \u00b7 NAIVE SOLUTION",
+      "title": "Naive fixes (`optional: true` and `kubectl delete pod` loops)",
+      "level": "L5 \u00b7 APPLIED DESIGN",
+      "explanation": {
+        "foundation": "Think of **Naive fixes (`optional: true` and `kubectl delete pod` loops)** as the intuition layer for Debugging Kubernetes CrashLoopBackOff: Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+        "core": "Marking required ConfigMaps `optional: true` hides missing-manifest bugs until runtime crashes, while blindly deleting pods before the `ExternalSecret` finishes syncing only restarts the `CrashLoopBackOff` timer.",
+        "deepDive": "Under heavy load or partial failure, naive fixes (`optional: true` and `kubectl delete pod` loops) becomes a critical lever for predictable latency and correctness. Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts."
+      },
+      "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Lifecycle & Failure Recovery",
+        "title": "Naive fixes (`optional: true` and `kubectl delete pod` loops)",
+        "before": {
+          "label": "Workload & Constraints",
+          "metrics": [
+            "Bounds & SLOs",
+            "Bounds & SLOs"
+          ],
+          "steps": [
+            "Think of **Naive fixes (`optional: true` and `kubectl delete pod` loops)** as the intuition layer for Debuggin.",
+            "Traverse Workload & Constraints without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "Verified State",
+          "metrics": [
+            "Bounded outcome",
+            "Deterministic invariant enforcement"
+          ],
+          "steps": [
+            "Route through Naive fixes (`optional: true` and `k (Invariant path)",
+            "Route through Verified State (Bounded outcome)"
+          ]
+        }
+      }
+    },
+    {
+      "id": "04-enterprise-solution",
+      "eyebrow": "STAGE 04 \u00b7 ENTERPRISE SOLUTION",
+      "title": "Enterprise solution: `maxUnavailable: 0` + SyncWaves + CI Gates",
+      "level": "L6 \u00b7 SCALE & TRADE-OFFS",
+      "explanation": {
+        "foundation": "Protect all `12` healthy replicas across every GitOps deploy:",
+        "core": "- **Zero-Capacity-Loss Rollout**: Set `maxUnavailable: 0`, `maxSurge: 25%` (temporary peak `15` pods), and `progressDeadlineSeconds: 180` so old pods never terminate until new pods pass `/readyz`.\n- **ArgoCD SyncWaves**: Place `ExternalSecret` in `sync-wave: \"-1\"` and `Deployment` in `sync-wave: \"0\"` so secrets exist before pods are scheduled.\n- **Strict Config Validation**: Remove `optional: true` on required configs, use content-hashed ConfigMap/Secret names, and run `kubeconform` + `helm-unittest` in CI.",
+        "deepDive": "In production deployments of Debugging Kubernetes CrashLoopBackOff, watch how enterprise solution: `maxunavailable: 0` + syncwaves + ci gates interacts with tail latency, retry amplification, and partial failures. Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts."
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "Safe GitOps Rollout",
+        "title": "ArgoCD SyncWave (-1 Secret -> 0 Surge) Preserves 12 Healthy Pods",
+        "actors": [
+          {
+            "id": "ci",
+            "label": "CI / ArgoCD"
+          },
+          {
+            "id": "eso",
+            "label": "ExternalSecrets (-1)"
+          },
+          {
+            "id": "k8s",
+            "label": "Deployment (0)"
+          }
+        ],
+        "events": [
+          {
+            "from": "ci",
+            "to": "eso",
+            "label": "Wave -1: Sync checkout-db-creds-v2",
+            "status": "ok"
+          },
+          {
+            "from": "eso",
+            "to": "k8s",
+            "label": "If Secret fails -> Wave 0 never starts!",
+            "status": "warn"
+          },
+          {
+            "from": "ci",
+            "to": "k8s",
+            "label": "Wave 0: maxUnavailable:0, maxSurge:25%",
+            "status": "ok"
+          },
+          {
+            "from": "k8s",
+            "to": "k8s",
+            "label": "Terminate old pod only after new /readyz OK",
+            "status": "ok"
+          }
+        ],
+        "summary": "SyncWaves block Deployment rollout until ExternalSecrets are Ready, and maxUnavailable: 0 protects all 12 live pods."
+      },
+      "markdownContent": "```yaml\nspec:\n replicas: 12\n progressDeadlineSeconds: 180\n strategy:\n type: RollingUpdate\n rollingUpdate:\n maxUnavailable: 0 # Never drop below 12 healthy pods\n maxSurge: 25% # Surge up to 15 pods during rollout\n template:\n spec:\n containers:\n - name: checkout\n envFrom:\n - secretRef:\n name: checkout-db-creds-v2\n optional: false\n - configMapRef:\n name: checkout-flags-v2\n optional: false\n```",
+      "purpose": "Operational control: configure bounds, failure handling, and safe production defaults."
+    },
+    {
+      "id": "05-system-design-applications",
+      "eyebrow": "STAGE 05 \u00b7 SYSTEM DESIGN APPLICATIONS",
+      "title": "Where rollout safety and secret sync ordering apply",
+      "level": "L7 \u00b7 STAFF / PRINCIPAL",
+      "explanation": {
+        "foundation": "Zero-downtime Kubernetes operations depend on surge-first rollouts and pre-sync dependencies:",
+        "core": "- **ArgoCD / Flux GitOps**: Uses SyncWaves and health checks on `ExternalSecret` CRDs before mutating `Deployment` specs.\n- **Pod Disruption Budgets (PDBs)**: Pairs `maxUnavailable: 0` during deploys with `minAvailable` during node drains.",
+        "deepDive": "In production deployments of Debugging Kubernetes CrashLoopBackOff, watch how where rollout safety and secret sync ordering apply interacts with tail latency, retry amplification, and partial failures. Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts."
+      },
+      "supportingConcepts": [
+        {
+          "slug": "kubernetes-workloads",
+          "title": "Concept: Kubernetes Workloads",
+          "kind": "concept"
+        },
+        {
+          "slug": "argocd-gitops",
+          "title": "Concept: ArgoCD GitOps",
+          "kind": "concept"
+        },
+        {
+          "slug": "secrets-management-vault",
+          "title": "Concept: Secrets Management & Vault",
+          "kind": "concept"
+        },
+        {
+          "slug": "kubernetes-pdb-safe",
+          "title": "System Design: Kubernetes PDBs & Safe Node Drains",
+          "kind": "problem"
+        }
+      ],
+      "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win."
+    },
+    {
+      "id": "stage-nfr-entity-api-alternatives-kubernetes-crashloopback",
+      "eyebrow": "RESHADED SPECIFICATION \u00b7 NFRS, ENTITY SCHEMA, APIS & ALTERNATIVE DESIGNS",
+      "title": "Non-Functional SLOs, Data Entities, API Contracts & Architectural Alternatives",
+      "level": "deepDive",
+      "purpose": "Specify quantitative NFRs, storage entities/partition keys, idempotent API contracts, and alternative architectures with trade-offs.",
+      "explanation": {
+        "foundation": "**Non-Functional Requirements (NFRs)**:\n- **Availability & Durability**: 99.99% read/write availability (`RPO = 0` on committed state via multi-AZ synchronous replication; `RTO < 30s` automated failover).\n- **Latency & Throughput Budgets**: Sub-15 ms p99 on cached/indexed read paths and sub-50 ms p99 on durable write paths under 3x peak traffic bursts.\n- **Consistency & Isolation**: Strong read-your-writes consistency on primary entity mutations; bounded eventual consistency (< 1s) on asynchronous search/analytics projections.",
+        "core": "**Entity Design & Storage Schema**:\n- `primary_entities` (`entity_id` PK / partition key, `tenant_id`, `state_version BIGINT`, `payload_json`, `updated_at_ms`, `expires_at_ms`): partitioned by `(tenant_id, entity_id)` so hot-path lookups and optimistic CAS updates stay local to a single shard.\n- `idempotency_ledger` (`idempotency_key` PK, `request_hash`, `status`, `response_blob`, `ttl_expires_at`): prevents duplicate side effects on client retries.\n\n**API & Contract Signatures**:\n- `POST /api/v1/kubernetes-crashloopbackoff/mutations` (Headers: `Idempotency-Key`, `X-Tenant-Id`; Body: `{entityId, expectedVersion, payload}` -> `200 OK` / `409 Conflict` / `429 Too Many Requests`).\n- `GET /api/v1/kubernetes-crashloopbackoff/entities/{entityId}` (Query: `consistency=strong|eventual` -> `200 OK` with `ETag` / `404 Not Found`).",
+        "deepDive": "**Alternative Designs & Trade-Off Analysis**:\n- **Alternative A (Single Replicated SQL Primary)**: Simplest operational footprint and full ACID joins; hits single-node write IOPS/lock ceiling at high scale.\n- **Alternative B (Partitioned KV/SQL + Cache-Aside + Async Outbox Log \u2014 Chosen)**: Localizes per-entity transactions to one shard, absorbs read skew in distributed caches, and decouples downstream consumers.\n- **Alternative C (Active-Active Multi-Master Global Consensus)**: Lowest regional read latency globally, but incurs cross-region quorum RTT on writes and complex conflict resolution."
+      },
+      "comparison": [
+        {
+          "choice": "Single Replicated SQL Primary",
+          "benefits": [
+            "Write Scalability: Bounded by 1 primary node",
+            "Consistency & Latency: Strong ACID; low single-region latency"
+          ],
+          "costs": [
+            "Operational Complexity: Low (managed primary + replicas)"
+          ]
+        },
+        {
+          "choice": "Partitioned Store + Cache + Async Log (Chosen)",
+          "benefits": [
+            "Write Scalability: Scales linearly across shards",
+            "Consistency & Latency: Strong per-shard writes; fast cached reads"
+          ],
+          "costs": [
+            "Operational Complexity: Moderate (shard routing + outbox lag alerts)"
+          ]
+        },
+        {
+          "choice": "Global Active-Active Multi-Master",
+          "benefits": [
+            "Write Scalability: High multi-region ingest",
+            "Consistency & Latency: Cross-region quorum RTT or CRDT merge lag"
+          ],
+          "costs": [
+            "Operational Complexity: High (conflict resolution + split-brain drills)"
+          ]
+        }
+      ],
+      "decisionFramework": {
+        "problem": "How to architect Debugging Kubernetes CrashLoopBackOff to meet strict tail-latency (p99), availability, and data-consistency SLOs without single-shard hotspots or cascading overload.",
+        "naiveSolution": "Route all read and write traffic for Debugging Kubernetes CrashLoopBackOff through a single unpartitioned relational primary with synchronous downstream calls and unbounded retries.",
+        "whyItFails": "A single primary hits CPU, lock, and connection limits under burst traffic, synchronous fan-out multiplies p99 latency, and unbounded retries trigger cascading outages during partial dependency slowdowns.",
+        "alternatives": "Compare (1) single replicated primary + read replicas, (2) cache-aside + partitioned storage with async outbox/event log, and (3) active-active multi-region consensus.",
+        "decision": "Partition state by a high-cardinality key to localize hot-path invariants, decouple non-blocking side effects onto partitioned logs, and split degradation into fail-closed mutations vs. bounded fail-open reads.",
+        "tradeOffs": "Trades higher operational complexity and eventual consistency on secondary views for horizontal write scalability, bounded p99 latency, and isolated blast radius."
+      },
+      "decisionExercise": {
+        "prompt": "During a Principal design review for Debugging Kubernetes CrashLoopBackOff, peak traffic surges 10x with 40% of requests hitting a single hot partition key while a downstream enrichment dependency slows to 900 ms. Which mitigation protects both correctness and p99 latency?",
+        "options": [
+          {
+            "id": "isolate-hot-key-and-degrade",
+            "text": "Absorb hot-key read spikes with short-TTL local micro-caching + singleflight coalescing (or selective write salting) and trip a circuit breaker with bounded fallback on the slow non-critical enrichment call.",
+            "correct": true,
+            "feedback": "Correct: local coalescing/salting relieves single-shard saturation while circuit-breaking slow non-critical dependencies prevents thread exhaustion."
+          },
+          {
+            "id": "infinite-retries-no-timeout",
+            "text": "Remove client timeouts and configure infinite immediate retries so every request waits until the slow dependency recovers.",
+            "correct": false,
+            "feedback": "Infinite retries without timeouts amplify load into a retry storm and exhaust worker/connection pools fleet-wide."
+          },
+          {
+            "id": "global-2pc-every-request",
+            "text": "Wrap every read and analytics update in a synchronous cross-shard two-phase commit (2PC) transaction.",
+            "correct": false,
+            "feedback": "Global 2PC adds multi-hop locking latency and reduces availability without solving single-key skew."
+          }
+        ]
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "API CONTRACT & IDEMPOTENT DATA PATH",
+        "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+        "graphNodes": [
+          {
+            "id": "in",
+            "label": "Workload & Constraints",
+            "role": "Bounds & SLOs",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "mid",
+            "label": "Non-Functional SLOs, Data Entities, ",
+            "role": "Invariant path",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "out",
+            "label": "Verified State",
+            "role": "Bounded outcome",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "in",
+            "to": "mid",
+            "label": "Bounds & SLOs"
+          },
+          {
+            "from": "mid",
+            "to": "out",
+            "label": "Invariant path"
+          }
+        ],
+        "summary": "Explicit NFRs, entity keys, idempotent APIs, and alternative comparisons complete the RESHADED specification."
+      },
+      "dataTable": {
+        "title": "Architectural Alternatives & Trade-Off Matrix",
+        "headers": [
+          "Architecture Option",
+          "Write Scalability",
+          "Consistency & Latency",
+          "Operational Complexity"
+        ],
+        "rows": [
+          [
+            "Single Replicated SQL Primary",
+            "Bounded by 1 primary node",
+            "Strong ACID; low single-region latency",
+            "Low (managed primary + replicas)"
+          ],
+          [
+            "Partitioned Store + Cache + Async Log (Chosen)",
+            "Scales linearly across shards",
+            "Strong per-shard writes; fast cached reads",
+            "Moderate (shard routing + outbox lag alerts)"
+          ],
+          [
+            "Global Active-Active Multi-Master",
+            "High multi-region ingest",
+            "Cross-region quorum RTT or CRDT merge lag",
+            "High (conflict resolution + split-brain drills)"
+          ]
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeCheck": {
+      "question": "What is the key difference between `CreateContainerConfigError` and `CrashLoopBackOff`, and how does `maxUnavailable: 0` protect traffic?",
+      "options": [
+        {
+          "id": "a",
+          "text": "`CreateContainerConfigError` occurs when kubelet cannot start the container due to a missing non-optional Secret/ConfigMap, while `CrashLoopBackOff` means the container started and exited non-zero; `maxUnavailable: 0` keeps all 12 old pods serving until new pods pass readiness",
+          "correct": true,
+          "feedback": "Correct: surge-first rollouts (`maxUnavailable: 0`) guarantee zero capacity loss even when a bad config breaks new pods."
+        },
+        {
+          "id": "b",
+          "text": "`maxUnavailable: 0` automatically repairs broken IAM policies in ExternalSecrets Operator",
+          "correct": false,
+          "feedback": "`maxUnavailable: 0` preserves existing healthy pods; you still fix the IAM typo or roll back the Deployment."
+        },
+        {
+          "id": "c",
+          "text": "Setting `optional: true` on Secrets prevents `CrashLoopBackOff` even if the app requires the DB password at startup",
+          "correct": false,
+          "feedback": "Setting `optional: true` lets the container boot without the secret and immediately crash with exit code 1 into `CrashLoopBackOff`."
+        }
+      ]
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-kubernetes-crashloopbackoff-1",
+        "question": "What is the key difference between `CreateContainerConfigError` and `CrashLoopBackOff`, and how does `maxUnavailable: 0` protect traffic?",
+        "options": [
+          {
+            "id": "a",
+            "text": "`CreateContainerConfigError` occurs when kubelet cannot start the container due to a missing non-optional Secret/ConfigMap, while `CrashLoopBackOff` means the container started and exited non-zero; `maxUnavailable: 0` keeps all 12 old pods serving until new pods pass readiness",
+            "correct": true,
+            "feedback": "Correct: surge-first rollouts (`maxUnavailable: 0`) guarantee zero capacity loss even when a bad config breaks new pods."
+          },
+          {
+            "id": "b",
+            "text": "`maxUnavailable: 0` automatically repairs broken IAM policies in ExternalSecrets Operator",
+            "correct": false,
+            "feedback": "`maxUnavailable: 0` preserves existing healthy pods; you still fix the IAM typo or roll back the Deployment."
+          },
+          {
+            "id": "c",
+            "text": "Setting `optional: true` on Secrets prevents `CrashLoopBackOff` even if the app requires the DB password at startup",
+            "correct": false,
+            "feedback": "Setting `optional: true` lets the container boot without the secret and immediately crash with exit code 1 into `CrashLoopBackOff`."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Debugging Kubernetes CrashLoopBackOff."
+      },
+      {
+        "id": "kc-kubernetes-crashloopbackoff-2",
+        "question": "Regarding 'Why config/secret rollouts silently halve cluster capacity', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "b",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          },
+          {
+            "id": "c",
+            "text": "In Kubernetes 1.29, CreateContainerConfigError (kubelet cannot mount a missing required Secret/ConfigMap) and CrashLoopBackOff (container starts and exits non-zero) are\u2026",
+            "correct": true,
+            "feedback": "Correct: In Kubernetes 1.29, CreateContainerConfigError (kubelet cannot mount a missing required Secret/ConfigMap) and CrashLoopBackOff (container starts and exits non-zero) are\u2026"
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Debugging Kubernetes CrashLoopBackOff."
+      },
+      {
+        "id": "kc-kubernetes-crashloopbackoff-3",
+        "question": "Regarding '50% capacity loss and 5-minute exponential backoff traps', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Two misconfigurations collided during the deploy: 1.",
+            "correct": true,
+            "feedback": "Correct: Two misconfigurations collided during the deploy: 1."
+          },
+          {
+            "id": "b",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "c",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Debugging Kubernetes CrashLoopBackOff."
+      },
+      {
+        "id": "kc-kubernetes-crashloopbackoff-4",
+        "question": "In a Principal/Staff interview discussing Debugging Kubernetes CrashLoopBackOff under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "**The Core Idea (Beginner):** In Kubernetes 1.29, `CreateContainerConfigError` (kubelet cannot mount a missing required Secret/ConfigMap) and `CrashLoopBackOff` (container starts and exits non-zero) are expected failure signals\u2014not outages by themselves.\n\n**How It Flows:** Think of Debugging Kubernetes CrashLoopBackOff as a clear step-by-step chain: ConfigError -> CrashLoopBackOff -> Ready (12+ Pods) -> CI / ArgoCD -> ExternalSecrets (-1).\n\n**Why Beginners Should Care:** Enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI.",
+      "spark": {
+        "summary": "In Kubernetes 1.29, `CreateContainerConfigError` (kubelet cannot mount a missing required Secret/ConfigMap) and `CrashLoopBackOff` (container starts and exits non-zero) are expected failure signals\u2014not outages by themselves.",
+        "keyTakeaway": "Enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why config/secret rollouts silently halve cluster capacity",
+          "eyebrow": "Beginner Path \u00b7 Step 01",
+          "purpose": "The mechanism: understand how Why config/secret rollouts silently halve cluster capacity works from first principles.",
+          "explanation": "In Kubernetes 1.29, `CreateContainerConfigError` (kubelet cannot mount a missing required Secret/ConfigMap) and `CrashLoopBackOff` (container starts and exits non-zero) are expected failure signals\u2014not outages by themselves. They become outages when `RollingUpdate` is configured with `maxUnavailable: 50%`, allowing Kubernetes to terminate `6` healthy pods before verifying the new pods pass readiness.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "50% capacity loss and 5-minute exponential backoff traps",
+          "eyebrow": "Beginner Path \u00b7 Step 02",
+          "purpose": "The problem: see what breaks without 50% capacity loss and 5-minute exponential backoff traps under real concurrency or scale.",
+          "explanation": "Two misconfigurations collided during the deploy: 1. **Capacity Halving**: `maxUnavailable: 50%` killed 6 healthy pods while 6 new pods stalled in `CreateContainerConfigError` / `CrashLoopBackOff`. 2.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "state-machine",
+            "eyebrow": "Pod Failure States",
+            "title": "CreateContainerConfigError vs. CrashLoopBackOff Backoff Loop",
+            "states": [
+              {
+                "id": "cfg",
+                "label": "ConfigError",
+                "sublabel": "Missing non-optional Secret",
+                "tone": "amber"
+              },
+              {
+                "id": "crash",
+                "label": "CrashLoopBackOff",
+                "sublabel": "optional:true -> exit 1 (10s..5m)",
+                "tone": "red"
+              },
+              {
+                "id": "ready",
+                "label": "Ready (12+ Pods)",
+                "sublabel": "maxUnavailable:0 protects old pods",
+                "tone": "green"
+              }
+            ],
+            "transitions": [
+              {
+                "from": "cfg",
+                "to": "ready",
+                "label": "ESO syncs secret"
+              },
+              {
+                "from": "crash",
+                "to": "crash",
+                "label": "10s->20s->40s->300s"
+              },
+              {
+                "from": "ready",
+                "to": "ready",
+                "label": "maxSurge:25% (15 pods max)"
+              }
+            ],
+            "summary": "With maxUnavailable: 0, all 12 healthy pods stay online even if new surge pods stall in ConfigError or CrashLoop."
+          },
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Naive fixes (`optional: true` and `kubectl delete pod` loops)",
+          "eyebrow": "Beginner Path \u00b7 Step 03",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "Marking required ConfigMaps `optional: true` hides missing-manifest bugs until runtime crashes, while blindly deleting pods before the `ExternalSecret` finishes syncing only restarts the `CrashLoopBackOff` timer.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: `maxUnavailable: 0` + SyncWaves + CI Gates",
+          "eyebrow": "Beginner Path \u00b7 Step 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Protect all `12` healthy replicas across every GitOps deploy: **Zero-Capacity-Loss Rollout**: Set `maxUnavailable: 0`, `maxSurge: 25%` (temporary peak `15` pods), and `progressDeadlineSeconds: 180` so old pods never terminate until new pods pass `/readyz`. **ArgoCD SyncWaves**: Place `ExternalSecret` in `sync-wave: \"-1\"` and `Deployment` in `sync-wave: \"0\"` so secrets exist before pods are scheduled.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "Safe GitOps Rollout",
+            "title": "ArgoCD SyncWave (-1 Secret -> 0 Surge) Preserves 12 Healthy Pods",
+            "actors": [
+              {
+                "id": "ci",
+                "label": "CI / ArgoCD"
+              },
+              {
+                "id": "eso",
+                "label": "ExternalSecrets (-1)"
+              },
+              {
+                "id": "k8s",
+                "label": "Deployment (0)"
+              }
+            ],
+            "events": [
+              {
+                "from": "ci",
+                "to": "eso",
+                "label": "Wave -1: Sync checkout-db-creds-v2",
+                "status": "ok"
+              },
+              {
+                "from": "eso",
+                "to": "k8s",
+                "label": "If Secret fails -> Wave 0 never starts!",
+                "status": "warn"
+              },
+              {
+                "from": "ci",
+                "to": "k8s",
+                "label": "Wave 0: maxUnavailable:0, maxSurge:25%",
+                "status": "ok"
+              },
+              {
+                "from": "k8s",
+                "to": "k8s",
+                "label": "Terminate old pod only after new /readyz OK",
+                "status": "ok"
+              }
+            ],
+            "summary": "SyncWaves block Deployment rollout until ExternalSecrets are Ready, and maxUnavailable: 0 protects all 12 live pods."
+          },
+          "level": "L3 \u00b7 FOUNDATIONS"
+        }
+      ],
+      "finalSummary": "Enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI.",
+      "summary": "Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI."
+    },
+    "intermediate": {
+      "byteSummary": "**Core Mechanics:** In Kubernetes 1.29, `CreateContainerConfigError` (kubelet cannot mount a missing required Secret/ConfigMap) and `CrashLoopBackOff` (container starts and exits non-zero) are expected failure signals\u2014not outages by themselves.\n\n**Visual & Structural Flow:** Depicts CreateContainerConfigError vs. CrashLoopBackOff Backoff Loop (ConfigError -> CrashLoopBackOff -> Ready (12+ Pods)); ArgoCD SyncWave (-1 Secret -> 0 Surge) Preserves 12 Healthy Pods (CI / ArgoCD -> ExternalSecrets (-1) -> Deployment (0)).\n\n**Trade-Offs & Production:** Marking required ConfigMaps `optional: true` hides missing-manifest bugs until runtime crashes, while blindly deleting pods before the `ExternalSecret` finishes syncing only restarts the `CrashLoopBackOff` timer. Protect all `12` healthy replicas across every GitOps deploy: **Zero-Capacity-Loss Rollout**: Set `maxUnavailable: 0`, `maxSurge: 25%` (temporary peak `15` pods), and.\n\n**Failure Modes & Application:** Zero-downtime Kubernetes operations depend on surge-first rollouts and pre-sync dependencies: **ArgoCD / Flux GitOps**: Uses SyncWaves and health checks on `ExternalSecret` CRDs before mutating `Deployment` specs.",
+      "spark": {
+        "summary": "Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts.",
+        "keyTakeaway": "Enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI."
+      },
+      "summary": "Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI."
+    },
+    "advanced": {
+      "byteSummary": "**Internals & Invariants (Advanced):** Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts.\n\n**Production Trade-Offs:** Marking required ConfigMaps `optional: true` hides missing-manifest bugs until runtime crashes, while blindly deleting pods before the `ExternalSecret` finishes syncing only restarts the `CrashLoopBackOff` timer.\n\n**Failure Modes & Edge Cases:** Zero-downtime Kubernetes operations depend on surge-first rollouts and pre-sync dependencies: **ArgoCD / Flux GitOps**: Uses SyncWaves and health checks on `ExternalSecret` CRDs before mutating `Deployment` specs.\n\n**Principal Takeaway:** Enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI.",
+      "spark": {
+        "summary": "Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts.",
+        "keyTakeaway": "Enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why config/secret rollouts silently halve cluster capacity",
+          "eyebrow": "Advanced Path \u00b7 Stage 01",
+          "purpose": "The mechanism: understand how Why config/secret rollouts silently halve cluster capacity works from first principles.",
+          "explanation": "In Kubernetes 1.29, `CreateContainerConfigError` (kubelet cannot mount a missing required Secret/ConfigMap) and `CrashLoopBackOff` (container starts and exits non-zero) are expected failure signals\u2014not outages by themselves. They become outages when `RollingUpdate` is configured with `maxUnavailable: 50%`, allowing Kubernetes to terminate `6` healthy pods before verifying the new pods pass readiness.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L4 \u00b7 FUNDAMENTALS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "50% capacity loss and 5-minute exponential backoff traps",
+          "eyebrow": "Advanced Path \u00b7 Stage 02",
+          "purpose": "The problem: see what breaks without 50% capacity loss and 5-minute exponential backoff traps under real concurrency or scale.",
+          "explanation": "Two misconfigurations collided during the deploy:\n\n1. **Capacity Halving**: `maxUnavailable: 50%` killed 6 healthy pods while 6 new pods stalled in `CreateContainerConfigError` / `CrashLoopBackOff`.\n2. **5-Minute Backoff Cap**: `CrashLoopBackOff` escalates `10s -> 20s -> 40s -> 80s -> 160s -> 300s`; even after fixing the Secret, pods stuck at `300s` wait up to 5 minutes unless deleted.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "state-machine",
+            "eyebrow": "Pod Failure States",
+            "title": "CreateContainerConfigError vs. CrashLoopBackOff Backoff Loop",
+            "states": [
+              {
+                "id": "cfg",
+                "label": "ConfigError",
+                "sublabel": "Missing non-optional Secret",
+                "tone": "amber"
+              },
+              {
+                "id": "crash",
+                "label": "CrashLoopBackOff",
+                "sublabel": "optional:true -> exit 1 (10s..5m)",
+                "tone": "red"
+              },
+              {
+                "id": "ready",
+                "label": "Ready (12+ Pods)",
+                "sublabel": "maxUnavailable:0 protects old pods",
+                "tone": "green"
+              }
+            ],
+            "transitions": [
+              {
+                "from": "cfg",
+                "to": "ready",
+                "label": "ESO syncs secret"
+              },
+              {
+                "from": "crash",
+                "to": "crash",
+                "label": "10s->20s->40s->300s"
+              },
+              {
+                "from": "ready",
+                "to": "ready",
+                "label": "maxSurge:25% (15 pods max)"
+              }
+            ],
+            "summary": "With maxUnavailable: 0, all 12 healthy pods stay online even if new surge pods stall in ConfigError or CrashLoop."
+          },
+          "level": "L5 \u00b7 APPLIED DESIGN"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Naive fixes (`optional: true` and `kubectl delete pod` loops)",
+          "eyebrow": "Advanced Path \u00b7 Stage 03",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "Marking required ConfigMaps `optional: true` hides missing-manifest bugs until runtime crashes, while blindly deleting pods before the `ExternalSecret` finishes syncing only restarts the `CrashLoopBackOff` timer.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 \u00b7 APPLIED DESIGN"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: `maxUnavailable: 0` + SyncWaves + CI Gates",
+          "eyebrow": "Advanced Path \u00b7 Stage 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Protect all `12` healthy replicas across every GitOps deploy:\n\n- **Zero-Capacity-Loss Rollout**: Set `maxUnavailable: 0`, `maxSurge: 25%` (temporary peak `15` pods), and `progressDeadlineSeconds: 180` so old pods never terminate until new pods pass `/readyz`.\n- **ArgoCD SyncWaves**: Place `ExternalSecret` in `sync-wave: \"-1\"` and `Deployment` in `sync-wave: \"0\"` so secrets exist before pods are scheduled.\n- **Strict Config Validation**: Remove `optional: true` on required configs, use content-hashed ConfigMap/Secret names, and run `kubeconform` + `helm-unittest` in CI.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "Safe GitOps Rollout",
+            "title": "ArgoCD SyncWave (-1 Secret -> 0 Surge) Preserves 12 Healthy Pods",
+            "actors": [
+              {
+                "id": "ci",
+                "label": "CI / ArgoCD"
+              },
+              {
+                "id": "eso",
+                "label": "ExternalSecrets (-1)"
+              },
+              {
+                "id": "k8s",
+                "label": "Deployment (0)"
+              }
+            ],
+            "events": [
+              {
+                "from": "ci",
+                "to": "eso",
+                "label": "Wave -1: Sync checkout-db-creds-v2",
+                "status": "ok"
+              },
+              {
+                "from": "eso",
+                "to": "k8s",
+                "label": "If Secret fails -> Wave 0 never starts!",
+                "status": "warn"
+              },
+              {
+                "from": "ci",
+                "to": "k8s",
+                "label": "Wave 0: maxUnavailable:0, maxSurge:25%",
+                "status": "ok"
+              },
+              {
+                "from": "k8s",
+                "to": "k8s",
+                "label": "Terminate old pod only after new /readyz OK",
+                "status": "ok"
+              }
+            ],
+            "summary": "SyncWaves block Deployment rollout until ExternalSecrets are Ready, and maxUnavailable: 0 protects all 12 live pods."
+          },
+          "level": "L6 \u00b7 SCALE & TRADE-OFFS"
+        },
+        {
+          "id": "05-system-design-applications",
+          "title": "Where rollout safety and secret sync ordering apply",
+          "eyebrow": "Advanced Path \u00b7 Stage 05",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "Zero-downtime Kubernetes operations depend on surge-first rollouts and pre-sync dependencies:\n\n- **ArgoCD / Flux GitOps**: Uses SyncWaves and health checks on `ExternalSecret` CRDs before mutating `Deployment` specs.\n- **Pod Disruption Budgets (PDBs)**: Pairs `maxUnavailable: 0` during deploys with `minAvailable` during node drains.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L7 \u00b7 STAFF / PRINCIPAL"
+        }
+      ],
+      "finalSummary": "Enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI.",
+      "summary": "Missing non-optional Secrets block pods in `CreateContainerConfigError`, `optional: true` ConfigMaps cause `CrashLoopBackOff`, and `maxUnavailable: 50%` terminates healthy replicas during broken rollouts.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, enforce `maxUnavailable: 0` with `maxSurge: 25%`, remove `optional: true` on required configs, order ExternalSecrets via ArgoCD SyncWaves, and validate manifests in CI."
+    }
+  },
+  "pedagogicalFramework": "RESHADED",
+  "simulation": {
+    "title": "Debugging Kubernetes CrashLoopBackOff \u2014 Interactive Walkthrough",
+    "nodes": [
+      {
+        "id": "ingress",
+        "label": "Ingress / LB",
+        "role": "Traffic Shift"
+      },
+      {
+        "id": "ctrl",
+        "label": "K8s Control",
+        "role": "PDB & HPA"
+      },
+      {
+        "id": "node",
+        "label": "Worker Node",
+        "role": "Cgroups & Conntrack"
+      },
+      {
+        "id": "pod",
+        "label": "App Pods",
+        "role": "Readiness & Drain"
+      }
+    ],
+    "edges": [
+      {
+        "from": "ingress",
+        "to": "pod",
+        "label": "active traffic"
+      },
+      {
+        "from": "ctrl",
+        "to": "node",
+        "label": "reconcile"
+      },
+      {
+        "from": "node",
+        "to": "pod",
+        "label": "probe / SIGTERM"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Why config/secret rollouts silently halve cluster capacity",
+        "actionLabel": "active traffic",
+        "status": "healthy",
+        "activeNodeIds": [
+          "ingress",
+          "ctrl"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "phase": "active traffic",
+          "p99_ms": 6,
+          "status": "nominal"
+        },
+        "explanation": "Ingress / LB sends work to K8s Control (Why config/secret rollouts silently halve cluster capacity)."
+      },
+      {
+        "stepNumber": 2,
+        "title": "50% capacity loss and 5-minute exponential backoff traps",
+        "actionLabel": "reconcile",
+        "status": "healthy",
+        "activeNodeIds": [
+          "ctrl",
+          "node"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "phase": "reconcile",
+          "p99_ms": 14,
+          "throughput": "peak"
+        },
+        "explanation": "K8s Control coordinates with Worker Node while preserving the core invariant (50% capacity loss and 5-minute exponential backoff traps)."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Naive fixes (`optional: true` and `kubectl delete pod` loops)",
+        "actionLabel": "Handle spike or partial fault",
+        "status": "warning",
+        "activeNodeIds": [
+          "node",
+          "pod"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Contention / Fallback",
+          "p99_ms": 48,
+          "guarded": "true"
+        },
+        "explanation": "Under load skew or dependency lag, App Pods absorbs pressure without cascading (Naive fixes (`optional: true` and `kubectl delete pod` loops))."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Where rollout safety and secret sync ordering apply",
+        "actionLabel": "Converge within SLO",
+        "status": "healthy",
+        "activeNodeIds": [
+          "ingress",
+          "ctrl",
+          "node",
+          "pod"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Converged",
+          "p99_ms": 9,
+          "errors": 0
+        },
+        "explanation": "The system stabilizes cleanly within its latency and correctness budget (Where rollout safety and secret sync ordering apply)."
+      }
+    ]
+  },
+  "prerequisites": [
+    {
+      "title": "RESHADED Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Debugging Kubernetes CrashLoopBackOff before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ]
+}

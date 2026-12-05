@@ -1,0 +1,377 @@
+{
+  "schemaVersion": "3.0",
+  "id": "stale-cache-refill-thundering-herd",
+  "slug": "stale-cache-refill-thundering-herd",
+  "title": "Preventing Stale Look-Aside Cache Pins & Dead-Shard Thundering Herds",
+  "problemType": "system-design",
+  "domain": "distributed-systems",
+  "difficulty": "intermediate",
+  "framework": "RESHADED",
+  "canonicalUrl": "https://www.abstractalgorithms.dev/problem/stale-cache-refill-thundering-herd",
+  "prompt": "A 10M RPS look-aside Memcache tier suffers 3,600-second stale-data pins from concurrent read-miss/DB-write races and cascading DB overload whenever a cache shard fails. Design and implement 64-bit lease-based invalidation and Gutter standby failover.",
+  "spark": {
+    "summary": "A 10M RPS look-aside cache suffers 3,600s stale-data pins from concurrent read/write races and DB collapse when a cache shard fails; implement 64-bit leases and Gutter failover.",
+    "keyTakeaway": "When fixing stale look-aside refills and shard-loss stampedes, replace raw get/set with Memcache lease_get/lease_set and route unreachable shards to a short-TTL Gutter pool.",
+    "byteSummary": "Under high concurrency, naive cache.get() -> db.load() -> cache.set() races with writer invalidations, pinning stale records for an entire TTL.\n\nSimultaneously, losing even 1 of 100 cache shards sends 100k QPS straight to the primary database.\n\nImplementing 64-bit lease tokens rejects stale sets after deletes, throttles concurrent misses for 10 ms, and spills dead-shard misses to a 1% Gutter standby pool."
+  },
+  "prerequisites": [
+    {
+      "title": "Look-aside caching",
+      "summary": "Core prerequisite: Look-aside caching."
+    },
+    {
+      "title": "Memcache lease protocol",
+      "summary": "Core prerequisite: Memcache lease protocol."
+    },
+    {
+      "title": "Gutter failover",
+      "summary": "Core prerequisite: Gutter failover."
+    }
+  ],
+  "learningJourney": [
+    {
+      "id": "stage-1-race-diagnosis",
+      "eyebrow": "Stage 1 • Diagnosis",
+      "title": "Pinpointing the Stale-Set & Herd Race",
+      "level": "intermediate",
+      "purpose": "Trace the exact interleaving that pins stale values for 3,600s.",
+      "explanation": "Reader A loads v1, stalls on GC, Writer B commits v2 and deletes cache, Reader A resumes and calls cache.set(v1).",
+      "codeLanguage": "python",
+      "code": "# Broken interleaving:\n# T1: Reader A misses -> loads v1 from DB\n# T2: Writer B writes v2 to DB -> cache.delete(key)\n# T3: Reader A wakes up -> cache.set(key, v1, ttl=3600)  # PINS STALE v1!",
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "caption": "Chronological race where Reader A overwrites Writer B's invalidation.",
+        "actors": [
+          {
+            "id": "a1",
+            "label": "Reader A"
+          },
+          {
+            "id": "a2",
+            "label": "Memcache"
+          },
+          {
+            "id": "a3",
+            "label": "Primary DB"
+          },
+          {
+            "id": "a4",
+            "label": "Writer B"
+          }
+        ],
+        "events": [
+          {
+            "from": "a1",
+            "to": "a2",
+            "label": "T1: lease_get(key) -> miss + token T1"
+          },
+          {
+            "from": "a1",
+            "to": "a3",
+            "label": "T1: Read v1 from DB (then GC stall)"
+          },
+          {
+            "from": "a4",
+            "to": "a3",
+            "label": "T2: Write v2 to DB"
+          },
+          {
+            "from": "a4",
+            "to": "a2",
+            "label": "T2: delete(key) -> invalidates token T1"
+          },
+          {
+            "from": "a1",
+            "to": "a2",
+            "label": "T3: lease_set(v1, T1) -> REJECTED"
+          }
+        ]
+      },
+      "markdownContent": "```python\n# Broken interleaving:\n# T1: Reader A misses -> loads v1 from DB\n# T2: Writer B writes v2 to DB -> cache.delete(key)\n# T3: Reader A wakes up -> cache.set(key, v1, ttl=3600)  # PINS STALE v1!\n```"
+    },
+    {
+      "id": "stage-2-lease-gutter-fix",
+      "eyebrow": "Stage 2 • Solution",
+      "title": "Lease-Guarded Refill & Gutter Routing",
+      "level": "intermediate",
+      "purpose": "Implement lease_get/lease_set with Gutter fallback in Java.",
+      "explanation": "Mcrouter/client checks shard health; if unreachable, it routes to Gutter with a 30s TTL so stale data cannot linger after the primary shard recovers.",
+      "codeLanguage": "java",
+      "code": "String val = db.load(key);\nboolean stored = cache.leaseSet(key, val, token, 3600);\nif (!stored) { /* Newer write invalidated our lease; return fresh or re-read */ }",
+      "comparison": [
+        {
+          "choice": "Naive Cache (raw get/set)",
+          "benefits": [
+            "Simple client code with no lease token tracking or standby pool."
+          ],
+          "costs": [
+            "Stale Pin Duration: Up to 3,600s",
+            "DB QPS on Hot Miss: 1,000+ concurrent",
+            "DB QPS on 1% Shard Loss: 100,000 QPS spike"
+          ]
+        },
+        {
+          "choice": "Lease + Gutter (64-bit lease_get/lease_set + 30s Gutter)",
+          "benefits": [
+            "Stale Pin Duration: 0s (Rejected)",
+            "DB QPS on Hot Miss: 1 query / 10s",
+            "DB QPS on 1% Shard Loss: Absorbed by Gutter"
+          ],
+          "costs": [
+            "Requires lease-aware Memcache/Mcrouter and 1% standby Gutter capacity."
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Lease + Gutter Impact",
+        "title": "Naive Cache vs. Lease + Gutter Failover",
+        "caption": "Impact of Lease + Gutter on stale reads and DB QPS during shard outage.",
+        "before": {
+          "label": "Naive Cache",
+          "metrics": [
+            "Stale Pin Duration: Up to 3,600s",
+            "DB QPS on Hot Miss: 1,000+ concurrent",
+            "DB QPS on 1% Shard Loss: 100,000 QPS spike"
+          ]
+        },
+        "after": {
+          "label": "Lease + Gutter",
+          "metrics": [
+            "Stale Pin Duration: 0s (Rejected)",
+            "DB QPS on Hot Miss: 1 query / 10s",
+            "DB QPS on 1% Shard Loss: Absorbed by Gutter"
+          ]
+        }
+      },
+      "markdownContent": "```java\nString val = db.load(key);\nboolean stored = cache.leaseSet(key, val, token, 3600);\nif (!stored) { /* Newer write invalidated our lease; return fresh or re-read */ }\n```"
+    }
+  ],
+  "simulation": {
+    "title": "Gutter Spillover",
+    "nodes": [
+      {
+        "id": "client",
+        "label": "App Client / Mcrouter",
+        "role": "Lease & Failover Router"
+      },
+      {
+        "id": "primary",
+        "label": "Primary Memcache Shard",
+        "role": "10M RPS Look-Aside Tier"
+      },
+      {
+        "id": "gutter",
+        "label": "Gutter Standby Pool",
+        "role": "1% Capacity (30s TTL)"
+      },
+      {
+        "id": "db",
+        "label": "Primary Database",
+        "role": "Source of Truth"
+      }
+    ],
+    "edges": [
+      {
+        "from": "client",
+        "to": "primary",
+        "label": "lease_get(key)"
+      },
+      {
+        "from": "client",
+        "to": "gutter",
+        "label": "failover_get(key)"
+      },
+      {
+        "from": "client",
+        "to": "db",
+        "label": "db.load(key)"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Primary Shard Times Out",
+        "actionLabel": "lease_get(key) timeout",
+        "status": "warning",
+        "activeNodeIds": [
+          "client",
+          "primary"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "shardHealth": "unreachable",
+          "timeoutMs": 50,
+          "dbQps": "0"
+        },
+        "explanation": "App Client sends lease_get(key) to the Primary Memcache Shard, which fails to respond within the socket timeout."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Route Miss to Gutter Pool",
+        "actionLabel": "failover_get(key)",
+        "status": "warning",
+        "activeNodeIds": [
+          "client",
+          "gutter"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "routeTarget": "gutter-pool",
+          "gutterCapacity": "1%",
+          "dbQps": "0"
+        },
+        "explanation": "Mcrouter detects the unreachable primary shard and routes the lookup to the 1% Gutter standby pool instead of rebalancing onto neighbor shards."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Single-Flight Load from DB",
+        "actionLabel": "db.load(key)",
+        "status": "healthy",
+        "activeNodeIds": [
+          "client",
+          "db"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "leaseToken": "0x9f2a",
+          "hotMissWait": "10ms",
+          "dbQps": "bounded"
+        },
+        "explanation": "On a Gutter miss, one client acquires a lease token to load from Primary Database while concurrent readers back off 10ms."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Cache in Gutter with 30s TTL",
+        "actionLabel": "lease_set(key, 30s)",
+        "status": "healthy",
+        "activeNodeIds": [
+          "client",
+          "gutter"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "gutterTtlSec": 30,
+          "stalePin": "0s",
+          "dbSpike": "absorbed"
+        },
+        "explanation": "Client stores the loaded value in Gutter with a short 30s TTL so subsequent reads hit Gutter without hammering the DB and staleness expires quickly after primary recovery."
+      }
+    ]
+  },
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "q1",
+        "question": "Why must Gutter entries use a short TTL (e.g., 30s) instead of 3,600s?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Because writes only invalidate primary shards, so Gutter entries must expire quickly once primary recovers",
+            "correct": true,
+            "feedback": "Correct: short TTLs bound staleness without double-invalidating Gutter."
+          },
+          {
+            "id": "b",
+            "text": "Gutter servers have no RAM",
+            "correct": false,
+            "feedback": "Gutter has ~1% capacity, but short TTLs bound stale reads."
+          },
+          {
+            "id": "c",
+            "text": "3,600s causes integer overflow",
+            "correct": false,
+            "feedback": "3,600s is standard on primary shards."
+          },
+          {
+            "id": "d",
+            "text": "Memcache rejects TTL > 60",
+            "correct": false,
+            "feedback": "Memcache supports arbitrary TTLs."
+          }
+        ],
+        "explanation": "Short Gutter TTLs keep staleness bounded during primary recovery."
+      },
+      {
+        "id": "q2",
+        "question": "What should a client do if lease_get returns hot_miss_wait=true?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Sleep ~10ms and retry get() from cache instead of querying the DB",
+            "correct": true,
+            "feedback": "Correct: the first lease holder is already loading from DB."
+          },
+          {
+            "id": "b",
+            "text": "Query the DB immediately",
+            "correct": false,
+            "feedback": "That would cause a thundering herd."
+          },
+          {
+            "id": "c",
+            "text": "Delete the key",
+            "correct": false,
+            "feedback": "Deleting would invalidate the active lease."
+          },
+          {
+            "id": "d",
+            "text": "Crash the request",
+            "correct": false,
+            "feedback": "A 10ms wait lets the cache warm cleanly."
+          }
+        ],
+        "explanation": "Waiting briefly lets one DB query satisfy thousands of readers."
+      },
+      {
+        "id": "q3",
+        "question": "What happens when a writer calls delete(key) while a reader holds an active lease token?",
+        "options": [
+          {
+            "id": "a",
+            "text": "The cache marks the token invalid so the reader's subsequent lease_set is rejected",
+            "correct": true,
+            "feedback": "Correct: stale v1 is never pinned."
+          },
+          {
+            "id": "b",
+            "text": "The writer blocks until the reader finishes",
+            "correct": false,
+            "feedback": "Deletes are non-blocking O(1)."
+          },
+          {
+            "id": "c",
+            "text": "Both v1 and v2 are stored",
+            "correct": false,
+            "feedback": "Only one value per key exists."
+          },
+          {
+            "id": "d",
+            "text": "The shard reboots",
+            "correct": false,
+            "feedback": "Token invalidation is a normal metadata update."
+          }
+        ],
+        "explanation": "Non-blocking token invalidation eliminates stale-set races."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Stop stale cache overwrites and DB stampedes using lease tokens and a backup Gutter pool.",
+      "keyTakeaway": "When fixing look-aside cache races, validate refills with a lease token and use a short-TTL Gutter pool for dead shards.",
+      "byteSummary": "Protects both data freshness and database stability under high concurrency."
+    },
+    "intermediate": {
+      "summary": "Refactor naive cache-aside to lease_get/lease_set + 10ms hot-miss wait + 30s-TTL Gutter failover.",
+      "keyTakeaway": "When a cache shard dies or races with DB writes, leases reject stale sets and Gutter absorbs misses.",
+      "byteSummary": "Cuts stale pins to zero and prevents 100k QPS DB spikes on shard loss."
+    },
+    "advanced": {
+      "summary": "Production Memcache/Mcrouter resilience: O(1) 64-bit leases, hot-miss backoff, and 1% Gutter tier.",
+      "keyTakeaway": "When operating 10M RPS look-aside caches, never rebalance dead shards onto primary neighbors—spill to a 30s-TTL Gutter pool.",
+      "byteSummary": "Guarantees bounded DB load and zero permanent stale pins without distributed locks."
+    }
+  },
+  "pedagogicalFramework": "RESHADED"
+}

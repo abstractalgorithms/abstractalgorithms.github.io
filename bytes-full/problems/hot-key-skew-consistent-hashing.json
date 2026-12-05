@@ -1,0 +1,532 @@
+{
+  "schemaVersion": "3.0",
+  "kind": "problem",
+  "slug": "hot-key-skew-consistent-hashing",
+  "title": "Mitigating 10x Hot-Key Skew on Consistent Hash Rings Without Rebalancing Storms",
+  "framework": "RESHADED",
+  "domain": "distributed-systems",
+  "canonicalUrl": "https://www.abstractalgorithms.dev/problem/hot-key-skew-consistent-hashing",
+  "spark": {
+    "summary": "A viral livestream floods a single cache shard with 10x average RPS, triggering OOM and cascading ring evictions; implement bounded-load consistent hashing to cap shard load at 1.25x average.",
+    "keyTakeaway": "When mitigating hot-key skew on a consistent hash ring, cap per-node load at ceil((1 + epsilon) * avg) and probe clockwise so overflow spills deterministically without triggering ring rebalancing.",
+    "byteSummary": "In a 16-node CDN/cache ring handling 160,000 RPS (10,000 RPS avg), a single viral key surges to 100,000 RPS (10x avg) on Node A while normal keys add 3,750 RPS per node—pushing Node A to 103,750 RPS. Node A hits 100% CPU, fails health checks, and gets evicted, immediately dumping all 100,000 RPS onto Node B in a domino outage.\n\nApplying Mirrokni-Thorup bounded loads with epsilon = 0.25 sets each node's cap at ceil(1.25 * 160,000 / 16) = 12,500 RPS. Once Node A hits 12,500 (3,750 normal + 8,750 hot-key RPS), the remaining 91,250 hot-key RPS probe clockwise across 11 neighbors (Nodes B..L) until absorbed.\n\nNormal keys remain pinned to their primary shards, cache hit rates stay high on deterministic neighbors, and zero nodes crash."
+  },
+  "learningJourney": [
+    {
+      "id": "foundation",
+      "title": "The Domino Eviction Failure Mode",
+      "purpose": "Explain why health-check eviction makes hot-key outages worse.",
+      "explanation": "Evicting an overloaded node simply shifts the exact same hot key onto its clockwise neighbor, crashing each node in sequence. Using binary search (`bisect_left`) on sorted ring tokens with a `ceil((1 + epsilon) * avg)` cap spills only the excess traffic clockwise while keeping the ring topology intact.",
+      "codeLanguage": "python",
+      "code": "import bisect\nimport math\nfrom typing import Dict, List, Optional, Tuple\n\ndef select_shard(\n    key_hash: int,\n    ring: List[Tuple[int, str]],  # sorted (token_hash, host_id)\n    loads: Dict[str, int],\n    total_rps: int,\n    num_hosts: int,\n    eps: float = 0.25,\n) -> Optional[str]:\n    if not ring or num_hosts <= 0:\n        raise ValueError(\"ring and num_hosts must be non-empty\")\n    cap = math.ceil((1.0 + eps) * max(total_rps, 1) / num_hosts)\n    start = bisect.bisect_left(ring, (key_hash, \"\")) % len(ring)\n    for i in range(len(ring)):\n        _, host = ring[(start + i) % len(ring)]\n        if loads.get(host, 0) < cap:\n            return host\n    return None  # Cluster-wide saturation: trigger 503 load shedding",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Spillover vs. Eviction",
+        "title": "Domino OOM crash under unbounded hashing vs. bounded 1.25x spillover",
+        "caption": "Domino OOM crash under unbounded hashing vs bounded 1.25x spillover.",
+        "before": {
+          "label": "Unbounded Ring",
+          "metrics": [
+            "Node A Load: 103,750 RPS (10.4x avg) -> OOM",
+            "Overflow Path: None until health check fails",
+            "Cluster Stability: Cascading domino eviction"
+          ]
+        },
+        "after": {
+          "label": "Bounded-Load (1.25x Cap)",
+          "metrics": [
+            "Node A Load: 12,500 RPS (1.25x avg) -> Healthy",
+            "Overflow Path: Deterministic clockwise spillover across Nodes B..L",
+            "Cluster Stability: All 16 nodes remain healthy"
+          ]
+        }
+      },
+      "comparison": [
+        {
+          "choice": "Unbounded Consistent Hashing Ring",
+          "benefits": [
+            "Zero per-request load tracking or probe hops on normal traffic"
+          ],
+          "costs": [
+            "Node A absorbs 103,750 RPS (10.4x avg) -> OOM",
+            "No overflow path until health checks fail",
+            "Cascading domino eviction across clockwise neighbors"
+          ]
+        },
+        {
+          "choice": "Bounded-Load Consistent Hashing (1.25x Cap)",
+          "benefits": [
+            "Caps Node A at 12,500 RPS (1.25x avg) -> Healthy",
+            "Deterministic clockwise spillover across Nodes B..L",
+            "All 16 nodes remain healthy with zero ring churn"
+          ],
+          "costs": [
+            "Requires O(1) expected clockwise probing and slight cache-hit reduction on spilled fraction"
+          ]
+        }
+      ],
+      "eyebrow": "STAGE 01",
+      "markdownContent": "```python\nimport bisect\nimport math\nfrom typing import Dict, List, Optional, Tuple\n\ndef select_shard(\n    key_hash: int,\n    ring: List[Tuple[int, str]],  # sorted (token_hash, host_id)\n    loads: Dict[str, int],\n    total_rps: int,\n    num_hosts: int,\n    eps: float = 0.25,\n) -> Optional[str]:\n    if not ring or num_hosts <= 0:\n        raise ValueError(\"ring and num_hosts must be non-empty\")\n    cap = math.ceil((1.0 + eps) * max(total_rps, 1) / num_hosts)\n    start = bisect.bisect_left(ring, (key_hash, \"\")) % len(ring)\n    for i in range(len(ring)):\n        _, host = ring[(start + i) % len(ring)]\n        if loads.get(host, 0) < cap:\n            return host\n    return None  # Cluster-wide saturation: trigger 503 load shedding\n```"
+    },
+    {
+      "id": "core",
+      "title": "Load Tracking & Virtual Node Deduplication",
+      "purpose": "Ensure clockwise probing skips duplicate virtual nodes of the same physical host.",
+      "explanation": "When a physical server owns 256 vnodes on the ring, consecutive ring entries may map to the same overloaded host. Track in-flight load per physical host ID, deduplicate visited hosts during the clockwise walk, and wrap around only via `headMap` rather than re-scanning the entire ring.",
+      "codeLanguage": "java",
+      "code": "import java.util.*;\nimport java.util.concurrent.atomic.AtomicInteger;\n\npublic Optional<String> pickPhysicalNode(\n        long hash,\n        NavigableMap<Long, String> vnodeRing,\n        Map<String, AtomicInteger> hostLoad,\n        int cap) {\n    if (vnodeRing == null || vnodeRing.isEmpty() || cap <= 0) {\n        return Optional.empty();\n    }\n    Set<String> seenHosts = new HashSet<>();\n    for (String host : vnodeRing.tailMap(hash, true).values()) {\n        if (seenHosts.add(host) && tryReserve(hostLoad, host, cap)) {\n            return Optional.of(host);\n        }\n    }\n    for (String host : vnodeRing.headMap(hash, false).values()) {\n        if (seenHosts.add(host) && tryReserve(hostLoad, host, cap)) {\n            return Optional.of(host);\n        }\n    }\n    return Optional.empty(); // All hosts at cap: shed load (HTTP 503)\n}\n\nprivate boolean tryReserve(Map<String, AtomicInteger> hostLoad, String host, int cap) {\n    AtomicInteger counter = hostLoad.get(host);\n    if (counter == null) return true;\n    while (true) {\n        int current = counter.get();\n        if (current >= cap) return false;\n        if (counter.compareAndSet(current, current + 1)) return true;\n    }\n}",
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "Hot-Key Spillover Sequence",
+        "title": "Handling a 100k RPS hot-key burst without evicting any shard",
+        "caption": "Handling a 100k RPS hot-key burst without evicting any shard.",
+        "actors": [
+          {
+            "id": "a1",
+            "label": "Router / Client"
+          },
+          {
+            "id": "a2",
+            "label": "VNode Ring (bisect)"
+          },
+          {
+            "id": "a3",
+            "label": "Node_A (12,500 cap)"
+          },
+          {
+            "id": "a4",
+            "label": "Nodes B..L (Neighbors)"
+          }
+        ],
+        "events": [
+          {
+            "from": "a1",
+            "to": "a2",
+            "label": "Compute cap = ceil(1.25 * 160,000 / 16) = 12,500 RPS"
+          },
+          {
+            "from": "a2",
+            "to": "a3",
+            "label": "Route 3,750 normal + 8,750 hot-key RPS (hits 12,500 cap)"
+          },
+          {
+            "from": "a2",
+            "to": "a4",
+            "label": "Skip co-located vnodes of Node_A; spill 91,250 RPS clockwise"
+          },
+          {
+            "from": "a1",
+            "to": "a3",
+            "label": "Burst subsides -> traffic snaps back with zero ring churn"
+          }
+        ]
+      },
+      "eyebrow": "STAGE 02",
+      "markdownContent": "```java\nimport java.util.*;\nimport java.util.concurrent.atomic.AtomicInteger;\n\npublic Optional<String> pickPhysicalNode(\n        long hash,\n        NavigableMap<Long, String> vnodeRing,\n        Map<String, AtomicInteger> hostLoad,\n        int cap) {\n    if (vnodeRing == null || vnodeRing.isEmpty() || cap <= 0) {\n        return Optional.empty();\n    }\n    Set<String> seenHosts = new HashSet<>();\n    for (String host : vnodeRing.tailMap(hash, true).values()) {\n        if (seenHosts.add(host) && tryReserve(hostLoad, host, cap)) {\n            return Optional.of(host);\n        }\n    }\n    for (String host : vnodeRing.headMap(hash, false).values()) {\n        if (seenHosts.add(host) && tryReserve(hostLoad, host, cap)) {\n            return Optional.of(host);\n        }\n    }\n    return Optional.empty(); // All hosts at cap: shed load (HTTP 503)\n}\n\nprivate boolean tryReserve(Map<String, AtomicInteger> hostLoad, String host, int cap) {\n    AtomicInteger counter = hostLoad.get(host);\n    if (counter == null) return true;\n    while (true) {\n        int current = counter.get();\n        if (current >= cap) return false;\n        if (counter.compareAndSet(current, current + 1)) return true;\n    }\n}\n```",
+      "decisionFramework": {
+        "problem": "How to enforce bounded-load consistent hashing on a virtual-node ring without self-spillover onto the same overloaded physical server or race conditions under concurrent requests.",
+        "naiveSolution": "Track load counters per virtual node ID and walk the TreeMap/ring sequentially without deduplicating physical host IDs.",
+        "whyItFails": "When each physical host owns 256 virtual nodes, spilling off vnode A_1 can immediately hit vnode A_2 on the exact same saturated machine, bypassing the 1.25x cap and still causing OOM.",
+        "alternatives": "Compare per-vnode counters, global lock around the ring, or per-physical-host AtomicInteger CAS counters paired with a per-request seenHosts set.",
+        "decision": "Key the load map by physical host ID, deduplicate visited hosts with a HashSet during clockwise tailMap/headMap probing, reserve capacity atomically via CAS, and return Optional.empty() (HTTP 503) when every host reaches cap.",
+        "tradeOffs": "Eliminates self-spillover and lock contention at the cost of a small per-request HashSet allocation and slightly reduced cache hit rate on the spilled fraction during bursts."
+      },
+      "decisionExercise": {
+        "prompt": "If Node A has 256 virtual nodes on the ring, what bug happens if you track load per virtual node instead of per physical host?",
+        "options": [
+          {
+            "id": "opt-1",
+            "text": "Requests spilling off vnode A_1 can land on vnode A_2 on the exact same physical machine, still overloading Node A.",
+            "correct": true,
+            "feedback": "Correct: all 256 vnodes share Node A's CPU, memory, and NIC, so the load map must be keyed by physical host ID and visited hosts skipped during clockwise probing."
+          },
+          {
+            "id": "opt-2",
+            "text": "Virtual nodes lose their sorted token order in the NavigableMap and cause O(N^2) ring lookups.",
+            "correct": false,
+            "feedback": "Ring token ordering and O(log V) lookup remain intact; the bug is that co-located vnodes bypass the physical host's capacity ceiling."
+          },
+          {
+            "id": "opt-3",
+            "text": "The cluster immediately sheds all traffic with HTTP 503 even when Nodes B..L are idle.",
+            "correct": false,
+            "feedback": "Per-vnode counters undercount physical host saturation rather than over-shedding, allowing Node A to exceed its real cap."
+          }
+        ]
+      }
+    },
+    {
+      "id": "production",
+      "title": "Production Case Study, Failure Modes & Guardrails",
+      "purpose": "Ground bounded-load hashing in Vimeo/HAProxy production experience and define operational guardrails.",
+      "explanation": "Vimeo engineer Andrew Rodland implemented the Mirrokni-Thorup (2016) bounded-load algorithm in HAProxy 1.7 (`hash-balance-factor`, e.g., 125 for 1.25x). By capping per-cache-server in-flight load and spilling excess video chunk requests clockwise, Vimeo eliminated hot-spot cache outages and reduced cache bandwidth requirements by nearly 8x, accepting a modest cache-hit-ratio drop on the spilled fraction during extreme spikes.\n\nOperational guardrails: (1) Global saturation: return HTTP 503 with `Retry-After` when all hosts reach `cap` instead of falling back to the primary node. (2) Origin stampede on spillover: pair bounded-load routing with request coalescing (`singleflight`) on cache shards so cold misses on Nodes B..L do not stampede the origin database. (3) Observability: alert on `spillover_ratio`, `probe_hops_p99`, `host_inflight_requests`, and `shed_503_count`. (4) When NOT to use it: never use bounded-load spillover for strongly consistent mutable writes (where routing two requests for the same key to different nodes causes split-brain or stale reads) or when a single key exceeds total cluster capacity (use L1 local caching or key salting instead).",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Production Guardrails",
+        "title": "Bounded-load routing with singleflight coalescing and 503 load shedding",
+        "caption": "Operational guardrails and anti-patterns for bounded-load consistent hashing.",
+        "graphNodes": [
+          {
+            "id": "router",
+            "label": "HAProxy / Bounded Router",
+            "role": "hash-balance-factor 125",
+            "col": 0,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "primary",
+            "label": "Node_A (Primary Shard)",
+            "role": "Capped at 12,500 RPS",
+            "col": 1,
+            "row": 0,
+            "tone": "tint"
+          },
+          {
+            "id": "neighbors",
+            "label": "Nodes B..L + singleflight",
+            "role": "Spillover + Coalescing",
+            "col": 2,
+            "row": 0,
+            "tone": "green"
+          },
+          {
+            "id": "shed",
+            "label": "HTTP 503 + Retry-After",
+            "role": "Global Saturation Guard",
+            "col": 1,
+            "row": 1,
+            "tone": "red"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "router",
+            "to": "primary",
+            "label": "Route up to 1.25x cap"
+          },
+          {
+            "from": "primary",
+            "to": "neighbors",
+            "label": "Spill excess + coalesce misses"
+          },
+          {
+            "from": "router",
+            "to": "shed",
+            "label": "All hosts at cap -> 503"
+          }
+        ]
+      },
+      "comparison": [
+        {
+          "choice": "Cluster-Wide Saturation (All Nodes at Cap)",
+          "benefits": [
+            "Return Optional.empty() -> HTTP 503 + Retry-After protects every shard from OOM"
+          ],
+          "costs": [
+            "Without guardrail, falling back to Node A still triggers OOM and cascading failure"
+          ]
+        },
+        {
+          "choice": "Spillover Cache Misses on Nodes B..L",
+          "benefits": [
+            "Request coalescing (singleflight) + short L1 TTL collapses 91k RPS burst to 1 origin fetch per shard"
+          ],
+          "costs": [
+            "Without guardrail, cold spillover misses cause an origin DB stampede"
+          ]
+        },
+        {
+          "choice": "Strongly Consistent Mutable Writes",
+          "benefits": [
+            "Consensus/primary shard ownership preserves linearizability"
+          ],
+          "costs": [
+            "Bounded-load spillover is unsafe here: routing one key to two nodes risks split-brain"
+          ]
+        }
+      ],
+      "eyebrow": "STAGE 03",
+      "markdownContent": "**Production Reference — Vimeo & HAProxy 1.7 (`hash-balance-factor`)**:\n- **Bottleneck**: Hot video chunks overloaded individual caching servers on a standard consistent hash ring.\n- **Solution**: Andrew Rodland implemented Mirrokni-Thorup bounded loads (`hash-balance-factor 125` = 1.25x cap) in HAProxy 1.7, cutting cache bandwidth by nearly 8x.\n- **Trade-off**: Slight cache-hit-ratio reduction on spilled requests during extreme bursts in exchange for bounded tail latency and zero domino evictions.\n\n**Key Metrics**: `spillover_ratio`, `probe_hops_p99`, `host_inflight_requests`, `shed_503_count`."
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "q1",
+        "question": "Why must the bounded-load counter be keyed by physical host rather than virtual node?",
+        "options": [
+          {
+            "id": "a",
+            "text": "So spillover doesn't land on another vnode of the same overloaded physical server",
+            "correct": true,
+            "feedback": "Correct: a single host owns hundreds of vnodes."
+          },
+          {
+            "id": "b",
+            "text": "Because vnodes don't have IDs",
+            "correct": false,
+            "feedback": "VNodes have distinct ring tokens, but they all share the same physical host's CPU, memory, and network NIC."
+          },
+          {
+            "id": "c",
+            "text": "To disable clockwise probing",
+            "correct": false,
+            "feedback": "Clockwise probing still runs; keying by physical host ensures probing skips co-located vnodes on the saturated machine."
+          },
+          {
+            "id": "d",
+            "text": "To double memory usage",
+            "correct": false,
+            "feedback": "Keying by physical host reduces map cardinality by the vnode factor (e.g., 256x fewer counters) while preventing self-spillover."
+          }
+        ],
+        "explanation": "Tracking load per physical host prevents self-spillover onto the same machine."
+      },
+      {
+        "id": "q2",
+        "question": "Why does evicting an overloaded node in a standard ring cause a domino outage?",
+        "options": [
+          {
+            "id": "a",
+            "text": "All hot-key traffic immediately shifts to the single clockwise neighbor, overloading it next",
+            "correct": true,
+            "feedback": "Correct: the hot key isn't split—it just moves whole to the next node."
+          },
+          {
+            "id": "b",
+            "text": "Eviction deletes all keys from clients",
+            "correct": false,
+            "feedback": "Eviction removes the node from the ring but leaves the hot key unsplit, so clients immediately hammer the next clockwise shard."
+          },
+          {
+            "id": "c",
+            "text": "Health checks run in O(N^2)",
+            "correct": false,
+            "feedback": "Ring lookup is O(log V); the outage is caused by shifting 100% of an unsplit hot key onto a single neighbor's CPU and memory."
+          },
+          {
+            "id": "d",
+            "text": "TCP ports run out on the client",
+            "correct": false,
+            "feedback": "The cascading failure is driven by server-side CPU/memory saturation and failed health checks, not client ephemeral port exhaustion."
+          }
+        ],
+        "explanation": "Standard ring eviction moves a hot key intact rather than spreading its load."
+      },
+      {
+        "id": "q3",
+        "question": "What happens when the viral burst ends under bounded-load consistent hashing?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Traffic naturally snaps back to the primary node with zero ring rebalancing",
+            "correct": true,
+            "feedback": "Correct: the ring topology never changed."
+          },
+          {
+            "id": "b",
+            "text": "An operator must manually rebuild the hash ring",
+            "correct": false,
+            "feedback": "Recovery is automatic: as active load drops below cap, the primary node immediately passes the load check again without operator intervention."
+          },
+          {
+            "id": "c",
+            "text": "All nodes stay permanently at 1.25x load",
+            "correct": false,
+            "feedback": "The 1.25x cap is a ceiling on active load, not a floor; once the burst ends, Node A's load falls below cap and spillover stops."
+          },
+          {
+            "id": "d",
+            "text": "Primary node stays blacklisted forever",
+            "correct": false,
+            "feedback": "Because Node A was never evicted from the ring, it resumes serving its primary keys the moment its in-flight load drops below cap."
+          }
+        ],
+        "explanation": "Bounded loads absorb bursts elastically without mutating ring state."
+      },
+      {
+        "id": "q4",
+        "question": "When should you NOT use bounded-load consistent hashing spillover?",
+        "options": [
+          {
+            "id": "a",
+            "text": "For strongly consistent mutable writes where routing the same key to two nodes risks split-brain",
+            "correct": true,
+            "feedback": "Correct: bounded-load spillover is suited for stateless compute or read-through caches, not mutable primary-shard writes."
+          },
+          {
+            "id": "b",
+            "text": "For read-heavy CDN video chunk caches",
+            "correct": false,
+            "feedback": "Vimeo and HAProxy use bounded-load hashing specifically for read-heavy video chunk caches."
+          },
+          {
+            "id": "c",
+            "text": "When traffic follows a Zipfian distribution",
+            "correct": false,
+            "feedback": "Zipfian hot-key skew is the exact workload bounded loads are designed to absorb."
+          },
+          {
+            "id": "d",
+            "text": "When virtual nodes are enabled on the ring",
+            "correct": false,
+            "feedback": "Virtual nodes work cleanly with bounded loads as long as load is tracked per physical host."
+          }
+        ],
+        "explanation": "Spillover creates multiple active replicas for a hot key during a burst, which is unsafe for strongly consistent mutable writes."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Stop one viral key from crashing your cache cluster one server at a time.",
+      "keyTakeaway": "When a hot key overloads one server, cap its load and spill overflow clockwise to neighbors so the cluster stays online without reshuffling keys.",
+      "byteSummary": "Prevents domino cache crashes during traffic spikes without moving keys around."
+    },
+    "intermediate": {
+      "summary": "Solve hot-key domino evictions using physical-host bounded loads on a vnode ring.",
+      "keyTakeaway": "When using virtual nodes with bounded loads, track capacity by physical host ID so spillover skips co-located vnodes.",
+      "byteSummary": "Caps shard load at 1.25x average, absorbs 100k RPS hot-key spikes across clockwise neighbors, and snaps back cleanly when traffic normalizes."
+    },
+    "advanced": {
+      "summary": "Production bounded-load ring design: physical-host CAS counters, vnode-skip probing, singleflight coalescing, and 503 load shedding.",
+      "keyTakeaway": "When defending consistent hash rings against Zipfian bursts, bound physical host load at ceil((1+epsilon)*avg) and pair spillover with singleflight coalescing so cascading health-check evictions and origin stampedes are prevented.",
+      "byteSummary": "Eliminates domino outages while preserving O(1) expected probe latency, bounded tail behavior, and high neighbor cache hit ratios."
+    }
+  },
+  "id": "hot-key-skew-consistent-hashing",
+  "problemType": "system-design",
+  "difficulty": "intermediate",
+  "prompt": "A viral livestream floods a single cache shard with 10x average RPS, triggering OOM and cascading ring evictions; implement bounded-load consistent hashing to cap shard load at 1.25x average.",
+  "prerequisites": [
+    {
+      "title": "Consistent hashing",
+      "summary": "Core prerequisite: Consistent hashing."
+    },
+    {
+      "title": "Domino/cascading ring eviction",
+      "summary": "Core prerequisite: Domino/cascading ring eviction."
+    },
+    {
+      "title": "Zipfian traffic distribution",
+      "summary": "Core prerequisite: Zipfian traffic distribution."
+    }
+  ],
+  "simulation": {
+    "title": "VNode-Safe Spillover Trace",
+    "nodes": [
+      {
+        "id": "n1",
+        "label": "Router (bisect)",
+        "role": "Admission & Hash Lookup"
+      },
+      {
+        "id": "n2",
+        "label": "VNode A_12 / A_87",
+        "role": "Co-located VNodes (Node_A)"
+      },
+      {
+        "id": "n3",
+        "label": "VNode B_04 (Node_B)",
+        "role": "Clockwise Neighbor Shard"
+      },
+      {
+        "id": "n4",
+        "label": "Origin + singleflight",
+        "role": "Coalesced Cache Fill"
+      }
+    ],
+    "edges": [
+      {
+        "from": "n1",
+        "to": "n2",
+        "label": "probe primary vnode"
+      },
+      {
+        "from": "n2",
+        "to": "n3",
+        "label": "skip seen host -> spill"
+      },
+      {
+        "from": "n3",
+        "to": "n4",
+        "label": "singleflight miss fill"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Primary lookup hits saturated Node_A",
+        "actionLabel": "probe primary vnode",
+        "status": "warning",
+        "activeNodeIds": [
+          "n1",
+          "n2"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "cap_rps": 12500,
+          "node_a_rps": 12500,
+          "seenHosts": [
+            "Node_A"
+          ]
+        },
+        "explanation": "Router hashes the viral key to VNode A_12, which maps to physical host Node_A already at its 12,500 RPS cap (1.25x average)."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Skip co-located VNode A_87 on Node_A",
+        "actionLabel": "skip seen host",
+        "status": "warning",
+        "activeNodeIds": [
+          "n1",
+          "n2"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "vnode": "A_87",
+          "host": "Node_A",
+          "action": "skipped via seenHosts"
+        },
+        "explanation": "Clockwise probe hits VNode A_87, which also belongs to Node_A; seenHosts.add('Node_A') returns false so the probe skips it without touching Node_A."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Spill clockwise to healthy Node_B",
+        "actionLabel": "spill to neighbor",
+        "status": "healthy",
+        "activeNodeIds": [
+          "n2",
+          "n3"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "vnode": "B_04",
+          "node_b_rps_before": 9200,
+          "node_b_rps_after": 9201,
+          "cap_rps": 12500
+        },
+        "explanation": "Next clockwise entry VNode B_04 maps to Node_B (9,200 < 12,500 cap); CAS increments Node_B's physical load counter and accepts the request."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Coalesce cold spillover miss with singleflight",
+        "actionLabel": "singleflight miss fill",
+        "status": "healthy",
+        "activeNodeIds": [
+          "n3",
+          "n4"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "origin_in_flight": 1,
+          "coalesced_waiters": 42,
+          "ring_evictions": 0
+        },
+        "explanation": "Node_B coalesces concurrent cold misses for the spilled key into a single origin fetch via singleflight, keeping the cluster healthy with zero ring evictions."
+      }
+    ]
+  },
+  "pedagogicalFramework": "RESHADED"
+}

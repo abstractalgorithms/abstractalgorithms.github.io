@@ -1,0 +1,346 @@
+{
+  "id": "tcp-time-wait-ephemeral-port-pooling",
+  "title": "TCP TIME_WAIT & Ephemeral Port Multiplexing",
+  "spark": {
+    "summary": "Short-lived outbound TCP connections enter 60-second TIME_WAIT on close, exhausting Linux's 28,232 ephemeral ports in 0.94 seconds at 30,000 RPS.",
+    "keyTakeaway": "When making high-QPS outbound HTTP/gRPC calls to downstream services, reuse a singleton bounded Keep-Alive or HTTP/2 connection pool so sockets stay open and ephemeral port usage stays below 1%.",
+    "byteSummary": "Linux allocates outbound client ports from ip_local_port_range (default 32768..60999 = 28,232 ports) per destination (ip, port) pair. Whichever side initiates the TCP FIN enters TIME_WAIT for 2*MSL (60 seconds on Linux) to absorb delayed duplicate packets.\n\nUsing a singleton bounded Keep-Alive or HTTP/2 pool multiplexes 30,000 RPS across ~200 persistent sockets (0.71% of ports), eliminating TIME_WAIT churn and saving 4-10 ms of TCP/TLS handshake latency."
+  },
+  "learningJourney": [
+    {
+      "id": "foundation",
+      "title": "Why TIME_WAIT Exists (And Why 28,232 Ports Run Out)",
+      "explanation": "At 30,000 new connections/sec, 28,232 ephemeral ports saturate in 0.94 seconds and remain locked for 60 seconds.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "before": "30,000 short-lived TCP/s -> 28,232 ports in 60s TIME_WAIT -> EADDRNOTAVAIL",
+        "after": "200 persistent Keep-Alive / HTTP/2 sockets -> 0.71% port usage -> 0 churn"
+      },
+      "eyebrow": "STAGE 01"
+    },
+    {
+      "id": "core",
+      "title": "Singleton Bounded Connection Pools",
+      "explanation": "Instantiate HTTP/gRPC clients once per process with bounded max_connections and jittered keepalive_expiry.",
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "actors": [
+          {
+            "id": "a1",
+            "label": "Worker Threads (30k RPS)"
+          },
+          {
+            "id": "a2",
+            "label": "Bounded Pool (200 Conns)"
+          },
+          {
+            "id": "a3",
+            "label": "Downstream Server"
+          }
+        ],
+        "events": [
+          {
+            "from": "a1",
+            "to": "a2",
+            "label": "Borrow warm socket (0ms handshake)"
+          },
+          {
+            "from": "a2",
+            "to": "a3",
+            "label": "Send HTTP/2 or Keep-Alive request"
+          },
+          {
+            "from": "a3",
+            "to": "a2",
+            "label": "Return response; socket stays ESTABLISHED"
+          },
+          {
+            "from": "a2",
+            "to": "a1",
+            "label": "Return socket for immediate reuse"
+          }
+        ]
+      },
+      "code": {
+        "language": "python",
+        "snippet": "import httpx\nclient = httpx.Client(\n    http2=True,\n    limits=httpx.Limits(max_connections=200, max_keepalive_connections=200, keepalive_expiry=45.0),\n    timeout=httpx.Timeout(2.0, connect=0.25)\n)"
+      },
+      "eyebrow": "STAGE 02",
+      "markdownContent": "```python\nimport httpx\nclient = httpx.Client(\n    http2=True,\n    limits=httpx.Limits(max_connections=200, max_keepalive_connections=200, keepalive_expiry=45.0),\n    timeout=httpx.Timeout(2.0, connect=0.25)\n)\n```"
+    },
+    {
+      "id": "deepDive",
+      "title": "Why tcp_tw_recycle Is Dangerous & Idle Jitter",
+      "explanation": "Never enable removed sysctl tcp_tw_recycle (drops packets behind NAT); use HTTP/2 multiplexing and jittered idle expiry. [INSERT YOUR BENCHMARK / PROD NOTE] for handshake savings.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "before": {
+          "label": "Per-RPC Client / tcp_tw_recycle",
+          "metrics": [
+            "28,232 ephemeral ports exhausted at 30k RPS",
+            "+4-10 ms TCP/TLS handshake per request",
+            "NAT packet drops if tcp_tw_recycle enabled"
+          ]
+        },
+        "after": {
+          "label": "Singleton HTTP/2 Pool + Jittered Idle Expiry",
+          "metrics": [
+            "200 persistent sockets (0.71% port usage)",
+            "0 ms warm handshake overhead",
+            "NAT-safe egress without synchronized FIN storms"
+          ]
+        }
+      },
+      "comparison": [
+        {
+          "choice": "New Client per RPC",
+          "benefits": [
+            "Simple per-request isolation",
+            "NAT safe"
+          ],
+          "costs": [
+            "28,232 ports exhausted in 0.94s at 30k RPS",
+            "+4-10 ms TCP/TLS handshake tax"
+          ]
+        },
+        {
+          "choice": "Singleton Keep-Alive / HTTP/2 Pool",
+          "benefits": [
+            "Only 200 ports (0.71% of ephemeral range) at 30k RPS",
+            "0 ms warm handshake latency",
+            "NAT safe without tcp_tw_recycle"
+          ],
+          "costs": [
+            "Requires bounded pool sizing and jittered keepalive_expiry"
+          ]
+        }
+      ],
+      "eyebrow": "STAGE 03",
+      "decisionFramework": {
+        "problem": "High-QPS outbound HTTP/gRPC calls (e.g., 30,000 RPS) exhaust Linux's 28,232 ephemeral ports in ~0.94 seconds and add 4-10 ms of TCP/TLS handshake latency per request.",
+        "naiveSolution": "Instantiate and close a new HTTP/gRPC client per request, or enable Linux sysctl tcp_tw_recycle to reclaim TIME_WAIT sockets early.",
+        "whyItFails": "Per-request clients push every closed 4-tuple into 60-second TIME_WAIT until EADDRNOTAVAIL occurs, while tcp_tw_recycle (removed in Linux 4.12) breaks PAWS timestamp checks and drops legitimate packets behind NAT.",
+        "alternatives": "Expand ip_local_port_range or add destination IPs (delays exhaustion without fixing handshake tax), or use a singleton bounded Keep-Alive / HTTP/2 connection pool with jittered keepalive_expiry.",
+        "decision": "Use a singleton bounded Keep-Alive or HTTP/2 connection pool for all high-throughput outbound microservice, REST, gRPC, and database clients; reserve unpooled clients only for one-off CLI scripts making <5 requests.",
+        "tradeOffs": "Requires tuning max_connections and jittered keepalive_expiry to prevent synchronized FIN storms and stale idle sockets, in exchange for <1% ephemeral port usage, 0 ms warm handshake latency, and NAT-safe egress."
+      },
+      "decisionExercise": {
+        "prompt": "Why does calling 'with httpx.Client() as client:' inside a FastAPI/Flask route handler crash under load?",
+        "options": [
+          {
+            "id": "opt-1",
+            "text": "Exiting the 'with' block closes all sockets on every request, driving ephemeral ports into 60s TIME_WAIT until EADDRNOTAVAIL.",
+            "correct": true,
+            "feedback": "Correct. Each request opens a fresh 4-tuple and immediately sends FIN on context exit, saturating Linux's 28,232 ephemeral ports in under a second at high RPS."
+          },
+          {
+            "id": "opt-2",
+            "text": "The Python garbage collector leaks httpx.Client objects unless tcp_tw_recycle is enabled in the container.",
+            "correct": false,
+            "feedback": "The 'with' block deterministically closes the client; the failure is TCP TIME_WAIT port exhaustion, and tcp_tw_recycle is unsafe behind NAT and removed in modern kernels."
+          },
+          {
+            "id": "opt-3",
+            "text": "HTTP/2 multiplexing automatically caps each process to one TCP socket regardless of how many httpx.Client instances are created.",
+            "correct": false,
+            "feedback": "Each new httpx.Client creates its own separate connection pool and socket(s); multiplexing only works when callers share a singleton client instance."
+          }
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "kc-32-1",
+        "question": "At 30,000 new outbound TCP connections/sec with default Linux ip_local_port_range (28,232 ports) and 60s TIME_WAIT, how fast do ports exhaust?",
+        "options": [
+          {
+            "id": "a",
+            "text": "In ~0.94 seconds",
+            "correct": true,
+            "feedback": "Correct: 28,232 / 30,000 = 0.941 seconds."
+          },
+          {
+            "id": "b",
+            "text": "In 60 seconds",
+            "correct": false,
+            "feedback": "60s is how long each port stays in TIME_WAIT, not how fast 28,232 ports fill."
+          }
+        ],
+        "explanation": "28,232 ports divided by 30,000 connections/sec equals 0.94 seconds."
+      },
+      {
+        "id": "kc-32-2",
+        "question": "What is the cleanest way to eliminate TIME_WAIT port exhaustion on outbound microservice calls?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Reuse a singleton bounded Keep-Alive or HTTP/2 connection pool",
+            "correct": true,
+            "feedback": "Correct: persistent connections eliminate per-RPC TCP teardowns."
+          },
+          {
+            "id": "b",
+            "text": "Set Connection: close on every request",
+            "correct": false,
+            "feedback": "Connection: close forces immediate TCP teardown and worsens TIME_WAIT."
+          }
+        ],
+        "explanation": "Persistent connection pools keep sockets ESTABLISHED and reuse them."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Opening and closing a new TCP connection for every API call fills up all 28,232 Linux ports in under a second.",
+      "keyTakeaway": "When calling downstream APIs from a web server, create one shared HTTP client pool at startup instead of one per request.",
+      "byteSummary": "Reuse one connection pool instead of opening and closing sockets per request."
+    },
+    "intermediate": {
+      "summary": "Linux's 28,232 ephemeral ports enter 60s TIME_WAIT on client close, exhausting in 0.94s at 30,000 RPS unless Keep-Alive / HTTP/2 pooling is used.",
+      "keyTakeaway": "When fixing EADDRNOTAVAIL in microservices, convert per-request HTTP clients into bounded singleton pools with idle-expiry jitter.",
+      "byteSummary": "200 persistent connections serve 30,000 RPS using 0.71% of ephemeral ports."
+    },
+    "advanced": {
+      "summary": "Bounded Keep-Alive/HTTP/2 pools eliminate 4-tuple TIME_WAIT churn, TLS handshake CPU, and synchronized FIN storms via jittered keepalive_expiry.",
+      "keyTakeaway": "When tuning high-throughput Linux egress, pair HTTP/2 multiplexing with bounded pool limits and never rely on deprecated tcp_tw_recycle.",
+      "byteSummary": "0 TIME_WAIT churn + 0ms handshake overhead + NAT-safe egress."
+    }
+  },
+  "references": [
+    {
+      "title": "AbstractAlgorithms",
+      "url": "https://www.abstractalgorithms.dev/"
+    }
+  ],
+  "slug": "tcp-time-wait-ephemeral-port-pooling",
+  "prerequisites": [
+    {
+      "title": "TCP 4-tuple (src_ip, src_port, dst_ip, dst_port)",
+      "summary": "Core prerequisite: TCP 4-tuple (src_ip, src_port, dst_ip, dst_port)."
+    },
+    {
+      "title": "TCP FIN teardown and 2*MSL TIME_WAIT state",
+      "summary": "Core prerequisite: TCP FIN teardown and 2*MSL TIME_WAIT state."
+    }
+  ],
+  "simulation": {
+    "title": "Ephemeral Port Saturation Timeline",
+    "nodes": [
+      {
+        "id": "n1",
+        "label": "App Workers (30k RPS)",
+        "role": "Outbound Callers"
+      },
+      {
+        "id": "n2",
+        "label": "Connection Pool",
+        "role": "Bounded Socket Manager"
+      },
+      {
+        "id": "n3",
+        "label": "Linux Ephemeral Table",
+        "role": "28,232 Ports (60s TIME_WAIT)"
+      },
+      {
+        "id": "n4",
+        "label": "Downstream Service",
+        "role": "Target (ip, port)"
+      }
+    ],
+    "edges": [
+      {
+        "from": "n1",
+        "to": "n2",
+        "label": "Acquire outbound socket"
+      },
+      {
+        "from": "n2",
+        "to": "n3",
+        "label": "Allocate / track 4-tuple"
+      },
+      {
+        "from": "n3",
+        "to": "n4",
+        "label": "TCP/HTTP2 traffic"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "t=0.0s: Cold Start Baseline",
+        "actionLabel": "Initialize outbound traffic",
+        "status": "healthy",
+        "activeNodeIds": [
+          "n1",
+          "n2"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "establishedPorts": 0,
+          "timeWaitPorts": 0,
+          "portUtilizationPct": "0.0%",
+          "handshakeTaxMs": 0
+        },
+        "explanation": "At t=0.0s, 0 ports are in TIME_WAIT and all 28,232 ephemeral ports in ip_local_port_range are available."
+      },
+      {
+        "stepNumber": 2,
+        "title": "t=0.5s: Per-RPC Client Churn",
+        "actionLabel": "Close sockets after each RPC",
+        "status": "warning",
+        "activeNodeIds": [
+          "n2",
+          "n3"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "establishedPorts": 300,
+          "timeWaitPorts": 15000,
+          "portUtilizationPct": "53.1%",
+          "handshakeTaxMs": 7
+        },
+        "explanation": "Without pooling, 30,000 short-lived connections/sec push closed 4-tuples into 60-second TIME_WAIT while paying 4-10 ms per TCP/TLS handshake."
+      },
+      {
+        "stepNumber": 3,
+        "title": "t=0.94s: Ephemeral Port Exhaustion",
+        "actionLabel": "Hit EADDRNOTAVAIL",
+        "status": "warning",
+        "activeNodeIds": [
+          "n3",
+          "n4"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "establishedPorts": 0,
+          "timeWaitPorts": 28232,
+          "portUtilizationPct": "100.0%",
+          "error": "EADDRNOTAVAIL"
+        },
+        "explanation": "All 28,232 ephemeral ports are locked in 60-second TIME_WAIT after 0.94 seconds (28,232 / 30,000), causing outbound connect() calls to fail with EADDRNOTAVAIL."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Singleton 200-Conn Pool: Steady State",
+        "actionLabel": "Reuse warm Keep-Alive / HTTP/2 sockets",
+        "status": "healthy",
+        "activeNodeIds": [
+          "n1",
+          "n2",
+          "n4"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "establishedPorts": 200,
+          "timeWaitPorts": 0,
+          "portUtilizationPct": "0.71%",
+          "handshakeTaxMs": 0
+        },
+        "explanation": "A singleton bounded Keep-Alive or HTTP/2 pool multiplexes 30,000 RPS across 200 persistent ESTABLISHED sockets (0.71% port usage) with 0 TIME_WAIT churn and 0 ms warm handshake tax."
+      }
+    ]
+  },
+  "pedagogicalFramework": "PRIME"
+}

@@ -1,0 +1,516 @@
+{
+  "id": "percolator-distributed-2pc",
+  "slug": "percolator-distributed-2pc",
+  "name": "Google Percolator 2PC, Primary Locks & Timestamp Oracle (TSO)",
+  "domain": "Distributed Systems",
+  "tagline": "Non-blocking client-driven Two-Phase Commit using Primary/Secondary MVCC lock columns and a monotonic Timestamp Oracle.",
+  "purpose": "Understand why classic central-coordinator 2PC blocks on coordinator crashes, and how Percolator's Primary Lock + lazy lock resolution achieves distributed Snapshot Isolation across arbitrary shards.",
+  "pedagogicalFramework": "PRIME",
+  "prerequisites": [
+    {
+      "title": "Two-Phase Commit (2PC)",
+      "summary": "Know why classic 2PC blocks participant locks if the central coordinator crashes after Phase 1."
+    },
+    {
+      "title": "MVCC Snapshot Isolation",
+      "summary": "Understand how reading at a fixed `start_ts` isolates readers from concurrent uncommitted writes."
+    }
+  ],
+  "spark": {
+    "summary": "Percolator replaces a stateful 2PC coordinator with per-key MVCC `data/lock/write` columns, using the atomic commit of one chosen Primary Lock as the single commit point and resolving crashed transactions lazily.",
+    "keyTakeaway": "When coordinating distributed transactions across shards without a blocking central 2PC coordinator, use Percolator's Primary/Secondary lock columns + TSO timestamps so any reader can lazily roll forward or roll back crashed transactions.",
+    "byteSummary": "Classic Two-Phase Commit (2PC) keeps a stateful coordinator in memory; if the coordinator crashes right after participants vote `YES`, every locked row stays blocked until the coordinator restarts. Google Percolator (used by TiKV/TiDB) eliminates the stateful coordinator by storing transaction state directly inside three MVCC column families (`data`, `lock`, `write`) on each shard.\n\nA client fetches `start_ts` from a monotonic Timestamp Oracle (TSO), buffers writes locally, and runs **Phase 1 (Prewrite)** across all involved keys—picking one key as the **Primary** and pointing all **Secondary** locks to that Primary key. If any key has an active lock or a `write` record newer than `start_ts`, the transaction aborts.\n\nNext, the client fetches `commit_ts` from TSO and runs **Phase 2 (Commit)** on the Primary key first: atomically deleting the Primary `lock` and writing `write(commit_ts) -> data(start_ts)`. The moment that single-shard Primary commit succeeds, the transaction is permanently committed—secondary keys can be committed asynchronously, and if the client crashes mid-commit, any future reader resolves stranded Secondary locks by checking the Primary key's status."
+  },
+  "learningJourney": [
+    {
+      "id": "stage-1-problem-broken-trace",
+      "stageNumber": 1,
+      "title": "P · Problem & Why Classic 2PC Coordinators Block",
+      "whyThisMatters": "Shows how Percolator eliminates the single-point-of-failure coordinator in distributed transactions.",
+      "explanation": {
+        "foundation": "In traditional 2PC, Coordinator C asks Shard 1 and Shard 2 to `PREPARE`. Both write `PREPARED` to disk and hold row locks.",
+        "core": "If Coordinator C crashes before sending `COMMIT`, Shard 1 and Shard 2 cannot safely commit or abort on their own—they are stuck holding locks indefinitely, blocking every other transaction touching those keys!",
+        "deepDive": "Percolator solves this by storing the transaction's decision *inside the Primary key's shard* (which is itself replicated via Raft/Paxos), so any client or worker can inspect the Primary key and finish or clean up a crashed transaction without waiting for the original client."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Coordinator Resilience",
+        "title": "Stateful 2PC Coordinator (Blocks on Crash) vs. Percolator Primary Lock",
+        "before": {
+          "label": "Classic Coordinator 2PC",
+          "metrics": [
+            "Coordinator crash blocks locks",
+            "Participants stuck in-doubt",
+            "Separate central TX log"
+          ]
+        },
+        "after": {
+          "label": "Percolator Client 2PC",
+          "metrics": [
+            "Primary Key is single commit point",
+            "Lazy roll-forward / rollback",
+            "Zero central TX coordinator"
+          ]
+        }
+      }
+    },
+    {
+      "id": "stage-2-representation-three-columns",
+      "stageNumber": 2,
+      "title": "R · Representation: `data`, `lock`, and `write` MVCC Columns",
+      "whyThisMatters": "Defines the exact 3-column RocksDB/Bigtable schema that makes Percolator non-blocking.",
+      "explanation": {
+        "foundation": "Every key in Percolator has three logical column families indexed by timestamp:",
+        "core": "(1) `data @ start_ts`: holds the actual uncommitted/committed value; (2) `lock @ start_ts`: holds `{primary_key, lock_type, ttl}` while a transaction is in flight; (3) `write @ commit_ts`: holds a pointer `-> start_ts` once committed (making `data @ start_ts` visible to reads with `read_ts >= commit_ts`).",
+        "deepDive": "Notice why `write` is separate from `data`: when committing at `commit_ts`, Percolator doesn't rewrite the huge value! It only writes a tiny 16-byte `write(commit_ts) -> start_ts` pointer and deletes `lock(start_ts)` in one single-shard atomic batch."
+      },
+      "sectionDiagram": {
+        "kind": "tree-index",
+        "eyebrow": "Percolator MVCC Columns",
+        "title": "Three RocksDB Column Families Per Key",
+        "levels": [
+          {
+            "label": "Lock CF (key -> start_ts)",
+            "detail": "In-flight {primary_key, ttl}"
+          },
+          {
+            "label": "Write CF (key, commit_ts)",
+            "detail": "Commit pointer -> start_ts"
+          },
+          {
+            "label": "Data CF (key, start_ts)",
+            "detail": "Actual payload bytes"
+          }
+        ]
+      }
+    },
+    {
+      "id": "stage-3-invariant-prewrite-commit",
+      "stageNumber": 3,
+      "title": "I · Invariant: Prewrite Conflict Checks & Atomic Primary Commit",
+      "whyThisMatters": "Explains the exact write-write conflict check and why Primary Commit is the linearizable point of truth.",
+      "explanation": {
+        "foundation": "During **Prewrite(start_ts)**, each involved shard checks two conditions in a single local Raft transaction: (1) Is there any `write` at `ts >= start_ts`? (Write-write conflict -> Abort!); (2) Is there any existing `lock` on the key? (Contention -> Wait/Resolve/Abort!).",
+        "core": "If both are clear, the shard writes `data(start_ts) = val` and `lock(start_ts) = {primary: A, ttl}`. Once all shards ack Prewrite, the client fetches `commit_ts` from TSO and sends **Commit(start_ts, commit_ts)** to Primary Key A *alone*.",
+        "deepDive": "If Primary Key A still holds `lock(start_ts)`, the shard atomically deletes `lock(start_ts)` and inserts `write(commit_ts) -> start_ts`. At that instant, the transaction is committed! The client can return `OK` to the user and commit Secondary Keys B, C asynchronously."
+      },
+      "codeExample": {
+        "language": "python",
+        "title": "Percolator Prewrite & Atomic Primary Commit (Conceptual)",
+        "code": "def percolator_tx(tso, shards, primary_key, writes):\n    start_ts = tso.get_ts()\n    # Phase 1: Prewrite Primary + Secondaries\n    for k, val in writes.items():\n        ok = shards[k].prewrite(key=k, val=val, start_ts=start_ts, primary=primary_key)\n        if not ok:\n            for rk in writes:\n                shards[rk].cleanup_lock(rk, start_ts)\n            raise TxConflictError('Write-write conflict or locked')\n    # Phase 2: Atomic Commit on Primary Key ONLY\n    commit_ts = tso.get_ts()\n    if not shards[primary_key].commit_primary(primary_key, start_ts, commit_ts):\n        raise TxAbortedError('Primary lock expired/rolled back')\n    # Primary committed -> transaction is durable; commit secondaries async\n    for k in writes:\n        if k != primary_key:\n            shards[k].commit_secondary_async(k, start_ts, commit_ts)\n"
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "2PC Execution",
+        "title": "TSO(start_ts) -> Prewrite A & B -> TSO(commit_ts) -> Commit Primary A -> Async B",
+        "actors": [
+          {
+            "id": "cli",
+            "label": "Client"
+          },
+          {
+            "id": "tso",
+            "label": "TSO"
+          },
+          {
+            "id": "pa",
+            "label": "Shard A (Primary)"
+          },
+          {
+            "id": "sb",
+            "label": "Shard B (Secondary)"
+          }
+        ],
+        "steps": [
+          {
+            "from": "cli",
+            "to": "tso",
+            "label": "Get start_ts = 10"
+          },
+          {
+            "from": "cli",
+            "to": "pa",
+            "label": "Prewrite A (lock + data @ 10)"
+          },
+          {
+            "from": "cli",
+            "to": "sb",
+            "label": "Prewrite B (lock -> A @ 10)"
+          },
+          {
+            "from": "cli",
+            "to": "pa",
+            "label": "Commit Primary A (ts=15) -> OK!"
+          }
+        ]
+      }
+    },
+    {
+      "id": "stage-4-mechanics-lazy-resolution",
+      "stageNumber": 4,
+      "title": "M · Mechanics at Scale: Lazy Lock Resolution & TSO Batching",
+      "whyThisMatters": "Shows how crashed clients are cleaned up without blocking and how TSO scales to 1M+ timestamps/sec.",
+      "explanation": {
+        "foundation": "What if a client commits Primary A (`write @ 15`), then crashes before committing Secondary B (`lock @ 10`)?",
+        "core": "When Reader R later scans Key B at `read_ts = 20`, it sees `lock @ 10` (with `primary: A`). If the lock's TTL has expired, Reader R checks Key A: (1) If Key A has `write(commit_ts=15) -> 10`, the transaction committed—so Reader R **rolls forward** Key B by writing `write(15) -> 10` and deleting `lock @ 10`! (2) If Key A still has `lock @ 10` or a rollback record, Reader R **rolls back** both Key A and Key B.",
+        "deepDive": "TSO Bottleneck Prevention: A single Raft-backed TSO can dispense 1M+ `(physical_ms, logical_18bit)` 64-bit timestamps/sec in memory by persisting only a periodic `max_ts` window (e.g., +3s) to Raft—never `fsync`ing per timestamp!"
+      },
+      "decisionFramework": {
+        "problem": "How to run distributed ACID Snapshot Isolation across sharded KV without central coordinator stalls.",
+        "naiveSolution": "Use classic coordinator 2PC with per-transaction WAL logs on a central manager.",
+        "whyItFails": "Coordinator crashes leave locks stuck indefinitely and centralize I/O.",
+        "alternatives": "Classic 2PC vs. Percolator Primary-Lock 2PC vs. Spanner TrueTime.",
+        "decision": "Use Percolator Primary-Lock 2PC with a batched monotonic TSO and lazy TTL-based lock resolution.",
+        "tradeOffs": "Requires a single TSO service for global timestamps and extra Prewrite+Commit RTTs (unless 1-RTT Async Commit is enabled)."
+      },
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "Lazy Lock Resolution",
+        "title": "Reader Sees Expired Lock on B -> Inspect Primary A -> Roll Forward or Rollback",
+        "states": [
+          {
+            "id": "hit",
+            "label": "Expired Lock on B",
+            "tone": "warn"
+          },
+          {
+            "id": "chk",
+            "label": "Inspect Primary A",
+            "tone": "info"
+          },
+          {
+            "id": "fwd",
+            "label": "Roll Forward (Committed)",
+            "tone": "good"
+          },
+          {
+            "id": "rbk",
+            "label": "Rollback (Aborted)",
+            "tone": "good"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "hit",
+            "to": "chk",
+            "label": "read primary ptr"
+          },
+          {
+            "from": "chk",
+            "to": "fwd",
+            "label": "A has write(commit_ts)"
+          },
+          {
+            "from": "chk",
+            "to": "rbk",
+            "label": "A locked / rolled back"
+          }
+        ]
+      }
+    },
+    {
+      "id": "stage-5-edge-cases-assumptions",
+      "stageNumber": 5,
+      "title": "E · Edge Cases, Assumptions & Limitations",
+      "whyThisMatters": "Clarifies Snapshot Isolation write-skew, TSO single-point risk, and lock TTL races.",
+      "explanation": {
+        "foundation": "Standard Percolator provides **Snapshot Isolation (SI)**, NOT full Serializable isolation—concurrent transactions reading disjoint keys and writing overlapping invariants can still experience **Write Skew** unless pessimistic `SELECT FOR UPDATE` locks are acquired.",
+        "core": "Assumptions & Limitations: Relies on a highly available Raft-backed TSO (if TSO loses quorum, new transactions pause until TSO leader re-elects). Also, if a slow client stalls longer than its Primary lock TTL, a concurrent reader could roll back its Primary lock before it sends `Commit`—which is why `commit_primary()` MUST verify `lock(start_ts)` still exists before committing!",
+        "deepDive": "Glossary: TSO (Timestamp Oracle — monotonic 64-bit `(physical, logical)` timestamp generator); Primary Lock (the single designated lock whose atomic commit decides the entire transaction); Prewrite (Phase 1 writing `data` + `lock`); Lazy Lock Resolution (readers/writers cleaning up expired locks from crashed clients)."
+      },
+      "decisionExercise": {
+        "prompt": "Client 1 prewrites Primary A and Secondary B (`start_ts=10, ttl=5s`), then suffers a 10-second GC pause before calling `commit_primary(A)`. Meanwhile, Client 2 cleans up the expired lock on A and rolls it back. What happens when Client 1 wakes up and calls `commit_primary(A)`?",
+        "options": [
+          {
+            "id": "a",
+            "text": "`commit_primary(A)` checks for `lock(start_ts=10)`, sees it was already rolled back, and rejects the commit—preventing a split-brain partial commit.",
+            "correct": true,
+            "feedback": "Correct! `commit_primary` only succeeds if `lock(start_ts)` is still present; otherwise the transaction cleanly aborts."
+          },
+          {
+            "id": "b",
+            "text": "Client 1 overwrites the rollback and commits Secondary B without Primary A.",
+            "correct": false,
+            "feedback": "Percolator strictly requires the Primary lock to exist at commit time."
+          },
+          {
+            "id": "c",
+            "text": "TSO rewinds `commit_ts` back to 10.",
+            "correct": false,
+            "feedback": "TSO timestamps are strictly monotonically increasing."
+          }
+        ]
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Percolator Components",
+        "title": "Stateless Tx Client <-> Raft TSO + Region Raft Shards (Data/Lock/Write)",
+        "nodes": [
+          {
+            "id": "cli",
+            "label": "Stateless Tx Client",
+            "tier": "ingress"
+          },
+          {
+            "id": "tso",
+            "label": "Raft-Backed TSO",
+            "tier": "control"
+          },
+          {
+            "id": "pri",
+            "label": "Primary Shard (Raft)",
+            "tier": "compute"
+          },
+          {
+            "id": "sec",
+            "label": "Secondary Shards (Raft)",
+            "tier": "storage"
+          }
+        ],
+        "edges": [
+          {
+            "from": "cli",
+            "to": "tso",
+            "label": "start_ts / commit_ts"
+          },
+          {
+            "from": "cli",
+            "to": "pri",
+            "label": "prewrite + atomic commit"
+          },
+          {
+            "from": "cli",
+            "to": "sec",
+            "label": "prewrite + async commit"
+          }
+        ]
+      }
+    }
+  ],
+  "simulation": {
+    "title": "Percolator 2PC — Prewrite, Primary Commit & Crash Recovery",
+    "nodes": [
+      {
+        "id": "cli",
+        "label": "Tx Client",
+        "role": "2PC Driver"
+      },
+      {
+        "id": "tso",
+        "label": "TSO Oracle",
+        "role": "Monotonic Timestamps"
+      },
+      {
+        "id": "pri",
+        "label": "Primary Key A",
+        "role": "Atomic Commit Point"
+      },
+      {
+        "id": "sec",
+        "label": "Secondary Key B",
+        "role": "Points to Primary A"
+      }
+    ],
+    "edges": [
+      {
+        "from": "cli",
+        "to": "tso",
+        "label": "get start_ts / commit_ts"
+      },
+      {
+        "from": "cli",
+        "to": "pri",
+        "label": "Prewrite & Commit A"
+      },
+      {
+        "from": "cli",
+        "to": "sec",
+        "label": "Prewrite & Resolve B"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Acquire start_ts = 10 & Prewrite A, B",
+        "actionLabel": "Write Data + Lock(primary=A)",
+        "status": "healthy",
+        "activeNodeIds": [
+          "cli",
+          "tso",
+          "pri",
+          "sec"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "start_ts": 10,
+          "A_lock": "PRIMARY",
+          "B_lock": "-> A"
+        },
+        "explanation": "Client gets start_ts=10 and prewrites both Primary A and Secondary B without conflicts."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Atomic Commit on Primary Key A (ts=15)",
+        "actionLabel": "Flip Lock -> Write(15->10)",
+        "status": "healthy",
+        "activeNodeIds": [
+          "cli",
+          "pri"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "commit_ts": 15,
+          "A_status": "COMMITTED",
+          "tx_durable": "true"
+        },
+        "explanation": "Primary A atomically replaces its lock with Write(15->10); transaction is now permanently committed."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Client Crashes Before Committing B",
+        "actionLabel": "Secondary B still has Lock@10",
+        "status": "warning",
+        "activeNodeIds": [
+          "sec"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "B_lock": "STRANDED@10",
+          "reader_blocked": "checking A"
+        },
+        "explanation": "Client crashes mid-Phase 2; a later reader sees the expired lock on B pointing to Primary A."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Lazy Roll-Forward Resolves Key B",
+        "actionLabel": "See Write(15) on A -> Commit B",
+        "status": "healthy",
+        "activeNodeIds": [
+          "pri",
+          "sec"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "A_write": "15->10",
+          "B_resolved": "COMMITTED@15",
+          "data_loss": 0
+        },
+        "explanation": "Reader verifies Primary A committed at 15 and lazily rolls Secondary B forward."
+      }
+    ]
+  },
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "kc-1",
+        "question": "In Percolator, which single operation determines whether a distributed multi-shard transaction is committed or aborted?",
+        "options": [
+          {
+            "id": "a",
+            "text": "The atomic commit of the chosen Primary Key's shard (replacing its `lock` with a `write` record).",
+            "correct": true,
+            "feedback": "Correct! Once the Primary Key commits, the entire transaction is committed and secondaries can be rolled forward lazily."
+          },
+          {
+            "id": "b",
+            "text": "Fetching `start_ts` from the Timestamp Oracle.",
+            "correct": false,
+            "feedback": "`start_ts` only begins the transaction."
+          },
+          {
+            "id": "c",
+            "text": "Writing the Secondary locks in Phase 1.",
+            "correct": false,
+            "feedback": "Phase 1 Prewrite is uncommitted and can still abort."
+          },
+          {
+            "id": "d",
+            "text": "Running MVCC garbage collection.",
+            "correct": false,
+            "feedback": "GC only prunes obsolete historical versions."
+          }
+        ],
+        "explanation": "Designating one Primary Key reduces multi-shard atomicity to a single-shard atomic swap."
+      },
+      {
+        "id": "kc-2",
+        "question": "If a reader encounters a stranded, expired `lock(start_ts=10)` on Secondary Key B, how does it know whether to roll B forward or roll B back?",
+        "options": [
+          {
+            "id": "a",
+            "text": "It follows the `primary` pointer inside B's lock to inspect Primary Key A: if A has `write -> 10`, roll B forward; otherwise roll back.",
+            "correct": true,
+            "feedback": "Correct! Every Secondary lock stores the Primary key's address for unambiguous lazy resolution."
+          },
+          {
+            "id": "b",
+            "text": "It asks the original crashed client over UDP.",
+            "correct": false,
+            "feedback": "The original client may be permanently dead."
+          },
+          {
+            "id": "c",
+            "text": "It always deletes B's lock and discards the data.",
+            "correct": false,
+            "feedback": "Deleting a lock whose Primary already committed would corrupt durability!"
+          },
+          {
+            "id": "d",
+            "text": "It waits for TSO to reset to 0.",
+            "correct": false,
+            "feedback": "TSO never resets to 0."
+          }
+        ],
+        "explanation": "Inspecting Primary Key A's authoritative status guarantees consensus on the transaction outcome."
+      },
+      {
+        "id": "kc-3",
+        "question": "Why does Percolator store `write(commit_ts) -> start_ts` separately from `data(start_ts)`?",
+        "options": [
+          {
+            "id": "a",
+            "text": "So Phase 2 Commit only writes a tiny pointer instead of copying large values again, and multiple versions share clean MVCC separation.",
+            "correct": true,
+            "feedback": "Correct! Prewrite writes the value once at `start_ts`; Commit just flips a lightweight pointer."
+          },
+          {
+            "id": "b",
+            "text": "Because RocksDB cannot store strings in the `write` column family.",
+            "correct": false,
+            "feedback": "RocksDB CFs store arbitrary bytes; separation optimizes commit write amplification."
+          },
+          {
+            "id": "c",
+            "text": "To disable Snapshot Isolation.",
+            "correct": false,
+            "feedback": "Separate `write` and `data` CFs specifically implement Snapshot Isolation."
+          },
+          {
+            "id": "d",
+            "text": "So readers never have to check `lock` columns.",
+            "correct": false,
+            "feedback": "Readers always check `lock` columns first for in-flight writes."
+          }
+        ],
+        "explanation": "Separating `data` from `write` pointers keeps Phase 2 Commit fast regardless of value size."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Percolator runs distributed transactions across many database shards without a blocking central manager by picking one Primary Key as the single commit switch.",
+      "keyTakeaway": "When coordinating transactions across shards without a blocking coordinator, lock keys with a pointer to one Primary Key so any node can clean up crashed transactions.",
+      "byteSummary": "Clients write uncommitted values and locks in Phase 1, then commit one Primary Key in Phase 2. If the client crashes, other readers check the Primary Key to finish or undo the rest."
+    },
+    "intermediate": {
+      "summary": "Percolator pairs a monotonic TSO with three MVCC columns (`data`, `lock`, `write`), Prewrite conflict checks, atomic Primary Commit, and lazy lock resolution.",
+      "keyTakeaway": "When implementing distributed Snapshot Isolation on a KV store, use Percolator's `data/lock/write` columns and lazy Primary-lock resolution.",
+      "byteSummary": "Prewrite checks for newer writes or active locks; Primary Commit atomically swaps `lock` for `write(commit_ts) -> start_ts`; expired Secondary locks resolve lazily via Primary status."
+    },
+    "advanced": {
+      "summary": "Raft-backed TSO with batched `(physical, logical)` allocation, 3-CF RocksDB Percolator 2PC, TTL-guarded Primary commits, and lazy roll-forward/rollback.",
+      "keyTakeaway": "When scaling Percolator 2PC to 1M+ ops/sec, batch TSO timestamp windows in memory and verify `lock(start_ts)` existence atomically during Primary Commit.",
+      "byteSummary": "Windowed Raft TSO leases avoid per-TS fsyncs, while verifying `lock(start_ts)` during `commit_primary()` prevents split-brain commits after slow-client GC pauses."
+    }
+  }
+}

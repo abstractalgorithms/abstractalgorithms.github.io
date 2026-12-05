@@ -1,0 +1,930 @@
+{
+  "id": "design-cache-stampede",
+  "slug": "design-cache-stampede",
+  "title": "Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing",
+  "problemType": "system-design",
+  "difficulty": "hard",
+  "prompt": "Design a distributed caching and stampede-shield layer protecting a PostgreSQL origin (max 2,000 QPS) behind 200 stateless API pods serving 500K QPS total, where celebrity-product flash sales can trigger 100K concurrent misses on a single key with < 15 ms p99 latency.",
+  "spark": {
+    "summary": "Combine L1 in-process caching, Redis L2 with Stale-While-Revalidate, a Consistent-Hash Singleflight Coalescer tier, and Probabilistic Early Refresh.",
+    "keyTakeaway": "When traffic spikes expose hidden coupling, local singleflight alone still sends 200 queries across 200 pods; consistent-hash routing to a coalescer tier + SWR keeps origin QPS <= 1 per hot key and p99 latency < 15 ms.",
+    "byteSummary": "With 200 stateless API pods and a PostgreSQL origin capped at 2,000 QPS, a single hot-key expiration during a 100K-QPS flash sale would immediately overwhelm the database—even if each pod ran local Singleflight (200 pods × 1 leader = 200 simultaneous queries per key, multiplied across dozens of hot keys).\n\nThe solution layers three defenses: (1) an L1 in-process LRU cache (short 2–5s TTL) + L2 Redis cluster storing `(value, soft_ttl, hard_ttl)` for Stale-While-Revalidate; (2) Probabilistic Early Refresh (XFetch) so background workers renew hot keys before `soft_ttl` expires; and (3) a Consistent-Hash Singleflight Coalescer ring that routes any true cache miss for key `K` to a single designated coalescer node.\n\nIf the origin slows down or fails, the coalescer returns the `soft_ttl`-expired stale value (up to `hard_ttl`) rather than cascading 503s to 100K shoppers, and enforces a bounded wait timeout + circuit breaker per origin shard."
+  },
+  "learningJourney": [
+    {
+      "id": "01-capacity-and-amplification",
+      "eyebrow": "STAGE 01 · CAPACITY MATH",
+      "title": "Quantifying Pod-Level vs. Cluster-Wide Amplification",
+      "level": "foundation",
+      "purpose": "Quantify why 200 API pods with local-only singleflight still overload a 2,000 QPS PostgreSQL ceiling.",
+      "explanation": {
+        "foundation": "Assume 500K total QPS across 200 API pods (2,500 QPS/pod) and a PostgreSQL origin ceiling of 2,000 QPS.",
+        "core": "If 20 hot keys expire simultaneously, local-only singleflight emits `20 * 200 = 4,000` origin queries—double the database limit. Consistent-hash coalescing reduces that to `20 * 1 = 20` origin queries (1% of DB capacity).",
+        "deepDive": "In production deployments of Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing, watch how quantifying pod-level vs. cluster-wide amplification interacts with tail latency, retry amplification, and partial failures. Production stampede shields combine L1 hot-key absorption, consistent-hash Singleflight rings, SWR fallbacks, origin semaphores, and graceful ring draining."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "STAGE 01 · CAPACITY MATH",
+        "title": "Quantifying Pod-Level vs. Cluster-Wide Amplification",
+        "before": {
+          "label": "Quantifying Pod-Level",
+          "metrics": [
+            "200 Stateless API Pods",
+            "triggers"
+          ],
+          "steps": [
+            "Assume 500K total QPS across 200 API pods (2,500 QPS/pod) and a PostgreSQL origin ceiling of 2,000 QPS.",
+            "Traverse 500K Total Read QPS without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": ". Cluster-Wide Amplification",
+          "metrics": [
+            "Collapse 200 -> 1 Query",
+            "Pod Amplification Math"
+          ],
+          "steps": [
+            "Route through 20 Hot Keys Expire (Local Singleflight = 200x)",
+            "Route through PostgreSQL Ceiling (2,000 QPS Max Capacity)",
+            "Route through Global Coalescer Ring (Collapse 200 -> 1 Query)"
+          ]
+        },
+        "cards": [
+          {
+            "label": "Pod Amplification Math",
+            "detail": "20 simultaneously expiring keys x 200 pods = 4,000 concurrent DB queries—2x PostgreSQL capacity."
+          },
+          {
+            "label": "Global Coalescing Goal",
+            "detail": "Reduce origin queries per expired key from N_pods (200) down to exactly 1."
+          },
+          {
+            "label": "Latency Target",
+            "detail": "Hold p99 read latency <10 ms even during mass TTL expirations."
+          }
+        ],
+        "summary": "Local-only singleflight across 200 pods still emits 200x origin queries; global coalescing collapses 4,000 QPS to 20.",
+        "caption": "Local-only singleflight across 200 pods still emits 200x origin queries; global coalescing collapses 4,000 QPS to 20."
+      }
+    },
+    {
+      "id": "02-multi-tier-cache-layout",
+      "eyebrow": "STAGE 02 · MULTI-TIER CACHE",
+      "title": "L1 Process Cache + L2 Redis with Dual-TTL SWR",
+      "level": "foundation",
+      "purpose": "Pair a 2s L1 process cache with L2 Redis Dual-TTL Stale-While-Revalidate for <2 ms hot reads.",
+      "explanation": {
+        "foundation": "Store `{payload, soft_ttl_ts, hard_ttl_ts}` in Redis. When `now < soft_ttl_ts`, return immediately (< 2 ms). When `soft_ttl_ts <= now < hard_ttl_ts`, serve the stale payload immediately to the caller while triggering an async singleflight background refresh.",
+        "core": "Only when `now >= hard_ttl_ts` (cold miss) does the caller block on the Singleflight Coalescer.",
+        "deepDive": "In production deployments of Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing, watch how l1 process cache + l2 redis with dual-ttl swr interacts with tail latency, retry amplification, and partial failures. Production stampede shields combine L1 hot-key absorption, consistent-hash Singleflight rings, SWR fallbacks, origin semaphores, and graceful ring draining."
+      },
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "STAGE 02 · MULTI-TIER CACHE",
+        "title": "L1 Process Cache + L2 Redis with Dual-TTL SWR",
+        "states": [
+          {
+            "id": "n1",
+            "label": "L1_PROCESS_CACHE_2S"
+          },
+          {
+            "id": "n2",
+            "label": "L2_REDIS_DUAL-TTL"
+          },
+          {
+            "id": "n3",
+            "label": "SOFT__NOW__HARD"
+          },
+          {
+            "id": "n4",
+            "label": "ASYNC_RING_REFRESH"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "n1",
+            "to": "n2",
+            "label": "on L1 miss"
+          },
+          {
+            "from": "n2",
+            "to": "n3",
+            "label": "if soft expired"
+          },
+          {
+            "from": "n3",
+            "to": "n4",
+            "label": "triggers"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Three-State TTL",
+            "detail": "Fresh (<soft_ttl) returns immediately; Stale (<hard_ttl) serves stale + refreshes async; Expired (>=hard_ttl) blocks on Singleflight."
+          },
+          {
+            "label": "Why L1 Matters",
+            "detail": "A 2-second in-process LRU shields Redis and the coalescer ring from 100K QPS single-key spikes."
+          },
+          {
+            "label": "Payload Overhead",
+            "detail": "Storing soft_ttl_ts alongside the JSON/protobuf value adds just 16 bytes per Redis key."
+          }
+        ],
+        "summary": "L1 2s process caching plus L2 Redis Dual-TTL SWR serves stale payloads in <2 ms while refreshing in the background.",
+        "caption": "L1 2s process caching plus L2 Redis Dual-TTL SWR serves stale payloads in <2 ms while refreshing in the background."
+      },
+      "decisionFramework": {
+        "problem": "How to implement Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing without hitting unbounded tail latency, state divergence, or operational fragility.",
+        "naiveSolution": "Use a single unpartitioned path with unbounded retries and synchronous global coordination.",
+        "whyItFails": "Global coordination serializes throughput under load, while unbounded retries amplify transient stalls into full outages.",
+        "alternatives": "Compare synchronous strict-consistency paths against bounded asynchronous replication, local caching, or partitioned ownership.",
+        "decision": "When traffic spikes expose hidden coupling, local singleflight alone still sends 200 queries across 200 pods; consistent-hash routing to a coalescer tier + SWR keeps origin QPS <= 1 per hot key and p99 latency < 15 ms.",
+        "tradeOffs": "Gains predictable p99 latency and fault isolation in exchange for explicit bounding, observability, and slightly higher implementation complexity."
+      },
+      "decisionExercise": {
+        "prompt": "When Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing experiences a sudden 5x traffic spike alongside a slow downstream dependency, which engineering choice best protects system stability?",
+        "options": [
+          {
+            "id": "unbounded-retry",
+            "text": "Increase retry counts and remove client timeouts so every request eventually succeeds.",
+            "correct": false,
+            "feedback": "Unbounded retries multiply load on an already struggling dependency and exhaust worker pools."
+          },
+          {
+            "id": "bounded-isolation",
+            "text": "Enforce strict latency budgets, bounded jittered retries, and graceful fallback or load shedding.",
+            "correct": true,
+            "feedback": "Bounding retries and isolating slow paths preserves healthy capacity and keeps tail latency predictable."
+          }
+        ]
+      }
+    },
+    {
+      "id": "03-consistent-hash-coalescer",
+      "eyebrow": "STAGE 03 · COALESCER RING",
+      "title": "Consistent-Hash Routing & Bounded-Wait Singleflight",
+      "level": "intermediate",
+      "purpose": "Route cache misses through a Maglev/Ketama consistent-hash coalescer ring with backup failover.",
+      "explanation": {
+        "foundation": "Use Maglev or Ketama consistent hashing with 150 virtual nodes per coalescer pod so key `K` always hashes to primary node `P(K)` (with backup `B(K)` if `P(K)` fails health checks).",
+        "core": "```python\nclass StampedeShield:\n def __init__(self, ring, singleflight, redis_client, origin_fn) -> None:\n self.ring = ring\n self.sf = singleflight\n self.redis = redis_client\n self.origin_fn = origin_fn",
+        "deepDive": "def get_with_shield(self, key: str, now: float) -> bytes:\n entry = self.redis.get_entry(key)\n if entry and now < entry.soft_ttl:\n return entry.payload\n if entry and now < entry.hard_ttl:\n self._trigger_async_refresh(key)\n return entry.payload\n try:\n val, _ = self.sf.do(key, lambda: self._fetch_and_populate(key), wait_timeout=0.05)\n return val\n except TimeoutError:\n if entry:\n return entry.payload\n raise\n```"
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "STAGE 03 · COALESCER RING",
+        "title": "Consistent-Hash Routing & Bounded-Wait Singleflight",
+        "graphNodes": [
+          {
+            "id": "n1",
+            "label": "L2 Cache Miss",
+            "role": "hash(key) on Ring",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "n2",
+            "label": "Primary Coalescer P(K)",
+            "role": "150 Vnodes / Pod",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "n3",
+            "label": "Backup Node B(K)",
+            "role": "Health-Check Failover",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          },
+          {
+            "id": "n4",
+            "label": "1 Origin DB Query",
+            "role": "Writes L2 + Wakes All",
+            "col": 1,
+            "row": 1,
+            "tone": "tint"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "n1",
+            "to": "n2",
+            "label": "routes to"
+          },
+          {
+            "from": "n2",
+            "to": "n3",
+            "label": "if P(K) down"
+          },
+          {
+            "from": "n2",
+            "to": "n4",
+            "label": "runs 1 query"
+          }
+        ],
+        "cards": [
+          {
+            "label": "150 Virtual Nodes",
+            "detail": "150 vnodes per coalescer pod keep key distribution within ~5% variance across the ring."
+          },
+          {
+            "label": "Bounded Follower Wait",
+            "detail": "Followers wait at most 150 ms on P(K) before falling back or returning stale data."
+          },
+          {
+            "label": "Detached Leader Context",
+            "detail": "Leader refresh uses an independent backend timeout so one caller abort never fails others."
+          }
+        ],
+        "summary": "Consistent-hash routing to Primary/Backup coalescer pods collapses 200 pods into 1 origin query with fast failover.",
+        "caption": "Consistent-hash routing to Primary/Backup coalescer pods collapses 200 pods into 1 origin query with fast failover."
+      }
+    },
+    {
+      "id": "04-probabilistic-early-refresh",
+      "eyebrow": "STAGE 04 · XFETCH",
+      "title": "Eliminating Cold Misses via Probabilistic Early Refresh",
+      "level": "intermediate",
+      "purpose": "Eliminate cold-miss waiting altogether by triggering XFetch probabilistic early refreshes before soft_ttl.",
+      "explanation": {
+        "foundation": "Each read computes `-delta * beta * ln(rand())`, where `delta` is the last recomputation duration and `beta = 1.0`. If `now - delta * beta * ln(rand()) >= soft_ttl`, one caller triggers an async Singleflight refresh early.",
+        "core": "Hot keys are refreshed proactively, while cold keys never waste background CPU.",
+        "deepDive": "In production deployments of Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing, watch how eliminating cold misses via probabilistic early refresh interacts with tail latency, retry amplification, and partial failures. Production stampede shields combine L1 hot-key absorption, consistent-hash Singleflight rings, SWR fallbacks, origin semaphores, and graceful ring draining."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "STAGE 04 · XFETCH",
+        "title": "Eliminating Cold Misses via Probabilistic Early Refresh",
+        "before": {
+          "label": "Redis Read Hit",
+          "metrics": [
+            "Read delta & soft_ttl",
+            "evaluates"
+          ],
+          "steps": [
+            "Each read computes `-delta * beta * ln(rand())`, where `delta` is the last recomputation duration and `beta = .",
+            "Traverse Redis Read Hit without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "Fresh Before Expiry",
+          "metrics": [
+            "0% Synchronous Misses",
+            "Why XFetch Works"
+          ],
+          "steps": [
+            "Route through now - d*b*ln(rand) (>= soft_ttl Check)",
+            "Route through 1 Early Refresh (Async Singleflight)",
+            "Route through Fresh Before Expiry (0% Synchronous Misses)"
+          ]
+        },
+        "cards": [
+          {
+            "label": "Why XFetch Works",
+            "detail": "As now approaches soft_ttl, high-QPS keys have exponentially rising probability of refreshing early."
+          },
+          {
+            "label": "Recompute-Time Aware",
+            "detail": "Keys with larger delta (longer DB query) start refreshing earlier automatically."
+          },
+          {
+            "label": "Zero Extra Infrastructure",
+            "detail": "XFetch runs inline using random() and the stored last-recompute duration delta."
+          }
+        ],
+        "summary": "XFetch uses recomputation duration delta to probabilistically refresh hot keys before soft_ttl expires.",
+        "caption": "XFetch uses recomputation duration delta to probabilistically refresh hot keys before soft_ttl expires."
+      }
+    },
+    {
+      "id": "05-celebrity-key-overload",
+      "eyebrow": "STAGE 05 · HOT-KEY PROTECTION",
+      "title": "Protecting the Coalescer Node from 100K QPS on One Key",
+      "level": "advanced",
+      "purpose": "Protect the coalescer pod NIC from 100K QPS single-key spikes using L1 caches and salted key striping.",
+      "explanation": {
+        "foundation": "Think of **Protecting the Coalescer Node from 100K QPS on One Key** as the intuition layer for Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing: Protect the coalescer pod NIC from 100K QPS single-key spikes using L1 caches and salted key striping.",
+        "core": "If 100K QPS hits one coalescer pod for `product:999`, even a fast hash lookup can saturate that pod's NIC. Solve this with a **2-second L1 in-process cache** on every API pod (absorbing 99%+ of hot reads locally) plus **2-choice power-of-two sharding** (`K#0`, `K#1`) only when `qps(K) > threshold`.",
+        "deepDive": "Under heavy load or partial failure, protecting the coalescer node from 100k qps on one key becomes a critical lever for predictable latency and correctness. Production stampede shields combine L1 hot-key absorption, consistent-hash Singleflight rings, SWR fallbacks, origin semaphores, and graceful ring draining."
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "STAGE 05 · HOT-KEY PROTECTION",
+        "title": "Protecting the Coalescer Node from 100K QPS on One Key",
+        "graphNodes": [
+          {
+            "id": "n1",
+            "label": "100K QPS Hot Key",
+            "role": "product:999 Spike",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "n2",
+            "label": "2s L1 In-Process LRU",
+            "role": "99% Absorbed Locally",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "n3",
+            "label": "Optional Key Salting",
+            "role": "product:999#0..7",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          },
+          {
+            "id": "n4",
+            "label": "Balanced Pod CPU/NIC",
+            "role": "No Single-Pod HotSpot",
+            "col": 1,
+            "row": 1,
+            "tone": "tint"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "n1",
+            "to": "n2",
+            "label": "filtered by"
+          },
+          {
+            "from": "n2",
+            "to": "n3",
+            "label": "if still hot"
+          },
+          {
+            "from": "n3",
+            "to": "n4",
+            "label": "achieves"
+          }
+        ],
+        "cards": [
+          {
+            "label": "L1 Shield Math",
+            "detail": "A 2-second L1 cache reduces 100K QPS on a single key to at most 100 misses/sec across 200 pods."
+          },
+          {
+            "label": "Hot-Key Salting",
+            "detail": "For ultra-hot keys, striping across 8 salts trades 8x origin calls for 8x coalescer NIC distribution."
+          },
+          {
+            "label": "Singleflight + L1",
+            "detail": "Populate L1 directly from the Singleflight response to heal all 200 pods within 1 round-trip."
+          }
+        ],
+        "summary": "2s L1 process caches and optional 8-way key salting prevent single hot keys from saturating one coalescer pod.",
+        "caption": "2s L1 process caches and optional 8-way key salting prevent single hot keys from saturating one coalescer pod."
+      }
+    },
+    {
+      "id": "06-origin-circuit-breaker",
+      "eyebrow": "STAGE 06 · FAILURE ISOLATION",
+      "title": "Origin Circuit Breakers, Negative Caching & Shedding",
+      "level": "advanced",
+      "purpose": "Prevent cascading DB outages with per-shard origin semaphores, circuit breakers, and stale-if-error.",
+      "explanation": {
+        "foundation": "Cap concurrent origin queries per shard via a semaphore (e.g., max 500 in-flight). If PostgreSQL p99 exceeds 200 ms, trip the circuit breaker: immediately return `hard_ttl` stale data if available or short-circuit with `503 Retry-After`.",
+        "core": "Cache `NOT_FOUND` tombstones for 30s (negative caching) to block cache-penetration attacks.",
+        "deepDive": "In production deployments of Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing, watch how origin circuit breakers, negative caching & shedding interacts with tail latency, retry amplification, and partial failures. Production stampede shields combine L1 hot-key absorption, consistent-hash Singleflight rings, SWR fallbacks, origin semaphores, and graceful ring draining."
+      },
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "STAGE 06 · FAILURE ISOLATION",
+        "title": "Origin Circuit Breakers, Negative Caching & Shedding",
+        "states": [
+          {
+            "id": "n1",
+            "label": "ORIGIN_SEMAPHORE"
+          },
+          {
+            "id": "n2",
+            "label": "LATENCY_BREAKER"
+          },
+          {
+            "id": "n3",
+            "label": "STALE-IF-ERROR"
+          },
+          {
+            "id": "n4",
+            "label": "FAST_503__RETRY-AFTER"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "n1",
+            "to": "n2",
+            "label": "trips on lag"
+          },
+          {
+            "from": "n2",
+            "to": "n3",
+            "label": "if hard_ttl ok"
+          },
+          {
+            "from": "n2",
+            "to": "n4",
+            "label": "if no cache"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Semaphore Cap",
+            "detail": "Hard-capping in-flight origin queries at 500 prevents PostgreSQL connection-pool exhaustion."
+          },
+          {
+            "label": "Stale-If-Error",
+            "detail": "When the origin breaker is open, extending hard_ttl stale serves keeps 99% of reads healthy."
+          },
+          {
+            "label": "No Negative 503 Caching",
+            "detail": "Call Forget(key) on transient 5xx errors so the next healthy probe can recover immediately."
+          }
+        ],
+        "summary": "Per-shard origin semaphores, >200 ms breakers, and stale-if-error keep reads serving during DB degradation.",
+        "caption": "Per-shard origin semaphores, >200 ms breakers, and stale-if-error keep reads serving during DB degradation."
+      }
+    },
+    {
+      "id": "07-observability-and-tuning",
+      "eyebrow": "STAGE 07 · OBSERVABILITY",
+      "title": "Tracking Coalesce Ratio, Stale-Serve Rate & Ring Churn",
+      "level": "advanced",
+      "purpose": "Track coalesce ratio, stale-serve rate, XFetch early refreshes, and graceful ring draining during deploys.",
+      "explanation": {
+        "foundation": "Think of **Tracking Coalesce Ratio, Stale-Serve Rate & Ring Churn** as the intuition layer for Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing: Track coalesce ratio, stale-serve rate, XFetch early refreshes, and graceful ring draining during deploys.",
+        "core": "Emit `singleflight_coalesce_ratio` (followers / leaders), `stale_serve_rate`, `xfetch_early_refresh_count`, and `origin_qps`. During rolling deployments, use graceful draining on the coalescer ring so in-flight leaders finish and populate Redis before pod termination.",
+        "deepDive": "Under heavy load or partial failure, tracking coalesce ratio, stale-serve rate & ring churn becomes a critical lever for predictable latency and correctness. Production stampede shields combine L1 hot-key absorption, consistent-hash Singleflight rings, SWR fallbacks, origin semaphores, and graceful ring draining."
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "STAGE 07 · OBSERVABILITY",
+        "title": "Tracking Coalesce Ratio, Stale-Serve Rate & Ring Churn",
+        "actors": [
+          {
+            "id": "coalesce_ratio",
+            "label": "coalesce_ratio"
+          },
+          {
+            "id": "stale_serve_rate",
+            "label": "stale_serve_rate"
+          },
+          {
+            "id": "Graceful Ring Drain",
+            "label": "Graceful Ring Drain"
+          },
+          {
+            "id": "origin_qps > 1,600",
+            "label": "origin_qps > 1,600"
+          }
+        ],
+        "events": [
+          {
+            "from": "coalesce_ratio",
+            "to": "stale_serve_rate",
+            "label": "1. balances"
+          },
+          {
+            "from": "stale_serve_rate",
+            "to": "Graceful Ring Drain",
+            "label": "2. protected by"
+          },
+          {
+            "from": "Graceful Ring Drain",
+            "to": "origin_qps > 1,600",
+            "label": "3. watched by"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Coalesce Ratio",
+            "detail": "A high followers/leaders ratio confirms the ring is actively collapsing stampedes."
+          },
+          {
+            "label": "Graceful Ring Draining",
+            "detail": "Drain coalescer pods sequentially during deploys so only 1/N keys remap per step."
+          },
+          {
+            "label": "Origin Headroom Alert",
+            "detail": "Page on-call if origin QPS crosses 80% of the 2,000 QPS PostgreSQL ceiling."
+          }
+        ],
+        "summary": "Monitoring coalesce ratios, stale-serve rates, and origin QPS headroom ensures stampede protection holds during deploys.",
+        "caption": "Monitoring coalesce ratios, stale-serve rates, and origin QPS headroom ensures stampede protection holds during deploys."
+      }
+    },
+    {
+      "id": "stage-nfr-entity-api-alternatives-design-cache-stampede",
+      "eyebrow": "RESHADED SPECIFICATION · NFRS, ENTITY SCHEMA, APIS & ALTERNATIVE DESIGNS",
+      "title": "Non-Functional SLOs, Data Entities, API Contracts & Architectural Alternatives",
+      "level": "deepDive",
+      "purpose": "Specify quantitative NFRs, storage entities/partition keys, idempotent API contracts, and alternative architectures with trade-offs.",
+      "explanation": {
+        "foundation": "**Non-Functional Requirements (NFRs)**:\n- **Availability & Durability**: 99.99% read/write availability (`RPO = 0` on committed state via multi-AZ synchronous replication; `RTO < 30s` automated failover).\n- **Latency & Throughput Budgets**: Sub-15 ms p99 on cached/indexed read paths and sub-50 ms p99 on durable write paths under 3x peak traffic bursts.\n- **Consistency & Isolation**: Strong read-your-writes consistency on primary entity mutations; bounded eventual consistency (< 1s) on asynchronous search/analytics projections.",
+        "core": "**Entity Design & Storage Schema**:\n- `primary_entities` (`entity_id` PK / partition key, `tenant_id`, `state_version BIGINT`, `payload_json`, `updated_at_ms`, `expires_at_ms`): partitioned by `(tenant_id, entity_id)` so hot-path lookups and optimistic CAS updates stay local to a single shard.\n- `idempotency_ledger` (`idempotency_key` PK, `request_hash`, `status`, `response_blob`, `ttl_expires_at`): prevents duplicate side effects on client retries.\n\n**API & Contract Signatures**:\n- `POST /api/v1/design-cache-stampede/mutations` (Headers: `Idempotency-Key`, `X-Tenant-Id`; Body: `{entityId, expectedVersion, payload}` -> `200 OK` / `409 Conflict` / `429 Too Many Requests`).\n- `GET /api/v1/design-cache-stampede/entities/{entityId}` (Query: `consistency=strong|eventual` -> `200 OK` with `ETag` / `404 Not Found`).",
+        "deepDive": "**Alternative Designs & Trade-Off Analysis**:\n- **Alternative A (Single Replicated SQL Primary)**: Simplest operational footprint and full ACID joins; hits single-node write IOPS/lock ceiling at high scale.\n- **Alternative B (Partitioned KV/SQL + Cache-Aside + Async Outbox Log — Chosen)**: Localizes per-entity transactions to one shard, absorbs read skew in distributed caches, and decouples downstream consumers.\n- **Alternative C (Active-Active Multi-Master Global Consensus)**: Lowest regional read latency globally, but incurs cross-region quorum RTT on writes and complex conflict resolution."
+      },
+      "comparison": [
+        {
+          "choice": "Single Replicated SQL Primary",
+          "benefits": [
+            "Write Scalability: Bounded by 1 primary node",
+            "Consistency & Latency: Strong ACID; low single-region latency"
+          ],
+          "costs": [
+            "Operational Complexity: Low (managed primary + replicas)"
+          ]
+        },
+        {
+          "choice": "Partitioned Store + Cache + Async Log (Chosen)",
+          "benefits": [
+            "Write Scalability: Scales linearly across shards",
+            "Consistency & Latency: Strong per-shard writes; fast cached reads"
+          ],
+          "costs": [
+            "Operational Complexity: Moderate (shard routing + outbox lag alerts)"
+          ]
+        },
+        {
+          "choice": "Global Active-Active Multi-Master",
+          "benefits": [
+            "Write Scalability: High multi-region ingest",
+            "Consistency & Latency: Cross-region quorum RTT or CRDT merge lag"
+          ],
+          "costs": [
+            "Operational Complexity: High (conflict resolution + split-brain drills)"
+          ]
+        }
+      ],
+      "decisionFramework": {
+        "problem": "How to architect Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing to meet strict tail-latency (p99), availability, and data-consistency SLOs without single-shard hotspots or cascading overload.",
+        "naiveSolution": "Route all read and write traffic for Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing through a single unpartitioned relational primary with synchronous downstream calls and unbounded retries.",
+        "whyItFails": "A single primary hits CPU, lock, and connection limits under burst traffic, synchronous fan-out multiplies p99 latency, and unbounded retries trigger cascading outages during partial dependency slowdowns.",
+        "alternatives": "Compare (1) single replicated primary + read replicas, (2) cache-aside + partitioned storage with async outbox/event log, and (3) active-active multi-region consensus.",
+        "decision": "Partition state by a high-cardinality key to localize hot-path invariants, decouple non-blocking side effects onto partitioned logs, and split degradation into fail-closed mutations vs. bounded fail-open reads.",
+        "tradeOffs": "Trades higher operational complexity and eventual consistency on secondary views for horizontal write scalability, bounded p99 latency, and isolated blast radius."
+      },
+      "decisionExercise": {
+        "prompt": "During a Principal design review for Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing, peak traffic surges 10x with 40% of requests hitting a single hot partition key while a downstream enrichment dependency slows to 900 ms. Which mitigation protects both correctness and p99 latency?",
+        "options": [
+          {
+            "id": "isolate-hot-key-and-degrade",
+            "text": "Absorb hot-key read spikes with short-TTL local micro-caching + singleflight coalescing (or selective write salting) and trip a circuit breaker with bounded fallback on the slow non-critical enrichment call.",
+            "correct": true,
+            "feedback": "Correct: local coalescing/salting relieves single-shard saturation while circuit-breaking slow non-critical dependencies prevents thread exhaustion."
+          },
+          {
+            "id": "infinite-retries-no-timeout",
+            "text": "Remove client timeouts and configure infinite immediate retries so every request waits until the slow dependency recovers.",
+            "correct": false,
+            "feedback": "Infinite retries without timeouts amplify load into a retry storm and exhaust worker/connection pools fleet-wide."
+          },
+          {
+            "id": "global-2pc-every-request",
+            "text": "Wrap every read and analytics update in a synchronous cross-shard two-phase commit (2PC) transaction.",
+            "correct": false,
+            "feedback": "Global 2PC adds multi-hop locking latency and reduces availability without solving single-key skew."
+          }
+        ]
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "API CONTRACT & IDEMPOTENT DATA PATH",
+        "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+        "before": {
+          "label": "Workload & Constraints",
+          "metrics": [
+            "Bounds & SLOs",
+            "Bounds & SLOs"
+          ],
+          "steps": [
+            "**Non-Functional Requirements (NFRs)**:\n- **Availability & Durability**: 99.99% read/write availability (`RPO .",
+            "Traverse Workload & Constraints without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "Verified State",
+          "metrics": [
+            "Bounded outcome",
+            "Deterministic invariant enforcement"
+          ],
+          "steps": [
+            "Route through Non-Functional SLOs, Data Entities,  (Invariant path)",
+            "Route through Verified State (Bounded outcome)"
+          ]
+        },
+        "summary": "Explicit NFRs, entity keys, idempotent APIs, and alternative comparisons complete the RESHADED specification."
+      },
+      "dataTable": {
+        "title": "Architectural Alternatives & Trade-Off Matrix",
+        "headers": [
+          "Architecture Option",
+          "Write Scalability",
+          "Consistency & Latency",
+          "Operational Complexity"
+        ],
+        "rows": [
+          [
+            "Single Replicated SQL Primary",
+            "Bounded by 1 primary node",
+            "Strong ACID; low single-region latency",
+            "Low (managed primary + replicas)"
+          ],
+          [
+            "Partitioned Store + Cache + Async Log (Chosen)",
+            "Scales linearly across shards",
+            "Strong per-shard writes; fast cached reads",
+            "Moderate (shard routing + outbox lag alerts)"
+          ],
+          [
+            "Global Active-Active Multi-Master",
+            "High multi-region ingest",
+            "Cross-region quorum RTT or CRDT merge lag",
+            "High (conflict resolution + split-brain drills)"
+          ]
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "kc-1",
+        "question": "Why does local-only Singleflight on 200 API pods still risk overwhelming a 2,000-QPS PostgreSQL origin?",
+        "options": [
+          {
+            "id": "a",
+            "text": "PostgreSQL rejects connections from stateless pods.",
+            "correct": false,
+            "feedback": "Incorrect: Without consistent-hash affinity, every pod independently sends 1 leader query per missing key."
+          },
+          {
+            "id": "b",
+            "text": "Each of the 200 pods elects its own leader per expired key, multiplying origin load by 200x across hot keys.",
+            "correct": true,
+            "feedback": "Correct: Without consistent-hash affinity, every pod independently sends 1 leader query per missing key."
+          },
+          {
+            "id": "c",
+            "text": "Local Singleflight cannot cache results in Redis.",
+            "correct": false,
+            "feedback": "Incorrect: Without consistent-hash affinity, every pod independently sends 1 leader query per missing key."
+          },
+          {
+            "id": "d",
+            "text": "Local Singleflight blocks L1 cache reads.",
+            "correct": false,
+            "feedback": "Incorrect: Without consistent-hash affinity, every pod independently sends 1 leader query per missing key."
+          }
+        ],
+        "explanation": "Without consistent-hash affinity, every pod independently sends 1 leader query per missing key."
+      },
+      {
+        "id": "kc-2",
+        "question": "What is the role of `soft_ttl` vs. `hard_ttl` in Stale-While-Revalidate?",
+        "options": [
+          {
+            "id": "a",
+            "text": "soft_ttl disables Singleflight coalescing.",
+            "correct": false,
+            "feedback": "Incorrect: Dual-TTL decouples freshness triggers from hard eviction, keeping read latency flat during refreshes."
+          },
+          {
+            "id": "b",
+            "text": "Both TTLs must be identical.",
+            "correct": false,
+            "feedback": "Incorrect: Dual-TTL decouples freshness triggers from hard eviction, keeping read latency flat during refreshes."
+          },
+          {
+            "id": "c",
+            "text": "Between soft_ttl and hard_ttl, stale data is served immediately while an async Singleflight leader refreshes Redis.",
+            "correct": true,
+            "feedback": "Correct: Dual-TTL decouples freshness triggers from hard eviction, keeping read latency flat during refreshes."
+          },
+          {
+            "id": "d",
+            "text": "hard_ttl deletes the origin database row.",
+            "correct": false,
+            "feedback": "Incorrect: Dual-TTL decouples freshness triggers from hard eviction, keeping read latency flat during refreshes."
+          }
+        ],
+        "explanation": "Dual-TTL decouples freshness triggers from hard eviction, keeping read latency flat during refreshes."
+      },
+      {
+        "id": "kc-3",
+        "question": "How do you prevent a 100K-QPS celebrity key from saturating the single coalescer pod it hashes to?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Remove consistent hashing and hit PostgreSQL directly.",
+            "correct": false,
+            "feedback": "Incorrect: Short-lived L1 caches on API pods absorb the vast majority of reads before any network hop to Redis or the coalescer."
+          },
+          {
+            "id": "b",
+            "text": "Increase the database connection pool to 100,000.",
+            "correct": false,
+            "feedback": "Incorrect: Short-lived L1 caches on API pods absorb the vast majority of reads before any network hop to Redis or the coalescer."
+          },
+          {
+            "id": "c",
+            "text": "Disable timeouts on the coalescer.",
+            "correct": false,
+            "feedback": "Incorrect: Short-lived L1 caches on API pods absorb the vast majority of reads before any network hop to Redis or the coalescer."
+          },
+          {
+            "id": "d",
+            "text": "Serve 99%+ of hot reads from a short 2-second L1 in-process cache on each API pod.",
+            "correct": true,
+            "feedback": "Correct: Short-lived L1 caches on API pods absorb the vast majority of reads before any network hop to Redis or the coalescer."
+          }
+        ],
+        "explanation": "Short-lived L1 caches on API pods absorb the vast majority of reads before any network hop to Redis or the coalescer."
+      },
+      {
+        "id": "kc-design-cache-stampede-4",
+        "question": "In a Principal/Staff interview discussing Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Combine a tiny local cache, Redis, and a Singleflight coordinator so 100K flash-sale requests only trigger 1 database query.",
+      "keyTakeaway": "When traffic spikes expose hidden coupling, local singleflight alone still sends 200 queries across 200 pods; consistent-hash routing to a coalescer tier + SWR keeps origin QPS <= 1 per hot key and p99 latency < 15 ms.",
+      "byteSummary": "When 100,000 shoppers view the same flash-sale item, a single cache miss can crash the database. Putting a tiny 2-second cache on every web server handles most traffic.\n\nFor actual misses, routing the same key to one Singleflight coordinator ensures only one query hits PostgreSQL."
+    },
+    "intermediate": {
+      "summary": "Layer L1 LRU, Redis SWR (soft/hard TTL), XFetch early refresh, and a Consistent-Hash Singleflight tier to cap origin QPS.",
+      "keyTakeaway": "When traffic spikes expose hidden coupling, local singleflight alone still sends 200 queries across 200 pods; consistent-hash routing to a coalescer tier + SWR keeps origin QPS <= 1 per hot key and p99 latency < 15 ms.",
+      "byteSummary": "200 stateless pods require cluster-wide coalescing via consistent hashing. Pairing that with Redis dual-TTL Stale-While-Revalidate and XFetch probabilistic early refresh eliminates both thundering herds and miss-latency spikes.\n\nNegative caching blocks non-existent key scans."
+    },
+    "advanced": {
+      "summary": "Production stampede shields combine L1 hot-key absorption, consistent-hash Singleflight rings, SWR fallbacks, origin semaphores, and graceful ring draining.",
+      "keyTakeaway": "When traffic spikes expose hidden coupling, local singleflight alone still sends 200 queries across 200 pods; consistent-hash routing to a coalescer tier + SWR keeps origin QPS <= 1 per hot key and p99 latency < 15 ms.",
+      "byteSummary": "At 500K QPS, resilience depends on bounding every queue: 50 ms follower wait timeouts, per-shard origin semaphores, and circuit breakers that fall back to stale Redis payloads.\n\nGraceful pod draining on the consistent-hash ring prevents leader drops during deploys."
+    }
+  },
+  "pedagogicalFramework": "RESHADED",
+  "prerequisites": [
+    {
+      "title": "Singleflight Request Coalescing: Eliminating Thundering Herds",
+      "summary": "Singleflight maintains an in-flight map of active keys so that concurrent callers for the same key await a single leader execution instead of stampeding the origin."
+    },
+    {
+      "title": "Distributed & Application Caching",
+      "summary": "Caching keeps a reusable copy of data so an application can avoid repeating a database query, calculation, or network call. It can make responses faster and reduce database load. The trade-off: the copy may be out of date."
+    },
+    {
+      "title": "Consistent Hashing & Virtual Nodes",
+      "summary": "Consistent hashing assigns data keys to servers in a way that limits how many keys move when servers are added or removed. This helps avoid widespread cache misses and sudden load on databases."
+    }
+  ],
+  "simulation": {
+    "title": "Design a Thundering-Herd Cache Stampede Shield with Singleflight Coalescing — Interactive Walkthrough",
+    "nodes": [
+      {
+        "id": "app",
+        "label": "App Servers",
+        "role": "Concurrent Reads"
+      },
+      {
+        "id": "sf",
+        "label": "Singleflight",
+        "role": "In-Flight Coalescer"
+      },
+      {
+        "id": "redis",
+        "label": "Redis L2",
+        "role": "Hot Key Store"
+      },
+      {
+        "id": "db",
+        "label": "Primary DB",
+        "role": "Origin Source"
+      }
+    ],
+    "edges": [
+      {
+        "from": "app",
+        "to": "sf",
+        "label": "GET hot_key"
+      },
+      {
+        "from": "sf",
+        "to": "redis",
+        "label": "L2 lookup"
+      },
+      {
+        "from": "redis",
+        "to": "db",
+        "label": "1x origin fetch"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Quantifying Pod-Level vs. Cluster-Wide Amplification",
+        "actionLabel": "GET hot_key",
+        "status": "healthy",
+        "activeNodeIds": [
+          "app",
+          "sf"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "phase": "GET hot_key",
+          "p99_ms": 6,
+          "status": "nominal"
+        },
+        "explanation": "App Servers sends work to Singleflight (Quantifying Pod-Level vs. Cluster-Wide Amplification)."
+      },
+      {
+        "stepNumber": 2,
+        "title": "L1 Process Cache + L2 Redis with Dual-TTL SWR",
+        "actionLabel": "L2 lookup",
+        "status": "healthy",
+        "activeNodeIds": [
+          "sf",
+          "redis"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "phase": "L2 lookup",
+          "p99_ms": 14,
+          "throughput": "peak"
+        },
+        "explanation": "Singleflight coordinates with Redis L2 while preserving the core invariant (L1 Process Cache + L2 Redis with Dual-TTL SWR)."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Consistent-Hash Routing & Bounded-Wait Singleflight",
+        "actionLabel": "Handle spike or partial fault",
+        "status": "warning",
+        "activeNodeIds": [
+          "redis",
+          "db"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Contention / Fallback",
+          "p99_ms": 48,
+          "guarded": "true"
+        },
+        "explanation": "Under load skew or dependency lag, Primary DB absorbs pressure without cascading (Consistent-Hash Routing & Bounded-Wait Singleflight)."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Tracking Coalesce Ratio, Stale-Serve Rate & Ring Churn",
+        "actionLabel": "Converge within SLO",
+        "status": "healthy",
+        "activeNodeIds": [
+          "app",
+          "sf",
+          "redis",
+          "db"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Converged",
+          "p99_ms": 9,
+          "errors": 0
+        },
+        "explanation": "The system stabilizes cleanly within its latency and correctness budget (Tracking Coalesce Ratio, Stale-Serve Rate & Ring Churn)."
+      }
+    ]
+  }
+}

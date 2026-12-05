@@ -1,0 +1,1092 @@
+{
+  "id": "concept-dead-letter-queues",
+  "slug": "dead-letter-queues",
+  "name": "Dead Letter Queues",
+  "domain": "Distributed Systems & Storage",
+  "tagline": "Quarantining poison-pill messages after bounded retries with diagnostic headers, alerting, and rate-limited idempotent replay.",
+  "purpose": "Build a progressive mental model of Dead Letter Queues\u2014from SQS/RabbitMQ/Kafka mechanics and error classification to safe replay without out-of-order state resurrection.",
+  "spark": {
+    "summary": "A secondary quarantine queue that captures messages a consumer repeatedly fails to process after a bounded number of retries, preventing poison pills from blocking healthy traffic.",
+    "keyTakeaway": "When consumer retries are exhausted or a message fails deserialization, route it to a Dead Letter Queue with diagnostic headers and alert on depth so poison pills never stall healthy partitions and fixes can be replayed idempotently.",
+    "byteSummary": "**Core Mechanics:** A **Dead Letter Queue (DLQ)** isolates poison-pill messages after bounded retry attempts, attaching diagnostic headers (`x-exception-class`, `x-original-topic`, `x-retry-count`, `x-failed-at`) so healthy traffic keeps flowing.\n\n**Visual & Structural Flow:** Uses non-blocking tiered retry topics (`retry-1m`, `retry-10m`) for transient faults before routing exhausted or permanent schema failures to `orders.dlq`.\n\n**Trade-Offs & Production:** SQS (`RedrivePolicy` + `StartMessageMoveTask`), RabbitMQ (`x-dead-letter-exchange`), and Kafka (consumer-managed `.retry` + `.dlq` topics) each trade off native broker support against partition-level ordering. Alert on `dlq_messages_total > 0` by `topic` and `error_class`.\n\n**Failure Modes & Application:** Guard against out-of-order state resurrection during replay using monotonic entity `version` checks, wrap Kafka deserializers with `ErrorHandlingDeserializer`, and throttle redrives to avoid downstream thundering herds."
+  },
+  "learningJourney": [
+    {
+      "id": "01-what-it-is",
+      "eyebrow": "STAGE 01 \u00b7 WHAT IT IS",
+      "title": "What is a Dead Letter Queue (DLQ)",
+      "level": "L4 \u00b7 FUNDAMENTALS",
+      "explanation": {
+        "foundation": "A **Dead Letter Queue (DLQ)** is a dedicated quarantine destination for messages a consumer cannot process after a bounded number of attempts. Instead of letting one malformed payload ('poison pill') crash-loop a worker or stall a partition indefinitely, the broker or consumer framework moves the failed message aside with diagnostic headers (`x-exception-class`, `x-exception-message`, `x-original-topic`, `x-retry-count`, `x-failed-at`).",
+        "core": "A DLQ is an **operational safety valve, not a trash can**: it preserves main-pipeline availability while retaining full context for root-cause inspection and rate-limited replay.",
+        "deepDive": "In high-throughput messaging systems, a single unhandled `NullPointerException` or schema mismatch can trigger an infinite crash-nack-requeue loop. By bounding attempts and preserving the original payload alongside failure headers and timestamps, a DLQ turns an availability-threatening outage into an asynchronous debugging and replay workflow."
+      },
+      "purpose": "The mechanism: understand how a Dead Letter Queue (DLQ) works from first principles."
+    },
+    {
+      "id": "02-why-we-need-it",
+      "eyebrow": "STAGE 02 \u00b7 WHY WE NEED IT",
+      "title": "Why Poison Pills Stall Queues (and How Tiered Retries + DLQ Isolate Them)",
+      "level": "L4 \u00b7 FUNDAMENTALS",
+      "explanation": {
+        "foundation": "In partitioned logs like Kafka or shared worker queues like SQS, a consumer that blocks or crashes on one bad record prevents subsequent valid messages in that partition or worker pool from making progress.",
+        "core": "Without a DLQ, one malformed JSON/Avro record or unexpected null field causes an infinite crash-nack-requeue loop\u2014burning 100% CPU and stalling millions of valid messages behind it. Distinguishing permanent errors (0 retries -> DLQ immediately) from transient errors (tiered backoff -> DLQ after budget exhausted) keeps healthy traffic flowing.",
+        "deepDive": "At scale, inline `Thread.sleep()` retries inside a Kafka consumer stall the entire partition\u2014dropping a 10,000 msg/s partition to near zero\u2014and risk exceeding `max.poll.interval.ms` (typically 5 minutes), which triggers repeated consumer-group rebalances across healthy partitions. Offloading transient failures to non-blocking tiered retry topics (`retry-1m`, `retry-10m`) with jittered backoff lets the main partition commit offsets and advance while bounding retry amplification before DLQ quarantine."
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "Tiered Retry & DLQ",
+        "title": "Kafka Non-Blocking Retry Topics -> Dead-Letter Topic Routing",
+        "actors": [
+          {
+            "id": "main",
+            "label": "orders.events"
+          },
+          {
+            "id": "cons",
+            "label": "Order Consumer"
+          },
+          {
+            "id": "ret",
+            "label": "retry-1m / 10m"
+          },
+          {
+            "id": "dlq",
+            "label": "orders.dlq"
+          }
+        ],
+        "events": [
+          {
+            "from": "main",
+            "to": "cons",
+            "label": "Consume Order #8821",
+            "status": "ok"
+          },
+          {
+            "from": "cons",
+            "to": "ret",
+            "label": "503 Shipping API -> route retry-1m",
+            "status": "warn"
+          },
+          {
+            "from": "ret",
+            "to": "cons",
+            "label": "Re-attempt after backoff (commit main)",
+            "status": "ok"
+          },
+          {
+            "from": "cons",
+            "to": "dlq",
+            "label": "Max retries / NPE -> DLQ + headers",
+            "status": "fail"
+          }
+        ],
+        "summary": "Tiered retry topics let Kafka partitions advance without blocking healthy keys while isolating persistent failures to orders.dlq."
+      },
+      "ideas": [
+        {
+          "title": "Uber uForwarder: Non-Blocking Retries & DLQ at Scale",
+          "description": "Uber's `uForwarder` Kafka consumer proxy decouples offset commits from message execution via gRPC push, routing transient failures to tiered retry topics and permanent poison pills directly to a DLQ so a single bad record never stalls a partition."
+        },
+        {
+          "title": "Non-Blocking Kafka Retry Topics",
+          "description": "Using Spring Kafka `@RetryableTopic` (`orders.created-retry-0..2` -> `orders.created-dlt`) isolates transient downstream timeouts to delayed retry topics while main partitions continue advancing."
+        }
+      ],
+      "purpose": "The problem: see what breaks without poison-pill isolation under real concurrency or scale.",
+      "decisionFramework": {
+        "problem": "How to handle failing messages without letting a single poison pill stall healthy partition traffic or silently drop critical business events.",
+        "naiveSolution": "Retry failed messages indefinitely in-place on the main consumer thread without a retry budget or DLQ.",
+        "whyItFails": "Permanent errors (malformed payloads, schema mismatches) never succeed, causing head-of-line blocking, 100% CPU crash loops, and Kafka consumer-group rebalance storms when `max.poll.interval.ms` expires.",
+        "alternatives": "Compare blocking in-place retries (preserves strict per-key order but stalls the partition) against non-blocking tiered retry topics + DLQ (preserves throughput and fault isolation, requires version checks on replay).",
+        "decision": "When consumer retries are exhausted or a message fails deserialization, route it to a Dead Letter Queue with diagnostic headers and alert on depth so poison pills never stall healthy partitions and fixes can be replayed idempotently.",
+        "tradeOffs": "Gains high main-pipeline availability and root-cause observability in exchange for operating DLQ alerting, bounded retention, and idempotent/version-safe replay."
+      },
+      "decisionExercise": {
+        "prompt": "A downstream shipping API begins returning HTTP 503 for 5% of orders while 95% of traffic is healthy. Which retry and DLQ strategy best protects Kafka consumer throughput without dropping failed orders?",
+        "options": [
+          {
+            "id": "unbounded-retry",
+            "text": "Block the consumer thread in-place with an infinite retry loop until the shipping API recovers.",
+            "correct": false,
+            "feedback": "Blocking the consumer thread stalls all healthy orders in the same partition and triggers consumer-group rebalances once `max.poll.interval.ms` is exceeded."
+          },
+          {
+            "id": "bounded-isolation",
+            "text": "Route 503s to non-blocking tiered retry topics with jittered backoff and move exhausted messages to a DLQ with diagnostic headers.",
+            "correct": true,
+            "feedback": "Tiered retry topics let healthy orders advance immediately while bounding retries and quarantining persistent failures for safe replay."
+          }
+        ]
+      }
+    },
+    {
+      "id": "03-where-it-is-used",
+      "eyebrow": "STAGE 03 \u00b7 WHERE IT IS USED",
+      "title": "Where DLQs Belong (and When Strict Per-Key Ordering Changes the Design)",
+      "level": "L5 \u00b7 APPLIED DESIGN",
+      "explanation": {
+        "foundation": "Not every event stream benefits equally from dead-lettering. High-value business workflows require quarantine and replay, whereas ephemeral telemetry is often cheaper to drop.",
+        "core": "DLQs are essential for high-value async pipelines (payments, webhooks, fulfillment), but require care on strictly ordered entity streams.",
+        "deepDive": "When a single entity key emits dependent state transitions (`OrderCreated` -> `OrderCancelled`), quarantining the first event while letting the second proceed creates an ordering inversion. Replaying the DLQ later without entity version or timestamp guards will overwrite newer state."
+      },
+      "comparison": [
+        {
+          "choice": "Use: High-Value Async Pipelines (SQS, Kafka, RabbitMQ)",
+          "benefits": [
+            "Prevents poison pills from halting healthy traffic while preserving failed payloads for replay."
+          ],
+          "costs": [
+            "Requires alerting (`dlq_depth > 0`), PII-scrubbed logging, and idempotent consumers."
+          ]
+        },
+        {
+          "choice": "Caution: Strict Per-Key FIFO Ordering",
+          "benefits": [
+            "Keeping per-key blocking or entity version checks stops out-of-order state corruption."
+          ],
+          "costs": [
+            "If `OrderCreated` goes to DLQ and `OrderCancelled` succeeds, replaying `OrderCreated` naively resurrects a cancelled order."
+          ]
+        },
+        {
+          "choice": "Avoid: Fire-and-Forget Debug Logs / Clickstream",
+          "benefits": [
+            "Dropping malformed non-critical telemetry is cheaper than operating replay tooling."
+          ],
+          "costs": [
+            "Malformed telemetry events are permanently discarded; unsuitable if regulatory auditability or billing depends on every event."
+          ]
+        }
+      ],
+      "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win."
+    },
+    {
+      "id": "04-how-it-is-managed",
+      "eyebrow": "STAGE 04 \u00b7 HOW IT IS MANAGED",
+      "title": "How to manage Deserializers, Version Checks & Rate-Limited Replay",
+      "level": "L5 \u00b7 APPLIED DESIGN",
+      "explanation": {
+        "foundation": "Operating a DLQ safely requires defending three boundaries: deserialization before business logic runs, monotonic state checks during replay, and rate-limited redrives so recovery does not cause a self-inflicted DDoS.",
+        "core": "1. **Wrap Deserializers**: Use `ErrorHandlingDeserializer` in Kafka so corrupt bytes are captured and routed to `.dlq` instead of crashing pods in `CrashLoopBackOff` before retry logic runs. 2. **Guard Against Stale Replay**: Check entity `version` or `event_timestamp` before applying replayed DLQ events.",
+        "deepDive": "3. **Throttle Redrives**: Never dump 100k DLQ messages back at full speed\u2014inspect sample errors, deploy the fix, and redrive at 50\u2013200 msg/sec (e.g., AWS SQS `StartMessageMoveTask` with `MaxNumberOfMessagesPerSecond`)."
+      },
+      "markdownContent": "```python\nfrom datetime import datetime, timezone\n\n# Rate-limited, version-safe DLQ consumer / replay guard (Python)\ndef process_with_dlq_guard(event: dict | None, repo, dlq_producer, source_topic: str, retry_count: int = 0) -> None:\n if not isinstance(event, dict) or \"entity_id\" not in event or \"version\" not in event:\n dlq_producer.send(\n value=event,\n headers={\n \"x-exception-class\": \"InvalidEventEnvelope\",\n \"x-exception-message\": \"Missing required entity_id or version\",\n \"x-original-topic\": source_topic,\n \"x-retry-count\": str(retry_count),\n \"x-failed-at\": datetime.now(timezone.utc).isoformat(),\n },\n )\n dlq_producer.flush(timeout=5.0)\n return\n\n try:\n current_ver = repo.get_version(event[\"entity_id\"])\n if int(event[\"version\"]) <= current_ver:\n return # Ignore stale replayed event (prevents order resurrection)\n repo.apply_event(event)\n except (KeyError, TypeError, ValueError) as perm_err:\n # Permanent schema/validation error -> immediate DLQ with diagnostic headers\n dlq_producer.send(\n value=event,\n headers={\n \"x-exception-class\": type(perm_err).__name__,\n \"x-exception-message\": str(perm_err),\n \"x-original-topic\": source_topic,\n \"x-retry-count\": str(retry_count),\n \"x-failed-at\": datetime.now(timezone.utc).isoformat(),\n },\n )\n dlq_producer.flush(timeout=5.0)\n```",
+      "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Request & State Flow",
+        "title": "Deserialization, Version Guard & Rate-Limited DLQ Replay",
+        "before": {
+          "label": "Workload & Constraints",
+          "metrics": [
+            "Bounds & SLOs",
+            "Bounds & SLOs"
+          ],
+          "steps": [
+            "Operating a DLQ safely requires defending three boundaries: deserialization before business logic runs, monoto.",
+            "Traverse Workload & Constraints without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "Verified State",
+          "metrics": [
+            "Bounded outcome",
+            "Deterministic invariant enforcement"
+          ],
+          "steps": [
+            "Route through How to manage Deserializers, Version (Invariant path)",
+            "Route through Verified State (Bounded outcome)"
+          ]
+        }
+      }
+    },
+    {
+      "id": "05-alternatives",
+      "eyebrow": "STAGE 05 \u00b7 ALTERNATIVES",
+      "title": "Alternatives: SQS vs. RabbitMQ vs. Kafka DLQ Mechanics",
+      "level": "L6 \u00b7 SCALE & TRADE-OFFS",
+      "explanation": {
+        "foundation": "Dead-letter semantics vary significantly across message brokers depending on whether the broker tracks per-message delivery state or exposes an append-only partitioned log.",
+        "core": "Each message broker implements dead-lettering differently.",
+        "deepDive": "SQS and RabbitMQ track per-message acknowledgments and redelivery counts natively at the broker, whereas Kafka delegates retry routing, header enrichment, and offset commits to the consumer framework."
+      },
+      "comparison": [
+        {
+          "choice": "AWS SQS (`RedrivePolicy`)",
+          "benefits": [
+            "Native `maxReceiveCount` move to `deadLetterTargetArn` + built-in `StartMessageMoveTask` rate-limited redrive."
+          ],
+          "costs": [
+            "No native delayed-retry tiers without custom visibility-timeout backoff."
+          ]
+        },
+        {
+          "choice": "RabbitMQ (`x-dead-letter-exchange`)",
+          "benefits": [
+            "Routes on `basic.nack(requeue=false)`, per-message TTL expiry, or `x-max-length` overflow."
+          ],
+          "costs": [
+            "Requires careful exchange/routing-key loop prevention."
+          ]
+        },
+        {
+          "choice": "Apache Kafka (Consumer-Managed `.dlq`)",
+          "benefits": [
+            "Non-blocking partition progress via tiered `.retry` topics + `.dlq` topic."
+          ],
+          "costs": [
+            "No broker-native DLQ; consumer framework must commit main offset and produce headers."
+          ]
+        }
+      ],
+      "purpose": "The trade-off: compare competing approaches across latency, consistency, and operational cost.",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Design Trade-Off",
+        "title": "Blocking In-Place Retry vs. Tiered Retry + DLQ",
+        "graphNodes": [
+          {
+            "id": "in",
+            "label": "Workload & Constraints",
+            "role": "Bounds & SLOs",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "mid",
+            "label": "Alternatives: SQS vs. RabbitMQ vs. K",
+            "role": "Invariant path",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "out",
+            "label": "Verified State",
+            "role": "Bounded outcome",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "in",
+            "to": "mid",
+            "label": "Bounds & SLOs"
+          },
+          {
+            "from": "mid",
+            "to": "out",
+            "label": "Invariant path"
+          }
+        ]
+      }
+    },
+    {
+      "id": "06-production-architecture",
+      "eyebrow": "STAGE 06 \u00b7 PRODUCTION ARCHITECTURE",
+      "title": "Production Architecture: Error Classification & Quarantine Lifecycle",
+      "level": "L7 \u00b7 STAFF / PRINCIPAL",
+      "explanation": {
+        "foundation": "A production DLQ lifecycle pairs deterministic error classification with SLO alerting, bounded retention, and audited replay tooling.",
+        "core": "Treat `dlq_messages_total > 0` as a first-class SLO alert, tag metrics by `topic` and `error_class`, and retain DLQ payloads for 14\u201330 days with window-filtered replay.",
+        "deepDive": "Scrub PII before emitting exception payloads to logs, bound DLQ topic retention so storage cannot fill up during a downstream outage, and enforce rate-limited redrives (`50\u2013200 msg/sec`) after deploying a verified fix."
+      },
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "Message Routing Policy",
+        "title": "Transient Retry vs. Permanent DLQ Quarantine State Machine",
+        "states": [
+          {
+            "id": "proc",
+            "label": "PROCESSING",
+            "sublabel": "Deserialize + handle",
+            "tone": "blue"
+          },
+          {
+            "id": "retry",
+            "label": "RETRY TOPIC",
+            "sublabel": "503/40P01 + jitter",
+            "tone": "amber"
+          },
+          {
+            "id": "dlq",
+            "label": "QUARANTINED DLQ",
+            "sublabel": "Permanent / budget=0",
+            "tone": "red"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "proc",
+            "to": "retry",
+            "label": "Transient & attempts < N"
+          },
+          {
+            "from": "proc",
+            "to": "dlq",
+            "label": "Schema/400 (0 retries)"
+          },
+          {
+            "from": "retry",
+            "to": "dlq",
+            "label": "Retry budget exhausted"
+          }
+        ],
+        "summary": "Permanent deserialization/validation errors skip retries and move straight to DLQ; transient faults exhaust bounded jittered retries first."
+      },
+      "purpose": "Production architecture: see how the components compose end to end under real load."
+    },
+    {
+      "id": "07-problems-and-further-reading",
+      "eyebrow": "STAGE 07 \u00b7 PROBLEMS SOLVED & FURTHER DEEP DIVE",
+      "title": "Problems solved & Related Concepts",
+      "level": "L7 \u00b7 STAFF / PRINCIPAL",
+      "explanation": {
+        "foundation": "Dead Letter Queues intersect directly with consumer offset management, visibility timeouts, bounded memory queues, and idempotent sinks.",
+        "core": "Explore Kafka poison-pill handling, SQS visibility timeouts, idempotency, and Transactional Outbox scaling.",
+        "deepDive": "Apply these patterns together: use bounded queues to protect worker memory, visibility-timeout heartbeats to prevent premature redelivery, and idempotency keys plus version checks so DLQ replays never duplicate side effects."
+      },
+      "supportingConcepts": [
+        {
+          "slug": "kafka-poison-pill",
+          "title": "Problem: Handling Kafka Poison-Pill Messages & DLQs",
+          "kind": "problem"
+        },
+        {
+          "slug": "sqs-visibility-timeout",
+          "title": "Problem: Calibrating SQS Visibility Timeouts & Heartbeats",
+          "kind": "problem"
+        },
+        {
+          "slug": "bounded-task-queues",
+          "title": "Problem: Bounding Task Queues to Prevent Heap OOM",
+          "kind": "problem"
+        },
+        {
+          "slug": "idempotency-deduplication",
+          "title": "Concept: Idempotency & Deduplication",
+          "kind": "concept"
+        },
+        {
+          "slug": "data-quality-checks",
+          "title": "Concept: Data Quality Checks",
+          "kind": "concept"
+        }
+      ],
+      "purpose": "Applied problems: connect these internals to concrete system design and debugging scenarios.",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Component Topology",
+        "title": "End-to-End DLQ & Idempotent Replay Topology",
+        "graphNodes": [
+          {
+            "id": "prod",
+            "label": "Producer",
+            "role": "ingress",
+            "col": 0,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "broker",
+            "label": "Main Partition Log",
+            "role": "broker",
+            "col": 1,
+            "row": 0,
+            "tone": "tint"
+          },
+          {
+            "id": "cons",
+            "label": "Idempotent Consumer",
+            "role": "worker",
+            "col": 2,
+            "row": 0,
+            "tone": "tint"
+          },
+          {
+            "id": "retry",
+            "label": "Tiered Retry Topic",
+            "role": "retry",
+            "col": 1,
+            "row": 1,
+            "tone": "tint"
+          },
+          {
+            "id": "dlq",
+            "label": "Dead-Letter Queue",
+            "role": "quarantine",
+            "col": 2,
+            "row": 1,
+            "tone": "tint"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "prod",
+            "to": "broker",
+            "label": "append(key, ver)",
+            "style": "solid",
+            "tone": "green"
+          },
+          {
+            "from": "broker",
+            "to": "cons",
+            "label": "poll(offset)",
+            "style": "solid",
+            "tone": "green"
+          },
+          {
+            "from": "cons",
+            "to": "retry",
+            "label": "503 + backoff",
+            "style": "dashed",
+            "tone": "amber"
+          },
+          {
+            "from": "cons",
+            "to": "dlq",
+            "label": "poison / exhausted",
+            "style": "solid",
+            "tone": "red"
+          }
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeCheck": {
+      "question": "An `OrderCreated` message fails and sits in a DLQ for 2 hours while `OrderCancelled` arrives and is processed. Later, an engineer fixes the bug and replays `OrderCreated`, resurrecting the cancelled order. What safeguard prevents this?",
+      "options": [
+        {
+          "id": "a",
+          "text": "Enforce monotonic entity `version` or `event_timestamp` checks in the consumer so stale replayed events are ignored",
+          "correct": true,
+          "feedback": "Correct: version/timestamp guards make out-of-order DLQ replays safe."
+        },
+        {
+          "id": "b",
+          "text": "Increase `maxReceiveCount` from 3 to 50",
+          "correct": false,
+          "feedback": "More retries don't prevent out-of-order state overwrites during replay."
+        },
+        {
+          "id": "c",
+          "text": "Disable the DLQ and let the consumer block the partition",
+          "correct": false,
+          "feedback": "Blocking the partition stalls all healthy orders behind the poison pill."
+        }
+      ]
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-dead-letter-queues-1",
+        "question": "An `OrderCreated` message fails and sits in a DLQ for 2 hours while `OrderCancelled` arrives and is processed. Later, an engineer fixes the bug and replays `OrderCreated`, resurrecting the cancelled order. What safeguard prevents this?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Enforce monotonic entity `version` or `event_timestamp` checks in the consumer so stale replayed events are ignored",
+            "correct": true,
+            "feedback": "Correct: version/timestamp guards make out-of-order DLQ replays safe."
+          },
+          {
+            "id": "b",
+            "text": "Increase `maxReceiveCount` from 3 to 50",
+            "correct": false,
+            "feedback": "More retries don't prevent out-of-order state overwrites during replay."
+          },
+          {
+            "id": "c",
+            "text": "Disable the DLQ and let the consumer block the partition",
+            "correct": false,
+            "feedback": "Blocking the partition stalls all healthy orders behind the poison pill."
+          }
+        ],
+        "explanation": "Grounded in PRIME principles for Dead Letter Queues."
+      },
+      {
+        "id": "kc-dead-letter-queues-2",
+        "question": "Why should a Kafka consumer wrap its value deserializer with `ErrorHandlingDeserializer` when using a Dead Letter Topic?",
+        "options": [
+          {
+            "id": "a",
+            "text": "It automatically compresses payloads so the DLQ consumes less broker disk.",
+            "correct": false,
+            "feedback": "Incorrect: `ErrorHandlingDeserializer` handles malformed bytes, not payload compression."
+          },
+          {
+            "id": "b",
+            "text": "It catches corrupt bytes before listener invocation and attaches exception headers so the message can be routed to `.dlq` instead of crash-looping the pod.",
+            "correct": true,
+            "feedback": "Correct: without `ErrorHandlingDeserializer`, a deserialization exception thrown inside `poll()` crashes the consumer before retry or DLQ routing logic can run."
+          },
+          {
+            "id": "c",
+            "text": "It guarantees strict global ordering across all Kafka partitions during a redrive.",
+            "correct": false,
+            "feedback": "Incorrect: `ErrorHandlingDeserializer` isolates poison-pill deserialization errors; ordering still requires partition keys and version checks."
+          }
+        ],
+        "explanation": "Grounded in PRIME principles for Dead Letter Queues."
+      },
+      {
+        "id": "kc-dead-letter-queues-3",
+        "question": "After fixing a consumer bug that quarantined 100,000 messages in an AWS SQS DLQ, what is the safest way to replay them?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Flush all 100,000 messages into the main queue at maximum speed to clear the backlog immediately.",
+            "correct": false,
+            "feedback": "Incorrect: an unthrottled dump can trigger a thundering herd that overwhelms downstream databases and triggers cascading timeouts."
+          },
+          {
+            "id": "b",
+            "text": "Delete the DLQ messages and ask upstream producers to resend every event from the past month.",
+            "correct": false,
+            "feedback": "Incorrect: deleting DLQ payloads forfeits preserved failure context and risks permanent data loss."
+          },
+          {
+            "id": "c",
+            "text": "Inspect sample error headers, verify the fix, and redrive at a throttled rate (e.g., `StartMessageMoveTask` at 50\u2013200 msg/sec) with idempotent consumers.",
+            "correct": true,
+            "feedback": "Correct: rate-limited redrives paired with idempotent, version-checked consumers protect live traffic while recovering quarantined events."
+          }
+        ],
+        "explanation": "Grounded in PRIME principles for Dead Letter Queues."
+      },
+      {
+        "id": "kc-dead-letter-queues-4",
+        "question": "In a Principal/Staff interview discussing Dead Letter Queues under PRIME, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "PRIME prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "**The Core Idea (Beginner):** A **Dead Letter Queue (DLQ)** is a side-track quarantine queue for messages that keep failing, so one bad payload never blocks thousands of healthy messages behind it.\n\n**How It Flows:** Healthy messages commit normally, temporary glitches (like a 503 timeout) wait in `retry-1m / 10m`, and broken payloads land in `orders.dlq` with error headers explaining what failed.\n\n**Why It Matters:** A DLQ is a safety valve, not a trash can\u2014you monitor its depth, fix the bug, and replay the saved messages safely.",
+      "spark": {
+        "summary": "A side-track quarantine queue that catches messages a consumer cannot process after a few retries, keeping one bad message from blocking healthy traffic.",
+        "keyTakeaway": "When a message keeps failing or cannot be parsed, move it to a Dead Letter Queue with error details so healthy traffic keeps moving and you can fix and replay it later."
+      },
+      "learningJourney": [
+        {
+          "id": "01-what-it-is",
+          "title": "What is a Dead Letter Queue (DLQ)",
+          "eyebrow": "Beginner Path \u00b7 Step 01",
+          "purpose": "The mechanism: understand how a Dead Letter Queue (DLQ) works from first principles.",
+          "explanation": "A **Dead Letter Queue (DLQ)** is a dedicated quarantine destination for messages a consumer cannot process after a bounded number of attempts.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "02-why-we-need-it",
+          "title": "Why Poison Pills Stall Queues (and How Tiered Retries + DLQ Isolate Them)",
+          "eyebrow": "Beginner Path \u00b7 Step 02",
+          "purpose": "The problem: see what breaks without poison-pill isolation under real concurrency or scale.",
+          "explanation": "Without a DLQ, one malformed JSON/Avro record or unexpected null field causes an infinite crash-nack-requeue loop\u2014burning 100% CPU and stalling millions of valid messages behind it. Distinguishing permanent errors (0 retries -> DLQ immediately) from transient errors (tiered backoff -> DLQ after budget exhausted) keeps healthy traffic flowing.",
+          "ideas": [
+            {
+              "title": "Uber uForwarder: Non-Blocking Retries & DLQ at Scale",
+              "description": "Uber's `uForwarder` Kafka consumer proxy decouples offset commits from message execution via gRPC push, routing transient failures to tiered retry topics and permanent poison pills directly to a DLQ so a single bad record never stalls a partition."
+            },
+            {
+              "title": "Non-Blocking Kafka Retry Topics",
+              "description": "Using Spring Kafka `@RetryableTopic` (`orders.created-retry-0..2` -> `orders.created-dlt`) isolates transient downstream timeouts to delayed retry topics while main partitions continue advancing."
+            }
+          ],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "Tiered Retry & DLQ",
+            "title": "Kafka Non-Blocking Retry Topics -> Dead-Letter Topic Routing",
+            "actors": [
+              {
+                "id": "main",
+                "label": "orders.events"
+              },
+              {
+                "id": "cons",
+                "label": "Order Consumer"
+              },
+              {
+                "id": "ret",
+                "label": "retry-1m / 10m"
+              },
+              {
+                "id": "dlq",
+                "label": "orders.dlq"
+              }
+            ],
+            "events": [
+              {
+                "from": "main",
+                "to": "cons",
+                "label": "Consume Order #8821",
+                "status": "ok"
+              },
+              {
+                "from": "cons",
+                "to": "ret",
+                "label": "503 Shipping API -> route retry-1m",
+                "status": "warn"
+              },
+              {
+                "from": "ret",
+                "to": "cons",
+                "label": "Re-attempt after backoff (commit main)",
+                "status": "ok"
+              },
+              {
+                "from": "cons",
+                "to": "dlq",
+                "label": "Max retries / NPE -> DLQ + headers",
+                "status": "fail"
+              }
+            ],
+            "summary": "Tiered retry topics let Kafka partitions advance without blocking healthy keys while isolating persistent failures to orders.dlq."
+          },
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "03-where-it-is-used",
+          "title": "Where DLQs Belong (and When Strict Per-Key Ordering Changes the Design)",
+          "eyebrow": "Beginner Path \u00b7 Step 03",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "DLQs are essential for high-value async pipelines (payments, webhooks, fulfillment), but require care on strictly ordered entity streams.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 \u00b7 FOUNDATIONS"
+        },
+        {
+          "id": "06-production-architecture",
+          "title": "Production Architecture: Error Classification & Quarantine Lifecycle",
+          "eyebrow": "Beginner Path \u00b7 Step 04",
+          "purpose": "Production architecture: see how the components compose end to end under real load.",
+          "explanation": "Treat `dlq_messages_total > 0` as a first-class SLO alert, tag metrics by `topic` and `error_class`, and retain DLQ payloads for 14\u201330 days with window-filtered replay.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "state-machine",
+            "eyebrow": "Message Routing Policy",
+            "title": "Transient Retry vs. Permanent DLQ Quarantine State Machine",
+            "states": [
+              {
+                "id": "proc",
+                "label": "PROCESSING",
+                "sublabel": "Deserialize + handle",
+                "tone": "blue"
+              },
+              {
+                "id": "retry",
+                "label": "RETRY TOPIC",
+                "sublabel": "503/40P01 + jitter",
+                "tone": "amber"
+              },
+              {
+                "id": "dlq",
+                "label": "QUARANTINED DLQ",
+                "sublabel": "Permanent / budget=0",
+                "tone": "red"
+              }
+            ],
+            "transitions": [
+              {
+                "from": "proc",
+                "to": "retry",
+                "label": "Transient & attempts < N"
+              },
+              {
+                "from": "proc",
+                "to": "dlq",
+                "label": "Schema/400 (0 retries)"
+              },
+              {
+                "from": "retry",
+                "to": "dlq",
+                "label": "Retry budget exhausted"
+              }
+            ],
+            "summary": "Permanent deserialization/validation errors skip retries and move straight to DLQ; transient faults exhaust bounded jittered retries first."
+          },
+          "level": "L3 \u00b7 FOUNDATIONS"
+        }
+      ],
+      "finalSummary": "A DLQ is not a trash can\u2014it requires preserved failure metadata, bounded retention, alerting, and an idempotent replay mechanism.",
+      "summary": "A side-track quarantine queue that catches messages a consumer cannot process after a few retries, keeping one bad message from blocking healthy traffic.",
+      "keyTakeaway": "When a message keeps failing or cannot be parsed, move it to a Dead Letter Queue with error details so healthy traffic keeps moving and you can fix and replay it later."
+    },
+    "intermediate": {
+      "byteSummary": "**Core Mechanics:** A **Dead Letter Queue (DLQ)** isolates poison-pill messages after bounded retry attempts, attaching diagnostic headers (`x-exception-class`, `x-original-topic`, `x-retry-count`, `x-failed-at`) so healthy partitions keep advancing.\n\n**Production Tuning:** Route transient faults through non-blocking tiered retry topics (`retry-1m`, `retry-10m`) to avoid `max.poll.interval.ms` rebalances, wrap deserializers with `ErrorHandlingDeserializer`, and alert on `dlq_messages_total > 0`.\n\n**Broker & Replay Controls:** Compare SQS (`RedrivePolicy` + `StartMessageMoveTask` at 50\u2013200 msg/sec), RabbitMQ (`x-dead-letter-exchange`), and Kafka (`.retry` + `.dlq` topics). Retain DLQ payloads for 14\u201330 days and enforce monotonic entity `version` checks during replay.",
+      "spark": {
+        "summary": "A quarantine queue that isolates failing messages after bounded retries with diagnostic headers, protecting consumer throughput while enabling rate-limited, idempotent replay.",
+        "keyTakeaway": "When transient retries exhaust or deserialization fails, route the message to a DLQ with diagnostic headers and rate-limit redrives so healthy partitions stay unblocked without overwhelming downstream stores."
+      },
+      "summary": "A quarantine queue that isolates failing messages after bounded retries with diagnostic headers, protecting consumer throughput while enabling rate-limited, idempotent replay.",
+      "keyTakeaway": "When transient retries exhaust or deserialization fails, route the message to a DLQ with diagnostic headers and rate-limit redrives so healthy partitions stay unblocked without overwhelming downstream stores."
+    },
+    "advanced": {
+      "byteSummary": "**Failure Physics (Advanced):** Inline retries exceeding `max.poll.interval.ms` trigger consumer-group rebalance storms, while unthrottled DLQ redrives cause downstream thundering herds. Decouple execution from offset commits (e.g., Uber `uForwarder` gRPC push + tiered retry topics).\n\n**Deserialization & Ordering Invariants:** Wrap Kafka deserializers with `ErrorHandlingDeserializer` to prevent pod `CrashLoopBackOff` on corrupt bytes. Prevent out-of-order state resurrection (`OrderCreated` replayed after `OrderCancelled`) using monotonic entity `version` or `event_timestamp` guards.\n\n**Principal Takeaway:** When consumer retries are exhausted or a message fails deserialization, route it to a Dead Letter Queue with diagnostic headers and alert on depth so poison pills never stall healthy partitions and fixes can be replayed idempotently.",
+      "spark": {
+        "summary": "A fault-isolation boundary that prevents head-of-line blocking, rebalance storms, and retry amplification while enforcing version-safe, throttled state recovery.",
+        "keyTakeaway": "When consumer retries are exhausted or a message fails deserialization, route it to a Dead Letter Queue with diagnostic headers and alert on depth so poison pills never stall healthy partitions and fixes can be replayed idempotently."
+      },
+      "learningJourney": [
+        {
+          "id": "01-what-it-is",
+          "title": "What is a Dead Letter Queue (DLQ)",
+          "eyebrow": "Advanced Path \u00b7 Stage 01",
+          "purpose": "The mechanism: understand how a Dead Letter Queue (DLQ) works from first principles.",
+          "explanation": "A **Dead Letter Queue (DLQ)** is a dedicated quarantine destination for messages a consumer cannot process after a bounded number of attempts. Instead of letting one malformed payload ('poison pill') crash-loop a worker or stall a partition indefinitely, the broker or consumer framework moves the failed message aside with diagnostic headers (`x-exception-class`, `x-exception-message`, `x-original-topic`, `x-retry-count`, `x-failed-at`).\n\nA DLQ is an **operational safety valve, not a trash can**: it preserves main-pipeline availability while retaining full context for root-cause inspection and rate-limited replay.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L4 \u00b7 FUNDAMENTALS"
+        },
+        {
+          "id": "02-why-we-need-it",
+          "title": "Why Poison Pills Stall Queues (and How Tiered Retries + DLQ Isolate Them)",
+          "eyebrow": "Advanced Path \u00b7 Stage 02",
+          "purpose": "The problem: see what breaks without poison-pill isolation under real concurrency or scale.",
+          "explanation": "Without a DLQ, one malformed JSON/Avro record or unexpected null field causes an infinite crash-nack-requeue loop\u2014burning 100% CPU and stalling millions of valid messages behind it. Distinguishing permanent errors (0 retries -> DLQ immediately) from transient errors (tiered backoff -> DLQ after budget exhausted) keeps healthy traffic flowing.",
+          "caveats": null,
+          "ideas": [
+            {
+              "title": "Uber uForwarder: Non-Blocking Retries & DLQ at Scale",
+              "description": "Uber's `uForwarder` Kafka consumer proxy decouples offset commits from message execution via gRPC push, routing transient failures to tiered retry topics and permanent poison pills directly to a DLQ so a single bad record never stalls a partition."
+            },
+            {
+              "title": "Non-Blocking Kafka Retry Topics",
+              "description": "Using Spring Kafka `@RetryableTopic` (`orders.created-retry-0..2` -> `orders.created-dlt`) isolates transient downstream timeouts to delayed retry topics while main partitions continue advancing."
+            }
+          ],
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "Tiered Retry & DLQ",
+            "title": "Kafka Non-Blocking Retry Topics -> Dead-Letter Topic Routing",
+            "actors": [
+              {
+                "id": "main",
+                "label": "orders.events"
+              },
+              {
+                "id": "cons",
+                "label": "Order Consumer"
+              },
+              {
+                "id": "ret",
+                "label": "retry-1m / 10m"
+              },
+              {
+                "id": "dlq",
+                "label": "orders.dlq"
+              }
+            ],
+            "events": [
+              {
+                "from": "main",
+                "to": "cons",
+                "label": "Consume Order #8821",
+                "status": "ok"
+              },
+              {
+                "from": "cons",
+                "to": "ret",
+                "label": "503 Shipping API -> route retry-1m",
+                "status": "warn"
+              },
+              {
+                "from": "ret",
+                "to": "cons",
+                "label": "Re-attempt after backoff (commit main)",
+                "status": "ok"
+              },
+              {
+                "from": "cons",
+                "to": "dlq",
+                "label": "Max retries / NPE -> DLQ + headers",
+                "status": "fail"
+              }
+            ],
+            "summary": "Tiered retry topics let Kafka partitions advance without blocking healthy keys while isolating persistent failures to orders.dlq."
+          },
+          "level": "L4 \u00b7 FUNDAMENTALS"
+        },
+        {
+          "id": "03-where-it-is-used",
+          "title": "Where DLQs Belong (and When Strict Per-Key Ordering Changes the Design)",
+          "eyebrow": "Advanced Path \u00b7 Stage 03",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "DLQs are essential for high-value async pipelines (payments, webhooks, fulfillment), but require care on strictly ordered entity streams.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 \u00b7 APPLIED DESIGN"
+        },
+        {
+          "id": "04-how-it-is-managed",
+          "title": "How to manage Deserializers, Version Checks & Rate-Limited Replay",
+          "eyebrow": "Advanced Path \u00b7 Stage 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "1. **Wrap Deserializers**: Use `ErrorHandlingDeserializer` in Kafka so corrupt bytes are captured and routed to `.dlq` instead of crashing pods in `CrashLoopBackOff` before retry logic runs.\n2. **Guard Against Stale Replay**: Check entity `version` or `event_timestamp` before applying replayed DLQ events.\n3. **Throttle Redrives**: Never dump 100k DLQ messages back at full speed\u2014inspect sample errors, deploy the fix, and redrive at 50\u2013200 msg/sec (e.g., SQS `StartMessageMoveTask`).",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 \u00b7 APPLIED DESIGN"
+        },
+        {
+          "id": "05-alternatives",
+          "title": "Alternatives: SQS vs. RabbitMQ vs. Kafka DLQ Mechanics",
+          "eyebrow": "Advanced Path \u00b7 Stage 05",
+          "purpose": "The trade-off: compare competing approaches across latency, consistency, and operational cost.",
+          "explanation": "Each message broker implements dead-lettering differently.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L6 \u00b7 SCALE & TRADE-OFFS"
+        },
+        {
+          "id": "06-production-architecture",
+          "title": "Production Architecture: Error Classification & Quarantine Lifecycle",
+          "eyebrow": "Advanced Path \u00b7 Stage 06",
+          "purpose": "Production architecture: see how the components compose end to end under real load.",
+          "explanation": "Treat `dlq_messages_total > 0` as a first-class SLO alert, tag metrics by `topic` and `error_class`, and retain DLQ payloads for 14\u201330 days with window-filtered replay.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "state-machine",
+            "eyebrow": "Message Routing Policy",
+            "title": "Transient Retry vs. Permanent DLQ Quarantine State Machine",
+            "states": [
+              {
+                "id": "proc",
+                "label": "PROCESSING",
+                "sublabel": "Deserialize + handle",
+                "tone": "blue"
+              },
+              {
+                "id": "retry",
+                "label": "RETRY TOPIC",
+                "sublabel": "503/40P01 + jitter",
+                "tone": "amber"
+              },
+              {
+                "id": "dlq",
+                "label": "QUARANTINED DLQ",
+                "sublabel": "Permanent / budget=0",
+                "tone": "red"
+              }
+            ],
+            "transitions": [
+              {
+                "from": "proc",
+                "to": "retry",
+                "label": "Transient & attempts < N"
+              },
+              {
+                "from": "proc",
+                "to": "dlq",
+                "label": "Schema/400 (0 retries)"
+              },
+              {
+                "from": "retry",
+                "to": "dlq",
+                "label": "Retry budget exhausted"
+              }
+            ],
+            "summary": "Permanent deserialization/validation errors skip retries and move straight to DLQ; transient faults exhaust bounded jittered retries first."
+          },
+          "level": "L7 \u00b7 STAFF / PRINCIPAL"
+        },
+        {
+          "id": "07-problems-and-further-reading",
+          "title": "Problems solved & Related Concepts",
+          "eyebrow": "Advanced Path \u00b7 Stage 07",
+          "purpose": "Applied problems: connect these internals to concrete system design and debugging scenarios.",
+          "explanation": "Explore Kafka poison-pill handling, SQS visibility timeouts, idempotency, and Transactional Outbox scaling.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L7 \u00b7 STAFF / PRINCIPAL"
+        }
+      ],
+      "finalSummary": "A DLQ is not a trash can\u2014it requires preserved failure metadata, bounded retention, alerting, and an idempotent replay mechanism.",
+      "summary": "A secondary quarantine queue that captures messages a consumer repeatedly fails to process after a bounded number of retries, preventing poison pills from blocking healthy traffic.",
+      "keyTakeaway": "When consumer retries are exhausted or a message fails deserialization, route it to a Dead Letter Queue with diagnostic headers and alert on depth so poison pills never stall healthy partitions and fixes can be replayed idempotently."
+    }
+  },
+  "pedagogicalFramework": "PRIME",
+  "prerequisites": [
+    {
+      "title": "PRIME Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Dead Letter Queues before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ],
+  "simulation": {
+    "title": "Dead Letter Queues \u2014 Interactive Walkthrough",
+    "nodes": [
+      {
+        "id": "prod",
+        "label": "Producer",
+        "role": "Idempotent Publish"
+      },
+      {
+        "id": "broker",
+        "label": "Partition Log",
+        "role": "Ordered Append"
+      },
+      {
+        "id": "cons",
+        "label": "Consumer",
+        "role": "Deduplicated Sink"
+      },
+      {
+        "id": "dlq",
+        "label": "Dead-Letter Queue",
+        "role": "Poison Isolation"
+      }
+    ],
+    "edges": [
+      {
+        "from": "prod",
+        "to": "broker",
+        "label": "append(key)"
+      },
+      {
+        "from": "broker",
+        "to": "cons",
+        "label": "poll(offset)"
+      },
+      {
+        "from": "cons",
+        "to": "dlq",
+        "label": "dead-letter"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Publish Event with Key & Version",
+        "actionLabel": "append(key)",
+        "status": "healthy",
+        "activeNodeIds": [
+          "prod",
+          "broker"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "phase": "append(key)",
+          "p99_ms": 6,
+          "status": "nominal"
+        },
+        "explanation": "Producer appends an order event with its entity key and monotonic version to the Partition Log."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Consumer Hits Poison Pill",
+        "actionLabel": "poll(offset)",
+        "status": "healthy",
+        "activeNodeIds": [
+          "broker",
+          "cons"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "phase": "poll(offset)",
+          "p99_ms": 14,
+          "throughput": "peak"
+        },
+        "explanation": "Consumer polls the batch; healthy events commit normally while a malformed payload fails deserialization or exhausts retries."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Quarantine to DLQ with Headers",
+        "actionLabel": "dead-letter",
+        "status": "warning",
+        "activeNodeIds": [
+          "cons",
+          "dlq"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Quarantined",
+          "p99_ms": 48,
+          "dlq_depth": 1
+        },
+        "explanation": "Consumer routes the poison pill to the Dead-Letter Queue with exception headers and commits the main offset so healthy partitions keep advancing."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Throttled, Version-Safe Replay",
+        "actionLabel": "Converge within SLO",
+        "status": "healthy",
+        "activeNodeIds": [
+          "prod",
+          "broker",
+          "cons",
+          "dlq"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Converged",
+          "p99_ms": 9,
+          "errors": 0
+        },
+        "explanation": "After deploying the fix, operators redrive the DLQ at a bounded rate (50\u2013200 msg/sec) while version checks ignore stale events."
+      }
+    ]
+  }
+}

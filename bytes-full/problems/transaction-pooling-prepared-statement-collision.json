@@ -1,0 +1,408 @@
+{
+  "id": "transaction-pooling-prepared-statement-collision",
+  "title": "Fixing Transaction-Pooling Prepared Statement Collisions at 20,000 QPS",
+  "spark": {
+    "summary": "Cutting over 400 microservice pods to PgBouncer transaction mode triggers a 40% query failure rate from missing prepared statements.",
+    "keyTakeaway": "When migrating high-QPS services to PgBouncer transaction pooling, enable max_prepared_statements in PgBouncer 1.21+ or set prepareThreshold=0 as an emergency fallback.",
+    "byteSummary": "During a PgBouncer transaction-pooling cutover, drivers like PgJDBC and psycopg3 continue sending named Parse/Execute packets assuming a sticky backend session. Because each transaction is routed to an arbitrary backend in the 80-connection pool, 98.75% of follow-up Execute calls hit a backend without that statement.\n\nEnabling protocol-level prepared statement tracking in PgBouncer 1.21+ eliminates the errors immediately while keeping PostgreSQL plan-cache CPU savings intact."
+  },
+  "learningJourney": [
+    {
+      "id": "foundation",
+      "title": "Triaging the 'prepared statement S_1 does not exist' Storm",
+      "explanation": "Errors spike only after the 5th execution of a query (PgJDBC/psycopg prepareThreshold=5), making staging tests with low iteration counts pass.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Protocol State Mismatch",
+        "title": "Named Prepared Statement Collision Across Pooled Backends",
+        "before": {
+          "label": "Without PgBouncer Statement Tracking",
+          "metrics": [
+            "Executions 1-4: unnamed Parse/Execute (0 errors)",
+            "Execution 5+: driver prepares S_1 on Backend A",
+            "98.75% of follow-up Execute calls hit other backends -> 26000 error"
+          ]
+        },
+        "after": {
+          "label": "With PgBouncer 1.21+ max_prepared_statements",
+          "metrics": [
+            "PgBouncer maps client S_1 to canonical hash PGB_42",
+            "Lazy Parse re-prepares PGB_42 on Backend B if missing",
+            "0% 26000 errors while preserving Postgres plan-cache CPU savings"
+          ]
+        }
+      },
+      "eyebrow": "STAGE 01"
+    },
+    {
+      "id": "core",
+      "title": "Configuring Bounded Pools & Zero Session State",
+      "explanation": "Combine HikariCP/psycopg_pool with PgBouncer max_prepared_statements and replace SET with SET LOCAL.",
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "PgBouncer 1.21+ Lifecycle",
+        "title": "Protocol-Level Prepared Statement Tracking",
+        "states": [
+          {
+            "id": "client-parse",
+            "label": "Client Parse(S_1)",
+            "sublabel": "Driver promotes query at threshold 5",
+            "tone": "blue"
+          },
+          {
+            "id": "pgb-hash",
+            "label": "PgBouncer Hash(PGB_42)",
+            "sublabel": "Canonicalize statement per pool",
+            "tone": "blue"
+          },
+          {
+            "id": "check-cache",
+            "label": "Check Backend Cache",
+            "sublabel": "Inspect target backend 1..80",
+            "tone": "amber"
+          },
+          {
+            "id": "lazy-parse",
+            "label": "Lazy Parse if Missing",
+            "sublabel": "Re-prepare PGB_42 before Execute",
+            "tone": "amber"
+          },
+          {
+            "id": "execute",
+            "label": "Execute",
+            "sublabel": "Run plan-cached query cleanly",
+            "tone": "green"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "client-parse",
+            "to": "pgb-hash",
+            "label": "Intercept Parse packet"
+          },
+          {
+            "from": "pgb-hash",
+            "to": "check-cache",
+            "label": "Assign backend for txn"
+          },
+          {
+            "from": "check-cache",
+            "to": "lazy-parse",
+            "label": "Cache miss on backend"
+          },
+          {
+            "from": "lazy-parse",
+            "to": "execute",
+            "label": "ParseComplete"
+          },
+          {
+            "from": "check-cache",
+            "to": "execute",
+            "label": "Cache hit on backend"
+          }
+        ]
+      },
+      "code": {
+        "language": "java",
+        "snippet": "HikariConfig cfg = new HikariConfig();\ncfg.setJdbcUrl(\"jdbc:postgresql://pgbouncer:6432/ledger\");\ncfg.setMaximumPoolSize(10);\ncfg.setConnectionTimeout(250);\n// Emergency fallback for PgBouncer < 1.21: cfg.addDataSourceProperty(\"prepareThreshold\", \"0\");"
+      },
+      "eyebrow": "STAGE 02",
+      "markdownContent": "```java\nHikariConfig cfg = new HikariConfig();\ncfg.setJdbcUrl(\"jdbc:postgresql://pgbouncer:6432/ledger\");\ncfg.setMaximumPoolSize(10);\ncfg.setConnectionTimeout(250);\n// Emergency fallback for PgBouncer < 1.21: cfg.addDataSourceProperty(\"prepareThreshold\", \"0\");\n```"
+    },
+    {
+      "id": "deepDive",
+      "title": "Avoiding Session Pollution & Statement Cache Eviction",
+      "explanation": "Ensure no middleware issues session-level SET TIME ZONE or temp tables without DISCARD ALL. [INSERT YOUR BENCHMARK / PROD NOTE] for p99 latency.",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Transaction-Mode Topology",
+        "title": "400 Pods Multiplexed Across 80 PostgreSQL Backends",
+        "graphNodes": [
+          {
+            "id": "pods",
+            "label": "400 Microservice Pods",
+            "role": "HikariCP (pool=10, SET LOCAL only)",
+            "col": 0,
+            "row": 0,
+            "tone": "blue"
+          },
+          {
+            "id": "pgbouncer",
+            "label": "PgBouncer 1.21+",
+            "role": "Transaction mode + max_prepared_statements",
+            "col": 1,
+            "row": 0,
+            "tone": "green"
+          },
+          {
+            "id": "postgres",
+            "label": "80 PostgreSQL Backends",
+            "role": "Shared plan cache, zero session state",
+            "col": 2,
+            "row": 0,
+            "tone": "amber"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "pods",
+            "to": "pgbouncer",
+            "label": "20,000 QPS Parse/Execute(S_1)"
+          },
+          {
+            "from": "pgbouncer",
+            "to": "postgres",
+            "label": "50x mux + lazy Parse(PGB_42)"
+          }
+        ]
+      },
+      "comparison": [
+        {
+          "choice": "prepareThreshold=0 in app",
+          "benefits": [
+            "Works on PgBouncer versions older than 1.21 as an emergency fallback"
+          ],
+          "costs": [
+            "Requires app redeploy across 400 microservice pods",
+            "+35-50% PostgreSQL parser/planner CPU"
+          ]
+        },
+        {
+          "choice": "PgBouncer 1.21+ max_prepared_statements",
+          "benefits": [
+            "Proxy config reload without redeploying application pods",
+            "0% extra PostgreSQL CPU; preserves server-side plan caching"
+          ],
+          "costs": [
+            "Requires PgBouncer 1.21+ and sizing max_prepared_statements above active query templates"
+          ]
+        }
+      ],
+      "eyebrow": "STAGE 03",
+      "decisionFramework": {
+        "problem": "How to eliminate 26000 prepared-statement errors across 400 pods at 20,000 QPS behind PgBouncer transaction pooling without spiking PostgreSQL CPU or risking session-state leaks.",
+        "naiveSolution": "Set prepareThreshold=0 in every application's JDBC/psycopg driver or keep PgBouncer in session-pooling mode.",
+        "whyItFails": "Setting prepareThreshold=0 forces PostgreSQL to re-parse and re-plan every query, spiking CPU by 35%-50%, while session mode defeats 50x connection multiplexing and exhausts backend process memory.",
+        "alternatives": "Compare client-side prepareThreshold=0 emergency mitigation against PgBouncer 1.21+ protocol-level statement tracking (max_prepared_statements) paired with SET LOCAL.",
+        "decision": "Enable max_prepared_statements in PgBouncer 1.21+ sized above active query templates, enforce HikariCP/psycopg_pool fail-fast timeouts, and ban session-level SET or temp tables in favor of SET LOCAL.",
+        "tradeOffs": "Preserves <4ms p99 latency and server-side plan caching in exchange for upgrading to PgBouncer 1.21+ and enforcing strict zero-session-state discipline in application queries."
+      },
+      "decisionExercise": {
+        "prompt": "Why did unit and smoke tests (running 2-3 queries per test) pass before the production outage?",
+        "options": [
+          {
+            "id": "opt-1",
+            "text": "PgJDBC and psycopg3 default to prepareThreshold=5, so they only switch to named prepared statements on the 5th execution.",
+            "correct": true,
+            "feedback": "Correct: iterations 1-4 use unnamed Parse/Execute packets, so smoke tests with 2-3 queries never trigger the cross-backend S_1 collision."
+          },
+          {
+            "id": "opt-2",
+            "text": "PgBouncer automatically runs in session-pooling mode during low-concurrency smoke tests and switches to transaction mode under load.",
+            "correct": false,
+            "feedback": "PgBouncer does not dynamically switch pool_mode based on concurrency; transaction pooling applies from the first transaction."
+          },
+          {
+            "id": "opt-3",
+            "text": "PostgreSQL caches unnamed statements globally across all 80 backend processes, whereas named statements are per-process.",
+            "correct": false,
+            "feedback": "Unnamed statements do not rely on persistent backend state across transactions; the difference is purely that drivers defer naming statements until execution 5."
+          }
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "pkc-31-1",
+        "question": "Why do smoke tests running 3 iterations of a query pass even when PgBouncer transaction pooling is misconfigured?",
+        "options": [
+          {
+            "id": "a",
+            "text": "PgJDBC and psycopg3 only promote queries to named prepared statements after prepareThreshold (default 5) runs",
+            "correct": true,
+            "feedback": "Correct: iterations 1-4 use unnamed statements."
+          },
+          {
+            "id": "b",
+            "text": "PgBouncer disables pooling for the first 3 queries",
+            "correct": false,
+            "feedback": "PgBouncer pools from the first transaction."
+          }
+        ],
+        "explanation": "Default prepareThreshold=5 delays named statement creation until the 5th execution."
+      },
+      {
+        "id": "pkc-31-2",
+        "question": "What is the primary downside of setting prepareThreshold=0 as a permanent fix at 20,000 QPS?",
+        "options": [
+          {
+            "id": "a",
+            "text": "PostgreSQL must re-parse and re-plan every query, spiking CPU by 35%-50%",
+            "correct": true,
+            "feedback": "Correct: disabling prepared statements forfeits server-side plan caching."
+          },
+          {
+            "id": "b",
+            "text": "It doubles network bandwidth",
+            "correct": false,
+            "feedback": "The bottleneck is PostgreSQL parser/planner CPU."
+          }
+        ],
+        "explanation": "Protocol-level tracking in PgBouncer 1.21+ preserves plan caching without errors."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Drivers start using named prepared statements after 5 runs, which breaks when PgBouncer switches backend connections.",
+      "keyTakeaway": "When hitting missing prepared statement errors behind PgBouncer, upgrade to PgBouncer 1.21+ with max_prepared_statements enabled.",
+      "byteSummary": "Use PgBouncer 1.21+ statement tracking so named queries survive connection switches."
+    },
+    "intermediate": {
+      "summary": "prepareThreshold=5 hides the bug in small tests; in production, 98.75% of transactions switch backends and fail.",
+      "keyTakeaway": "When rolling out PgBouncer transaction mode, test >10 repeated queries per endpoint and enable max_prepared_statements.",
+      "byteSummary": "Protocol-level statement tracking fixes the 40% error spike without incurring the 35%-50% CPU tax of prepareThreshold=0."
+    },
+    "advanced": {
+      "summary": "Combining PgBouncer 1.21+ max_prepared_statements with HikariCP fail-fast timeouts prevents both 26000 errors and Little's Law queue collapse.",
+      "keyTakeaway": "When operating multi-tenant PostgreSQL behind PgBouncer, ban session-level SET/TEMP TABLE commands and size max_prepared_statements above active query templates.",
+      "byteSummary": "Zero session state + protocol-level statement hashing achieves 50x connection multiplexing with <4ms p99 latency."
+    }
+  },
+  "references": [
+    {
+      "title": "AbstractAlgorithms",
+      "url": "https://www.abstractalgorithms.dev/"
+    }
+  ],
+  "slug": "transaction-pooling-prepared-statement-collision",
+  "problemType": "system-design",
+  "difficulty": "advanced",
+  "prompt": "Cutting over 400 microservice pods to PgBouncer transaction mode triggers a 40% query failure rate from missing prepared statements.",
+  "prerequisites": [
+    {
+      "title": "PostgreSQL connection architecture (~10 MB/process)",
+      "summary": "Core prerequisite: PostgreSQL connection architecture (~10 MB/process)."
+    },
+    {
+      "title": "PgBouncer transaction pooling lifecycle",
+      "summary": "Core prerequisite: PgBouncer transaction pooling lifecycle."
+    }
+  ],
+  "simulation": {
+    "title": "Threshold-5 Outage Trigger & PgBouncer 1.21+ Recovery",
+    "nodes": [
+      {
+        "id": "n1",
+        "label": "App Pod (Driver)",
+        "role": "PgJDBC / psycopg3 (prepareThreshold=5)"
+      },
+      {
+        "id": "n2",
+        "label": "PgBouncer 1.21+",
+        "role": "Transaction Pooler & Statement Tracker"
+      },
+      {
+        "id": "n3",
+        "label": "Backend A",
+        "role": "PostgreSQL Worker 1"
+      },
+      {
+        "id": "n4",
+        "label": "Backend B",
+        "role": "PostgreSQL Worker 2"
+      }
+    ],
+    "edges": [
+      {
+        "from": "n1",
+        "to": "n2",
+        "label": "Parse / Execute"
+      },
+      {
+        "from": "n2",
+        "to": "n3",
+        "label": "Txn 1..5"
+      },
+      {
+        "from": "n2",
+        "to": "n4",
+        "label": "Txn 6+"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Executions 1-4 Use Unnamed Statements",
+        "actionLabel": "Unnamed Parse/Execute",
+        "status": "healthy",
+        "activeNodeIds": [
+          "n1",
+          "n2"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "executionCount": 4,
+          "statementName": "unnamed",
+          "errorRate": "0%"
+        },
+        "explanation": "Queries 1 through 4 stay below prepareThreshold=5, so the driver sends unnamed Parse/Execute packets that require no backend session state."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Execution 5 Prepares Named Statement S_1",
+        "actionLabel": "Parse(S_1) on Backend A",
+        "status": "healthy",
+        "activeNodeIds": [
+          "n2",
+          "n3"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "executionCount": 5,
+          "statementName": "S_1",
+          "backendA_cache": "S_1"
+        },
+        "explanation": "On the 5th execution, the driver promotes the query to named statement S_1, which is parsed and cached on Backend A."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Execution 6 Routes to Backend B Without Tracking",
+        "actionLabel": "Execute(S_1) Collision",
+        "status": "warning",
+        "activeNodeIds": [
+          "n2",
+          "n4"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "executionCount": 6,
+          "backendB_cache": "empty",
+          "sqlstate": "26000"
+        },
+        "explanation": "PgBouncer assigns the next transaction to Backend B (98.75% probability in an 80-connection pool); without statement tracking, Execute(S_1) fails with SQLSTATE 26000."
+      },
+      {
+        "stepNumber": 4,
+        "title": "PgBouncer 1.21+ Lazy-Parses PGB_42 on Backend B",
+        "actionLabel": "Canonical Hash & Re-Parse",
+        "status": "healthy",
+        "activeNodeIds": [
+          "n1",
+          "n2",
+          "n4"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "pgbouncerHash": "PGB_42",
+          "backendB_cache": "PGB_42",
+          "errorRate": "0%"
+        },
+        "explanation": "With max_prepared_statements enabled, PgBouncer maps S_1 to PGB_42, detects the cache miss on Backend B, issues a lazy Parse, and completes Execute cleanly."
+      }
+    ]
+  },
+  "pedagogicalFramework": "RESHADED"
+}
