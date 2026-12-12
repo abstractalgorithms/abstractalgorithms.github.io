@@ -1,0 +1,739 @@
+{
+  "schemaVersion": "2.0",
+  "kind": "problem",
+  "id": "design-distributed-time-series-metrics",
+  "slug": "design-distributed-time-series-metrics",
+  "title": "Design a Distributed Time-Series Metrics & PromQL Ingestion Engine",
+  "problemType": "system-design",
+  "framework": "RESHADED",
+  "pedagogicalFramework": "RESHADED",
+  "difficulty": "hard",
+  "domain": "distributed-systems",
+  "canonicalUrl": "https://www.abstractalgorithms.dev/problems/design-distributed-time-series-metrics",
+  "prompt": "Design a multi-tenant distributed time-series metrics engine (Prometheus / Grafana Mimir scale) capable of ingesting 2,000,000 samples/sec across 20M active series, surviving single-AZ failures without losing recent samples, compacting 2-hour Head blocks into object storage, and serving 30-day PromQL range queries under 500 ms p99.",
+  "spark": {
+    "summary": "Writing 2M samples/sec directly to S3 or relational DBs fails on IOPS and storage cost (2.76 TB/day uncompressed).",
+    "keyTakeaway": "When designing a 2M samples/sec metrics TSDB, hash-ring route samples to stateful Ingesters running 2-hour Gorilla XOR Head Blocks + NVMe WAL so disk footprints shrink 11.7x and 30-day PromQL queries split cleanly across Redis and live blocks.",
+    "byteSummary": "Distributor Hash Ring (RF=3) \u2192 2h Gorilla XOR Head Block + NVMe WAL \u2192 S3 Block Compactor \u2192 24h UTC PromQL Query Splitting."
+  },
+  "prerequisites": [
+    {
+      "slug": "gorilla-xor-compression",
+      "title": "Gorilla XOR Compression",
+      "summary": "Compresses 16-byte (timestamp, float64) samples down to ~1.37 bytes/sample using delta-of-delta timestamps and XORed mantissas."
+    },
+    {
+      "slug": "tsdb-inverted-posting-index",
+      "title": "TSDB Inverted Posting Index",
+      "summary": "Maps label=value pairs to Roaring Bitmaps of series IDs for sub-millisecond PromQL regex and equality filtering."
+    }
+  ],
+  "learningJourney": [
+    {
+      "id": "01-requirements-and-scale-math",
+      "eyebrow": "STAGE 01 \u00b7 REQUIREMENTS & SCALE MATH",
+      "title": "R & E \u2014 2M Samples/Sec Math, Cardinality Bounds & Write Amplification Wall",
+      "level": "FUNDAMENTALS",
+      "purpose": "Establish the exact ingestion bandwidth, compression ratio, RAM budget for 20M active series, and multi-tenant cardinality caps.",
+      "explanation": {
+        "foundation": "Time-series workloads are append-heavy and read-recent: 95% of writes append the latest timestamp to existing series, while dashboard queries scan the last 15 minutes to 30 days.\n- **Raw Ingestion Math**: At 2M samples/sec and 16 bytes/sample (8B int64 timestamp + 8B float64 value), raw ingest is 32 MB/sec or 2.76 TB/day.\n- **Why OLTP Fails**: B-tree random writes at 2M rows/sec saturate SSD IOPS and incur 10x write amplification from page splits.",
+        "core": "Gorilla XOR compression and 2-hour immutable blocks turn random B-tree updates into sequential appends:\n- **Compressed Footprint**: Gorilla XOR averages 1.37 bytes/sample, shrinking 2.76 TB/day to ~236 GB/day per replica (~708 GB/day at RF=3).\n- **Memory Budget**: Holding 20M active series in 2-hour Head Blocks requires ~2.4 KB/series for label postings, chunk headers, and mutexes (~48 GB RAM cluster-wide).\n- **Cardinality Guardrail**: Enforce a 100k active-series cap per tenant at the Distributor to prevent one misconfigured `user_id` label from OOMing shared Ingesters.",
+        "deepDive": "Little's Law and replication factor govern cluster sizing:\n- **Ingester Count**: With 48 GB active Head state and 3x replication (RF=3), total cluster Head RAM is 144 GB; across 24 Ingesters (each capped at 16 GB Head RAM for headroom during 2h flushes), utilization stays below 40%.\n- **NVMe WAL Bandwidth**: Writing 32 MB/sec * 3 replicas = 96 MB/sec aggregate WAL throughput (~4 MB/sec per Ingester), easily absorbed by group-committed `fsync` every 500 ms."
+      },
+      "markdownContent": "### Capacity & Storage Economics (2M Samples/Sec, RF=3)\n\n| Metric | Uncompressed / Naive | Gorilla XOR + 2h Head Block | Improvement |\n| :--- | :--- | :--- | :--- |\n| Sample Size | 16 bytes (`int64` + `float64`) | 1.37 bytes average | 11.7x smaller |\n| Daily Volume (1x) | 2.76 TB/day | 236 GB/day | 91.4% savings |\n| Daily Volume (RF=3) | 8.28 TB/day | 708 GB/day | Fits S3 lifecycle |\n| 2h Head Chunk RAM | ~230 GB raw | ~48 GB (with postings + overhead) | 24 Ingesters @ 16 GB |\n\n### Back-of-the-Envelope Series Cap Guardrail (Python)\n\n```python\ndef check_tenant_cardinality(active_series: int, limit: int = 100_000) -> bool:\n    \"\"\"Reject new series creation at Distributor before Ingester OOM.\"\"\"\n    return active_series < limit\n```\n\n### End-to-End Architecture Walkthrough (Hero Diagram)\n\nTracing the ingestion and query lifecycle left-to-right across the five columns of the architecture diagram:\n\n1. **Edge Agents & Remote-Write Scrapers (2M samples/s):** Prometheus agents, Kubernetes pod exporters, node exporters, and IoT collectors pull local metrics via `HTTP Pull` scraping, batch them into Snappy-compressed Protobuf payloads, and stream them via `HTTP POST remote_write` at 2,000,000 samples/sec.\n2. **Stateless Distributors (Tenant Hash Ring + Cardinality Limiter):** Traffic enters through the Ingress Load Balancer and Tenant Router, which consults the `etcd`-backed Consistent Hash Ring. Before writing, the Cardinality Limiter checks per-tenant active-series caps and rate limits so a single misbehaving tenant cannot exhaust cluster memory. Healthy writes fan out across Distributor nodes with **RF=3 write replication** to distinct Availability Zones.\n3. **Stateful Ingesters (2h Head Block WAL + Gorilla XOR + Inverted Index):** Each Ingester node appends incoming batches to its disk-backed **Write-Ahead Log (WAL)** for crash durability, encodes `(timestamp, float64)` pairs into **Gorilla XOR** chunks inside a **2-hour In-Memory Head Block**, and indexes label matchers in a Roaring-Bitmap **Inverted Posting Index**. As each 2-hour window closes, the **Block Flush Queue** seals and uploads immutable blocks to S3.\n4. **S3 Object Storage, Compactor & Retention Enforcer:** Flushed 2-hour blocks (`Chunks / Index / Meta.json`) land in the S3 bucket. The asynchronous **Compactor** performs vertical deduplication across the RF=3 copies and horizontal compaction into **24h Immutable Blocks** plus downsampled rollups, while the **Retention Enforcer** expires aged blocks according to tenant TTLs.\n5. **PromQL Query Frontend, Store Gateways & Result Merger:** Grafana/client PromQL queries hit the **Query Frontend**, which splits 30-day ranges into 24-hour UTC-aligned buckets, serves historical days from cache, routes cold S3 reads through **Store Gateways** (which mmap `index-header` and issue S3 byte-range GETs), and pulls the latest 2-hour **Real-time Head Blocks** directly from Ingesters before the **Result Merger & Aggregator** returns the unified response.\n",
+      "sections": [
+        {
+          "id": "scale-&-capacity-math",
+          "title": "Scale & Capacity Math",
+          "subsections": [
+            {
+              "id": "ingestion-bandwidth-&-compression",
+              "title": "Ingestion Bandwidth & Compression",
+              "elements": [
+                {
+                  "type": "table",
+                  "markdownContent": "| Metric | Uncompressed / Naive | Gorilla XOR + 2h Head Block | Improvement |\n| :--- | :--- | :--- | :--- |\n| Sample Size | 16 bytes (`int64` + `float64`) | 1.37 bytes average | 11.7x smaller |\n| Daily Volume (1x) | 2.76 TB/day | 236 GB/day | 91.4% savings |\n| Daily Volume (RF=3) | 8.28 TB/day | 708 GB/day | Fits S3 lifecycle |\n| 2h Head Chunk RAM | ~230 GB raw | ~48 GB (with postings + overhead) | 24 Ingesters @ 16 GB |"
+                },
+                {
+                  "type": "markdown",
+                  "markdownContent": "### End-to-End Architecture Walkthrough (Hero Diagram)\n\nTracing the ingestion and query lifecycle left-to-right across the five columns of the architecture diagram:\n\n1. **Edge Agents & Remote-Write Scrapers (2M samples/s):** Prometheus agents, Kubernetes pod exporters, node exporters, and IoT collectors pull local metrics via `HTTP Pull` scraping, batch them into Snappy-compressed Protobuf payloads, and stream them via `HTTP POST remote_write` at 2,000,000 samples/sec.\n2. **Stateless Distributors (Tenant Hash Ring + Cardinality Limiter):** Traffic enters through the Ingress Load Balancer and Tenant Router, which consults the `etcd`-backed Consistent Hash Ring. Before writing, the Cardinality Limiter checks per-tenant active-series caps and rate limits so a single misbehaving tenant cannot exhaust cluster memory. Healthy writes fan out across Distributor nodes with **RF=3 write replication** to distinct Availability Zones.\n3. **Stateful Ingesters (2h Head Block WAL + Gorilla XOR + Inverted Index):** Each Ingester node appends incoming batches to its disk-backed **Write-Ahead Log (WAL)** for crash durability, encodes `(timestamp, float64)` pairs into **Gorilla XOR** chunks inside a **2-hour In-Memory Head Block**, and indexes label matchers in a Roaring-Bitmap **Inverted Posting Index**. As each 2-hour window closes, the **Block Flush Queue** seals and uploads immutable blocks to S3.\n4. **S3 Object Storage, Compactor & Retention Enforcer:** Flushed 2-hour blocks (`Chunks / Index / Meta.json`) land in the S3 bucket. The asynchronous **Compactor** performs vertical deduplication across the RF=3 copies and horizontal compaction into **24h Immutable Blocks** plus downsampled rollups, while the **Retention Enforcer** expires aged blocks according to tenant TTLs.\n5. **PromQL Query Frontend, Store Gateways & Result Merger:** Grafana/client PromQL queries hit the **Query Frontend**, which splits 30-day ranges into 24-hour UTC-aligned buckets, serves historical days from cache, routes cold S3 reads through **Store Gateways** (which mmap `index-header` and issue S3 byte-range GETs), and pulls the latest 2-hour **Real-time Head Blocks** directly from Ingesters before the **Result Merger & Aggregator** returns the unified response."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "title": "2M Samples/Sec Write & Replication Budget",
+        "nodes": [
+          {
+            "id": "dist",
+            "label": "Distributors (2M/s)",
+            "col": 1,
+            "row": 1,
+            "tone": "blue"
+          },
+          {
+            "id": "ing1",
+            "label": "Ingester Shard A (WAL+XOR)",
+            "col": 2,
+            "row": 1,
+            "tone": "emerald"
+          },
+          {
+            "id": "ing2",
+            "label": "Ingester Shard B (RF=3)",
+            "col": 2,
+            "row": 2,
+            "tone": "emerald"
+          },
+          {
+            "id": "s3",
+            "label": "S3 2h Immutable Blocks",
+            "col": 3,
+            "row": 1,
+            "tone": "amber"
+          }
+        ],
+        "edges": [
+          {
+            "from": "dist",
+            "to": "ing1",
+            "label": "Hash(tenant+labels)"
+          },
+          {
+            "from": "dist",
+            "to": "ing2",
+            "label": "Quorum RF=3"
+          },
+          {
+            "from": "ing1",
+            "to": "s3",
+            "label": "Flush @ 2h"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-time-series-metrics/sections/01-requirements-and-scale-math/medium.png",
+        "kind": "architecture-graph",
+        "graphNodes": [
+          {
+            "id": "dist",
+            "label": "Distributors (2M/s)",
+            "col": 1,
+            "row": 1,
+            "tone": "blue"
+          },
+          {
+            "id": "ing1",
+            "label": "Ingester Shard A (WAL+XOR)",
+            "col": 2,
+            "row": 1,
+            "tone": "emerald"
+          },
+          {
+            "id": "ing2",
+            "label": "Ingester Shard B (RF=3)",
+            "col": 2,
+            "row": 2,
+            "tone": "emerald"
+          },
+          {
+            "id": "s3",
+            "label": "S3 2h Immutable Blocks",
+            "col": 3,
+            "row": 1,
+            "tone": "amber"
+          }
+        ]
+      },
+      "decisionFramework": {
+        "problem": "How should the TSDB prevent a single tenant's cardinality bomb from crashing shared Ingesters?",
+        "naiveSolution": "Allow unlimited unique label combinations per tenant.",
+        "whyItFails": "One accidental `user_id` or `request_id` label creates 10M+ series, exhausting Ingester heap for every tenant on the ring.",
+        "alternatives": [
+          "Per-tenant active-series cap at Distributor + drop offending labels",
+          "Unlimited series with autoscaling",
+          "Manual post-mortem cleanup"
+        ],
+        "decision": "Enforce a hard 100k active-series cap per tenant at the Distributor using a periodic global active-series count.",
+        "tradeoffs": "Drops new series for the misbehaving tenant above cap while preserving availability and p99 latency for all other tenants."
+      },
+      "decisionExercise": {
+        "question": "Why does writing 2M samples/sec directly to an OLTP relational B-tree fail even on fast NVMe SSDs?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Random B-tree page splits and WAL fsyncs create ~10x write amplification, saturating SSD IOPS",
+            "correct": true,
+            "feedback": "Correct: B-trees scatter samples across non-contiguous pages, whereas TSDBs append sequentially to a WAL and compress chunks in RAM."
+          },
+          {
+            "id": "b",
+            "text": "Relational databases cannot store float64 numbers with timestamps",
+            "correct": false,
+            "feedback": "Relational DBs store float64 and timestamps natively; the bottleneck is random write IOPS and lack of Gorilla XOR compression."
+          },
+          {
+            "id": "c",
+            "text": "SQL engines reject more than 10,000 connections",
+            "correct": false,
+            "feedback": "Connection pooling solves connection counts, but cannot fix B-tree write amplification."
+          }
+        ]
+      }
+    },
+    {
+      "id": "02-distributor-hash-ring-head-block",
+      "eyebrow": "STAGE 02 \u00b7 WRITE PATH & HEAD BLOCK",
+      "title": "S & H \u2014 Distributor Consistent Hash Ring, NVMe WAL & 2-Hour Gorilla Head Block",
+      "level": "CORE ARCHITECTURE",
+      "purpose": "Detail the stateless Distributor routing layer, quorum replication (RF=3), NVMe Write-Ahead Log recovery, and Gorilla XOR encoding.",
+      "explanation": {
+        "foundation": "Samples arrive over HTTP/Protobuf (`remote_write`) at stateless Distributors.\n- **Consistent Hash Ring**: Distributors hash `(tenant_id, metric_name, sorted_labels)` onto a virtual-node ring with replication factor RF=3 and write quorum W=2.\n- **Zone Awareness**: Replicas are placed across distinct Availability Zones so a full AZ outage never drops committed samples.",
+        "core": "Each Ingester maintains an append-only NVMe WAL and an in-memory 2-hour Head Block:\n- **NVMe WAL**: Every incoming batch is appended to a segmented WAL (`128 MB` segments, group-committed every 500 ms) before returning HTTP 200.\n- **Gorilla XOR Chunks**: In RAM, timestamps use delta-of-delta variable-bit encoding (0, 7, 9, 12, or 32 bits) and values use XOR against the previous float64.\n- **Inverted Posting Index**: A concurrent Roaring Bitmap index maps `label=value` pairs to compact 64-bit `series_id` integers.",
+        "deepDive": "Handling out-of-order samples and graceful handoff:\n- **Out-of-Order Window**: Late samples within a 15-minute `out_of_order_time_window` land in a secondary per-series OOO chunk rather than failing the append.\n- **Ingester Shuffle & Handoff**: During rolling restarts, an exiting Ingester flushes its Head Block to S3 (or transfers active tokens via gRPC) while the ring marks it `LEAVING` so Distributors dual-write during the transition."
+      },
+      "markdownContent": "### Gorilla XOR & Delta-of-Delta Encoder (Python)\n\n```python\nclass GorillaSeriesEncoder:\n    def __init__(self, t0: int, v0_bits: int) -> None:\n        self.prev_t = t0\n        self.prev_dt = 0\n        self.prev_v = v0_bits\n        self.prev_leading = 64\n        self.prev_trailing = 0\n\n    def encode_sample(self, t: int, v_bits: int) -> tuple[int, int]:\n        dt = t - self.prev_t\n        dod = dt - self.prev_dt  # 0 requires just 1 bit\n        xor_val = v_bits ^ self.prev_v  # 0 requires just 1 bit\n        self.prev_t, self.prev_dt, self.prev_v = t, dt, v_bits\n        return dod, xor_val\n```\n\n### Write Path Quorum Invariant\n\n- **RF = 3, W = 2, R = 2**: Tolerates 1 crashed or restarting Ingester per shard with zero write unavailability.\n- **WAL Replay**: On crash restart, an Ingester replays its local NVMe WAL in ~15 seconds to rebuild the 2-hour Head Block.\n\n### Tracing the Distributor Quorum Write & NVMe WAL Append\n\nAcross **Distributor \u2192 Ingester AZ-1 \u2192 Ingester AZ-2**, the interaction begins with *Push batch (epoch=42)* and concludes with *ACK (2/2 Quorum)*. Each handoff enforces an atomic guard (such as a monotonic fencing epoch or quorum acknowledgement) so stale retries or paused workers cannot corrupt committed state.\n\n### Diagram Walkthrough in Words \u2014 S & H \u2014 Distributor Consistent Hash Ring, NVMe WAL & 2-Hour Gorilla Head Block\n\nThe accompanying section whiteboard diagram for **Design a Distributed Time-Series Metrics & PromQL Ingestion Engine** traces the execution boundary for **S & H \u2014 Distributor Consistent Hash Ring, NVMe WAL & 2-Hour Gorilla Head Block**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew.",
+      "sections": [
+        {
+          "id": "distributor-&-ingester-write-path",
+          "title": "Distributor & Ingester Write Path",
+          "subsections": [
+            {
+              "id": "gorilla-xor-&-quorum-mechanics",
+              "title": "Gorilla XOR & Quorum Mechanics",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Gorilla XOR & Delta-of-Delta Encoder (Python)\n\n```python\nclass GorillaSeriesEncoder:\n    def __init__(self, t0: int, v0_bits: int) -> None:\n        self.prev_t = t0\n        self.prev_dt = 0\n        self.prev_v = v0_bits\n        self.prev_leading = 64\n        self.prev_trailing = 0\n\n    def encode_sample(self, t: int, v_bits: int) -> tuple[int, int]:\n        dt = t - self.prev_t\n        dod = dt - self.prev_dt  # 0 requires just 1 bit\n        xor_val = v_bits ^ self.prev_v  # 0 requires just 1 bit\n        self.prev_t, self.prev_dt, self.prev_v = t, dt, v_bits\n        return dod, xor_val\n```\n\n### Write Path Quorum Invariant\n\n- **RF = 3, W = 2, R = 2**: Tolerates 1 crashed or restarting Ingester per shard with zero write unavailability.\n- **WAL Replay**: On crash restart, an Ingester replays its local NVMe WAL in ~15 seconds to rebuild the 2-hour Head Block.\n\n### Tracing the Distributor Quorum Write & NVMe WAL Append\n\nAcross **Distributor \u2192 Ingester AZ-1 \u2192 Ingester AZ-2**, the interaction begins with *Push batch (epoch=42)* and concludes with *ACK (2/2 Quorum)*. Each handoff enforces an atomic guard (such as a monotonic fencing epoch or quorum acknowledgement) so stale retries or paused workers cannot corrupt committed state.\n\n### Diagram Walkthrough in Words \u2014 S & H \u2014 Distributor Consistent Hash Ring, NVMe WAL & 2-Hour Gorilla Head Block\n\nThe accompanying section whiteboard diagram for **Design a Distributed Time-Series Metrics & PromQL Ingestion Engine** traces the execution boundary for **S & H \u2014 Distributor Consistent Hash Ring, NVMe WAL & 2-Hour Gorilla Head Block**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "title": "Distributor Quorum Write & NVMe WAL Append",
+        "actors": [
+          {
+            "id": "dist",
+            "label": "Distributor"
+          },
+          {
+            "id": "ing1",
+            "label": "Ingester AZ-1"
+          },
+          {
+            "id": "ing2",
+            "label": "Ingester AZ-2"
+          }
+        ],
+        "steps": [
+          {
+            "from": "dist",
+            "to": "ing1",
+            "label": "Push batch (epoch=42)"
+          },
+          {
+            "from": "dist",
+            "to": "ing2",
+            "label": "Push batch (epoch=42)"
+          },
+          {
+            "from": "ing1",
+            "to": "ing1",
+            "label": "Append WAL + XOR chunk"
+          },
+          {
+            "from": "ing2",
+            "to": "ing2",
+            "label": "Append WAL + XOR chunk"
+          },
+          {
+            "from": "ing1",
+            "to": "dist",
+            "label": "ACK (1/2)"
+          },
+          {
+            "from": "ing2",
+            "to": "dist",
+            "label": "ACK (2/2 Quorum)"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-time-series-metrics/sections/02-distributor-hash-ring-head-block/medium.png",
+        "kind": "sequence-timeline"
+      },
+      "decisionFramework": {
+        "problem": "How should Ingesters persist samples before flushing 2-hour blocks to S3 without incurring S3 PUT storms?",
+        "naiveSolution": "Flush every sample batch directly to S3 as small 100 KB objects.",
+        "whyItFails": "2M samples/sec in 10-second batches creates millions of S3 PUTs/hour, blowing up API costs and listing latency.",
+        "alternatives": [
+          "2-hour in-memory Gorilla XOR Head Block backed by NVMe WAL",
+          "Direct S3 micro-batching every 10 seconds",
+          "Pure in-memory ring without WAL"
+        ],
+        "decision": "Buffer 2 hours in Gorilla XOR RAM chunks backed by a segmented NVMe WAL, then flush one immutable block per tenant every 2 hours.",
+        "tradeoffs": "Requires stateful Ingesters and consistent-hash ring management, but cuts S3 PUT operations by >700x."
+      },
+      "decisionExercise": {
+        "question": "What happens if an Ingester crashes 45 minutes into a 2-hour Head Block window?",
+        "options": [
+          {
+            "id": "a",
+            "text": "It replays its local NVMe WAL segments on restart while the remaining 2 AZ replicas continue serving reads and writes",
+            "correct": true,
+            "feedback": "Correct: W=2/R=2 quorum keeps traffic flowing on healthy replicas while the crashed node recovers from WAL."
+          },
+          {
+            "id": "b",
+            "text": "All 45 minutes of samples are permanently lost",
+            "correct": false,
+            "feedback": "The NVMe WAL and RF=3 quorum prevent data loss on single-node crashes."
+          },
+          {
+            "id": "c",
+            "text": "The Distributor immediately rewrites all historical S3 blocks",
+            "correct": false,
+            "feedback": "S3 blocks are immutable; only the active 2-hour Head window lives in WAL."
+          }
+        ]
+      }
+    },
+    {
+      "id": "03-s3-compaction-and-dedup",
+      "eyebrow": "STAGE 03 \u00b7 STORAGE TIERING & COMPACTION",
+      "title": "A & D \u2014 Immutable 2h S3 Blocks, Compactor Deduplication & Downsampling",
+      "level": "STORAGE INTERNALS",
+      "purpose": "Explain how 2-hour flushed blocks are indexed, deduplicated across RF=3 replicas, compacted into 24-hour blocks, and queried via Store Gateways.",
+      "explanation": {
+        "foundation": "Every 2 hours, each Ingester freezes its active Head Block and uploads an immutable TSDB block directory to S3:\n- **Block Layout**: Contains `chunks/000001` (packed 120-sample Gorilla chunks), `index` (symbol table + postings + chunk offsets), and `meta.json`.\n- **Replication Artifact**: Because RF=3 writes every sample to 3 Ingesters, S3 initially holds 3 copies of each 2h window.",
+        "core": "The asynchronous Compactor merges and deduplicates blocks per tenant:\n- **Vertical Compaction**: Merges the 3 overlapping 2h replica blocks into a single deduplicated 2h block, reclaiming 66% of raw S3 space.\n- **Horizontal Compaction**: Merges twelve 2h blocks into one 24h block (and later 7-day blocks), shrinking total index size by 5x\u20138x.\n- **Downsampling**: Generates 5-minute and 1-hour rollup blocks (`min`, `max`, `sum`, `count`) for multi-month capacity planning.",
+        "deepDive": "Store Gateways avoid downloading multi-gigabyte S3 blocks on every query:\n- **Index Header Cache**: Store Gateways memory-map only the compact `index-header` (symbol table + postings offsets) on local NVMe.\n- **Byte-Range S3 Fetches**: Only the exact 4 KB\u201364 KB byte ranges in `chunks/` matching the Roaring Bitmap intersection are fetched via S3 `Range` GETs."
+      },
+      "markdownContent": "### TSDB Block Directory Layout on S3\n\n```text\ns3://metrics-tsdb/<tenant_id>/<ulid_block_id>/\n\u251c\u2500\u2500 meta.json        # minTime, maxTime, ulid, compaction level, stats\n\u251c\u2500\u2500 index            # Symbol table + Roaring Bitmap postings + Series offsets\n\u2514\u2500\u2500 chunks/\n    \u2514\u2500\u2500 000001       # Packed 512 MB segment of Gorilla XOR chunks\n```\n\n### Compaction & Retention Tiering\n\n| Tier | Block Span | Retention | Purpose |\n| :--- | :--- | :--- | :--- |\n| Raw 2h Flush | 2 hours | 48 hours | Fast Ingester handoff & initial upload |\n| Compacted Daily | 24 hours | 30 days | Deduplicated RF=3 \u2192 1x, high-resolution PromQL |\n| Downsampled Rollup | 7 days (5m/1h res) | 365 days | Long-term SLO & capacity dashboards |\n\n### Why This Transition Matters (Vertical + Horizontal Compaction Impact)\n\nMoving from **36 Overlapping 2h Blocks (RF=3)** (3x duplicate samples, 36 separate posting indexes, High S3 GET fan-out) to **1 Deduplicated 24h Block** (1x deduplicated samples (-66% S3), 1 unified Roaring index, Single byte-range fetch per series) eliminates the primary amplification or skew bottleneck while keeping recovery deterministic.\n\n### Diagram Walkthrough in Words \u2014 A & D \u2014 Immutable 2h S3 Blocks, Compactor Deduplication & Downsampling\n\nThe accompanying section whiteboard diagram for **Design a Distributed Time-Series Metrics & PromQL Ingestion Engine** traces the execution boundary for **A & D \u2014 Immutable 2h S3 Blocks, Compactor Deduplication & Downsampling**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew.",
+      "sections": [
+        {
+          "id": "s3-block-compaction-&-store-gateways",
+          "title": "S3 Block Compaction & Store Gateways",
+          "subsections": [
+            {
+              "id": "block-layout-&-tiering",
+              "title": "Block Layout & Tiering",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### TSDB Block Directory Layout on S3\n\n```text\ns3://metrics-tsdb/<tenant_id>/<ulid_block_id>/\n\u251c\u2500\u2500 meta.json        # minTime, maxTime, ulid, compaction level, stats\n\u251c\u2500\u2500 index            # Symbol table + Roaring Bitmap postings + Series offsets\n\u2514\u2500\u2500 chunks/\n    \u2514\u2500\u2500 000001       # Packed 512 MB segment of Gorilla XOR chunks\n```\n\n### Compaction & Retention Tiering\n\n| Tier | Block Span | Retention | Purpose |\n| :--- | :--- | :--- | :--- |\n| Raw 2h Flush | 2 hours | 48 hours | Fast Ingester handoff & initial upload |\n| Compacted Daily | 24 hours | 30 days | Deduplicated RF=3 \u2192 1x, high-resolution PromQL |\n| Downsampled Rollup | 7 days (5m/1h res) | 365 days | Long-term SLO & capacity dashboards |\n\n### Why This Transition Matters (Vertical + Horizontal Compaction Impact)\n\nMoving from **36 Overlapping 2h Blocks (RF=3)** (3x duplicate samples, 36 separate posting indexes, High S3 GET fan-out) to **1 Deduplicated 24h Block** (1x deduplicated samples (-66% S3), 1 unified Roaring index, Single byte-range fetch per series) eliminates the primary amplification or skew bottleneck while keeping recovery deterministic.\n\n### Diagram Walkthrough in Words \u2014 A & D \u2014 Immutable 2h S3 Blocks, Compactor Deduplication & Downsampling\n\nThe accompanying section whiteboard diagram for **Design a Distributed Time-Series Metrics & PromQL Ingestion Engine** traces the execution boundary for **A & D \u2014 Immutable 2h S3 Blocks, Compactor Deduplication & Downsampling**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "title": "Vertical + Horizontal Compaction Impact",
+        "before": {
+          "label": "36 Overlapping 2h Blocks (RF=3)",
+          "metrics": [
+            "3x duplicate samples",
+            "36 separate posting indexes",
+            "High S3 GET fan-out"
+          ]
+        },
+        "after": {
+          "label": "1 Deduplicated 24h Block",
+          "metrics": [
+            "1x deduplicated samples (-66% S3)",
+            "1 unified Roaring index",
+            "Single byte-range fetch per series"
+          ]
+        },
+        "imageUrl": "/diagrams/design-distributed-time-series-metrics/sections/03-s3-compaction-and-dedup/medium.png",
+        "kind": "behavior-transition"
+      },
+      "decisionFramework": {
+        "problem": "How can Store Gateways query 30-day S3 blocks under 500 ms without downloading entire 50 GB block files?",
+        "naiveSolution": "Download the full `index` and `chunks/` directory from S3 on every PromQL query.",
+        "whyItFails": "Downloading gigabytes per query saturates NIC bandwidth and spikes p99 latency to tens of seconds.",
+        "alternatives": [
+          "Memory-map compact `index-header` on Store Gateway NVMe + S3 byte-range GETs for chunks",
+          "Keep all 30 days in Ingester RAM",
+          "Full block download into tmpfs"
+        ],
+        "decision": "Cache compact `index-header` files on Store Gateway NVMe and issue coalesced S3 `Range` GETs only for matched chunk byte offsets.",
+        "tradeoffs": "Adds a lightweight Store Gateway tier, but slashes S3 egress and keeps 30-day cold reads under 250 ms."
+      },
+      "decisionExercise": {
+        "question": "Why does the Compactor perform vertical compaction on 2-hour blocks uploaded by RF=3 Ingesters?",
+        "options": [
+          {
+            "id": "a",
+            "text": "To deduplicate the 3 overlapping replica copies of each sample and cut S3 storage by 66%",
+            "correct": true,
+            "feedback": "Correct: vertical compaction merges overlapping time ranges from all 3 replicas into a single canonical block."
+          },
+          {
+            "id": "b",
+            "text": "To convert Gorilla XOR chunks back into uncompressed CSV",
+            "correct": false,
+            "feedback": "Compaction preserves Gorilla XOR compression inside merged chunk segments."
+          },
+          {
+            "id": "c",
+            "text": "To delete the NVMe WAL on Distributors",
+            "correct": false,
+            "feedback": "Distributors are stateless and have no WAL; Ingesters truncate their own WAL after block upload."
+          }
+        ]
+      }
+    },
+    {
+      "id": "04-promql-day-splitting-and-query-frontend",
+      "eyebrow": "STAGE 04 \u00b7 QUERY PATH & CACHING",
+      "title": "D \u2014 PromQL Day-Splitting Planner, Redis Caching & Distributed Evaluation",
+      "level": "QUERY ENGINE",
+      "purpose": "Show how the PromQL Query Frontend splits multi-week queries into 24-hour UTC-aligned sub-queries, serves 29 days from Redis, and fans out only today's window.",
+      "explanation": {
+        "foundation": "A 30-day PromQL `rate(http_requests_total[5m])` query spanning 20,000 series would OOM a single Querier if evaluated monolithically.\n- **Query Frontend**: Intercepts every PromQL request, aligns timestamps to `step`, and splits the range into 24-hour UTC midnight-aligned chunks.\n- **Cache Hit Ratio**: Days 1\u201329 are immutable historical blocks cached in Redis; only Today hits live Ingesters and Store Gateways.",
+        "core": "Sub-queries are queued in a fair per-tenant FIFO queue and dispatched to stateless Queriers:\n- **Cache Key Alignment**: Using `(tenant_id, normalized_promql, utc_day_bucket, step)` ensures two users opening the same dashboard 3 minutes apart share the exact same 29 cached day keys.\n- **Lookback & Step Alignment**: The planner extends each day boundary by Prometheus's 5-minute lookback delta so `rate()` and `increase()` remain exact across midnight.",
+        "deepDive": "Querying both live Ingesters and Store Gateways requires deduplication at read time:\n- **Sharded Query Execution**: Heavy aggregations (`sum by (service)`) push down partial sums to shard Queriers and merge intermediate vectors at the Frontend.\n- **Slow Query Isolation**: Per-tenant concurrent query limits and `max_samples_per_query` (e.g., 50M samples) prevent one runaway regex `label=~'.*'` query from starving alert evaluations."
+      },
+      "markdownContent": "### PromQL Day-Splitting Planner (Python)\n\n```python\ndef split_query_by_day(\n    start_ts: int, end_ts: int, step_sec: int = 86_400\n) -> list[tuple[int, int]]:\n    \"\"\"Split a 30-day PromQL range into UTC-midnight aligned 24h buckets.\"\"\"\n    chunks: list[tuple[int, int]] = []\n    cur = start_ts\n    while cur < end_ts:\n        nxt = min(end_ts, ((cur // step_sec) + 1) * step_sec)\n        chunks.append((cur, nxt))\n        cur = nxt\n    return chunks\n```\n\n### Query Engine Path Comparison\n\n| Component | Data Window | Storage Medium | Typical p99 Latency |\n| :--- | :--- | :--- | :--- |\n| Redis Result Cache | Days T-30 to T-1 | In-memory Redis cluster | 8\u201315 ms |\n| Store Gateway | 2h to 30d | S3 + NVMe `index-header` | 80\u2013220 ms |\n| Ingester Head Block | Last 2 hours | Gorilla XOR RAM | 15\u201340 ms |\n\n### Inside the 30-Day PromQL Splitting & Cache Merge Pipeline\n\nExecution progresses sequentially through **Query Frontend (Split 30x 24h UTC) \u2192 Redis Cache (29 Immutable Days) \u2192 Queriers \u2192 Store GW + Ingesters (Today) \u2192 Step-Aligned Merge & Response (<500ms)**. Each stage filters, splits, or bounds the workload before handing off to the next tier so downstream bottlenecks never cascade upstream.\n\n### Diagram Walkthrough in Words \u2014 D \u2014 PromQL Day-Splitting Planner, Redis Caching & Distributed Evaluation\n\nThe accompanying section whiteboard diagram for **Design a Distributed Time-Series Metrics & PromQL Ingestion Engine** traces the execution boundary for **D \u2014 PromQL Day-Splitting Planner, Redis Caching & Distributed Evaluation**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew.",
+      "sections": [
+        {
+          "id": "promql-query-frontend-&-caching",
+          "title": "PromQL Query Frontend & Caching",
+          "subsections": [
+            {
+              "id": "day-splitting-&-latency-tiers",
+              "title": "Day-Splitting & Latency Tiers",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### PromQL Day-Splitting Planner (Python)\n\n```python\ndef split_query_by_day(\n    start_ts: int, end_ts: int, step_sec: int = 86_400\n) -> list[tuple[int, int]]:\n    \"\"\"Split a 30-day PromQL range into UTC-midnight aligned 24h buckets.\"\"\"\n    chunks: list[tuple[int, int]] = []\n    cur = start_ts\n    while cur < end_ts:\n        nxt = min(end_ts, ((cur // step_sec) + 1) * step_sec)\n        chunks.append((cur, nxt))\n        cur = nxt\n    return chunks\n```\n\n### Query Engine Path Comparison\n\n| Component | Data Window | Storage Medium | Typical p99 Latency |\n| :--- | :--- | :--- | :--- |\n| Redis Result Cache | Days T-30 to T-1 | In-memory Redis cluster | 8\u201315 ms |\n| Store Gateway | 2h to 30d | S3 + NVMe `index-header` | 80\u2013220 ms |\n| Ingester Head Block | Last 2 hours | Gorilla XOR RAM | 15\u201340 ms |\n\n### Inside the 30-Day PromQL Splitting & Cache Merge Pipeline\n\nExecution progresses sequentially through **Query Frontend (Split 30x 24h UTC) \u2192 Redis Cache (29 Immutable Days) \u2192 Queriers \u2192 Store GW + Ingesters (Today) \u2192 Step-Aligned Merge & Response (<500ms)**. Each stage filters, splits, or bounds the workload before handing off to the next tier so downstream bottlenecks never cascade upstream.\n\n### Diagram Walkthrough in Words \u2014 D \u2014 PromQL Day-Splitting Planner, Redis Caching & Distributed Evaluation\n\nThe accompanying section whiteboard diagram for **Design a Distributed Time-Series Metrics & PromQL Ingestion Engine** traces the execution boundary for **D \u2014 PromQL Day-Splitting Planner, Redis Caching & Distributed Evaluation**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "title": "30-Day PromQL Splitting & Cache Merge Pipeline",
+        "steps": [
+          {
+            "id": "fe",
+            "label": "Query Frontend (Split 30x 24h UTC)"
+          },
+          {
+            "id": "redis",
+            "label": "Redis Cache (29 Immutable Days)"
+          },
+          {
+            "id": "live",
+            "label": "Queriers \u2192 Store GW + Ingesters (Today)"
+          },
+          {
+            "id": "merge",
+            "label": "Step-Aligned Merge & Response (<500ms)"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-time-series-metrics/sections/04-promql-day-splitting-and-query-frontend/medium.png",
+        "kind": "flow-pipeline"
+      },
+      "decisionFramework": {
+        "problem": "How should the Query Frontend split a 30-day PromQL query so dashboard refreshes hit cache consistently?",
+        "naiveSolution": "Cache the raw `[now - 30d, now]` query string verbatim.",
+        "whyItFails": "Because `now` advances every second, every refresh misses the cache and re-scans 30 days of S3 blocks.",
+        "alternatives": [
+          "Split into UTC-midnight aligned 24-hour buckets cached in Redis",
+          "Disable caching for relative time ranges",
+          "Pre-materializing every possible PromQL expression"
+        ],
+        "decision": "Align split sub-queries to UTC midnight 24-hour buckets and cache completed days in Redis.",
+        "tradeoffs": "Requires a thin merge step in the Query Frontend, but achieves >95% cache hit rates on multi-week dashboards."
+      },
+      "decisionExercise": {
+        "question": "Why does PromQL Query Frontend align split sub-queries to UTC midnight boundaries?",
+        "options": [
+          {
+            "id": "a",
+            "text": "So repeated dashboard queries hit the exact same immutable 24-hour cache keys in Redis",
+            "correct": true,
+            "feedback": "Correct: midnight-aligned day buckets remain identical across refreshes, letting 29 historical days serve straight from Redis."
+          },
+          {
+            "id": "b",
+            "text": "Because S3 forbids unaligned timestamps",
+            "correct": false,
+            "feedback": "S3 stores opaque objects and has no awareness of PromQL timestamps."
+          },
+          {
+            "id": "c",
+            "text": "Because Gorilla XOR only works at midnight",
+            "correct": false,
+            "feedback": "Gorilla XOR encodes arbitrary millisecond timestamps."
+          }
+        ]
+      }
+    },
+    {
+      "id": "05-failure-modes-and-operational-economics",
+      "eyebrow": "STAGE 05 \u00b7 FAILURE MODES & ECONOMICS",
+      "title": "E & D \u2014 Cardinality Bombs, Clock Skew, Alerting Isolation & When Not to Build This",
+      "level": "PRODUCTION RESILIENCE",
+      "purpose": "Interrogate production failure modes (cardinality spikes, alert evaluation starvation, NTP drift) and state when simpler single-node Prometheus wins.",
+      "explanation": {
+        "foundation": "Distributed TSDBs fail most often from metadata explosion and noisy neighbors rather than raw sample throughput.\n- **Alerting Isolation**: Dedicate a separate Ruler/Alertmanager pool with reserved Querier capacity so a heavy ad-hoc Grafana dashboard never delays pager alerts.",
+        "core": "Three production guardrails keep the cluster predictable:\n- **Per-Tenant Rate & Cardinality Limiters**: Token-bucket sample limits plus active-series caps (`100k` default) with `429` backpressure.\n- **Clock Skew Handling**: Reject samples >1 hour in the future or older than the 15-minute out-of-order window with explicit metric counters (`ingester_samples_rejected_total`).\n- **Shuffle Sharding**: Assign each tenant to a subset of 6 Ingesters out of 24 (`shuffle_sharding_tenant_shard_size = 6`) so a toxic tenant impacts at most 25% of the fleet.",
+        "deepDive": "Operational economics \u2014 when **not** to build a distributed Mimir/Thanos cluster:\n- **Under 200k samples/sec (< 2M active series)**: A single vertically scaled Prometheus instance on a 64 GB RAM / NVMe host handles ingest and 15-day queries with zero distributed-systems toil.\n- **Managed Escape Hatch**: Beyond 200k samples/sec, adopt upstream Grafana Mimir or VictoriaMetrics Cluster before writing custom Gorilla/compactor code."
+      },
+      "markdownContent": "### Failure Mode & Mitigation Matrix\n\n| Failure Mode | Blast Radius | Automated Mitigation |\n| :--- | :--- | :--- |\n| Cardinality Bomb (`user_id` label) | Ingester OOM across cluster | 100k active-series cap + shuffle sharding (6/24 nodes) |\n| Dashboard Regex Storm (`{path=~\".*\"}`) | Alerting Querier starvation | Dedicated Ruler pool + `max_samples_per_query=50M` |\n| Single AZ Outage | Write/read stall on 1/3 shards | Zone-aware consistent hash ring (`RF=3, W=2, R=2`) |\n| Compactor Lag (> 12h backlog) | High S3 block count & slow cold reads | Horizontal Compactor sharding by `tenant_id` hash |\n\n### Diagram Walkthrough in Words \u2014 E & D \u2014 Cardinality Bombs, Clock Skew, Alerting Isolation & When Not to Build This\n\nThe accompanying section whiteboard diagram for **Design a Distributed Time-Series Metrics & PromQL Ingestion Engine** traces the execution boundary for **E & D \u2014 Cardinality Bombs, Clock Skew, Alerting Isolation & When Not to Build This**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew.",
+      "sections": [
+        {
+          "id": "production-failure-modes-&-economics",
+          "title": "Production Failure Modes & Economics",
+          "subsections": [
+            {
+              "id": "mitigation-matrix",
+              "title": "Mitigation Matrix",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Failure Mode & Mitigation Matrix\n\n| Failure Mode | Blast Radius | Automated Mitigation |\n| :--- | :--- | :--- |\n| Cardinality Bomb (`user_id` label) | Ingester OOM across cluster | 100k active-series cap + shuffle sharding (6/24 nodes) |\n| Dashboard Regex Storm (`{path=~\".*\"}`) | Alerting Querier starvation | Dedicated Ruler pool + `max_samples_per_query=50M` |\n| Single AZ Outage | Write/read stall on 1/3 shards | Zone-aware consistent hash ring (`RF=3, W=2, R=2`) |\n| Compactor Lag (> 12h backlog) | High S3 block count & slow cold reads | Horizontal Compactor sharding by `tenant_id` hash |\n\n### Diagram Walkthrough in Words \u2014 E & D \u2014 Cardinality Bombs, Clock Skew, Alerting Isolation & When Not to Build This\n\nThe accompanying section whiteboard diagram for **Design a Distributed Time-Series Metrics & PromQL Ingestion Engine** traces the execution boundary for **E & D \u2014 Cardinality Bombs, Clock Skew, Alerting Isolation & When Not to Build This**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "supportingConcepts": [
+        {
+          "slug": "gorilla-xor-compression",
+          "title": "Concept: Gorilla XOR Compression",
+          "kind": "concept"
+        },
+        {
+          "slug": "tsdb-inverted-posting-index",
+          "title": "Concept: TSDB Inverted Posting Index",
+          "kind": "concept"
+        },
+        {
+          "slug": "consistent-hashing-bounded-loads",
+          "title": "Concept: Consistent Hashing with Bounded Loads",
+          "kind": "concept"
+        }
+      ],
+      "decisionFramework": {
+        "problem": "How do you isolate alerting evaluations and healthy tenants from a single tenant's runaway cardinality or regex query?",
+        "naiveSolution": "Share a single global Ingester ring and Querier pool across all tenants and alert rules.",
+        "whyItFails": "One misbehaving tenant OOMs all Ingesters and starves Queriers, blinding critical pager alerts during an incident.",
+        "alternatives": [
+          "Shuffle sharding on Ingesters + dedicated Ruler/Alert Querier pool",
+          "Global best-effort FIFO queue",
+          "Separate physical cluster per microservice"
+        ],
+        "decision": "Combine per-tenant shuffle sharding (6/24 Ingesters) with a dedicated Querier pool for alert evaluations.",
+        "tradeoffs": "Slightly lower bin-packing efficiency, but guarantees blast-radius containment and deterministic alert latency."
+      },
+      "decisionExercise": {
+        "question": "At what scale does a single vertically-scaled Prometheus node typically outperform a distributed Mimir-style TSDB on operational ROI?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Below ~200k samples/sec and ~2M active series, where one 64 GB NVMe node handles everything without distributed ring overhead",
+            "correct": true,
+            "feedback": "Correct: distributed rings, compaction, and Store Gateways only pay off once a single node hits RAM/disk or HA limits."
+          },
+          {
+            "id": "b",
+            "text": "Only below 100 samples/sec",
+            "correct": false,
+            "feedback": "A single Prometheus instance easily handles 100k\u2013200k samples/sec on modern hardware."
+          },
+          {
+            "id": "c",
+            "text": "Never; distributed S3-backed TSDBs are always simpler to operate",
+            "correct": false,
+            "feedback": "Distributed TSDBs introduce ring membership, compaction, and quorum operational overhead."
+          }
+        ]
+      },
+      "sectionDiagram": {
+        "title": "E & D \u2014 Cardinality Bombs, Clock Skew, Alerting Isolation & When Not to Build This",
+        "imageUrl": "/diagrams/design-distributed-time-series-metrics/sections/05-failure-modes-and-operational-economics/medium.png",
+        "kind": "architecture-graph",
+        "graphNodes": [
+          {
+            "id": "ingress",
+            "label": "Ingress",
+            "col": 0,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "core",
+            "label": "Core Engine",
+            "col": 1,
+            "row": 0,
+            "tone": "tint"
+          }
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "question": "Why does a TSDB buffer 2 hours of Gorilla XOR chunks in Ingester RAM + NVMe WAL instead of writing 10-second batches straight to S3?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Flushing 2-hour blocks cuts S3 PUT requests by >700x and builds one compact Roaring Bitmap index per block",
+            "correct": true,
+            "feedback": "Correct: batching 2 hours of compressed chunks avoids S3 PUT storms and tiny-file read amplification."
+          },
+          {
+            "id": "b",
+            "text": "S3 rejects objects smaller than 100 MB",
+            "correct": false,
+            "feedback": "S3 accepts small objects, but millions of tiny PUTs/GETs destroy cost and query latency."
+          },
+          {
+            "id": "c",
+            "text": "Gorilla XOR cannot compress data unless 2 hours have elapsed",
+            "correct": false,
+            "feedback": "Gorilla XOR compresses sample-by-sample in real time."
+          }
+        ]
+      },
+      {
+        "question": "How does shuffle sharding protect a 24-node Ingester fleet from a tenant experiencing a cardinality bomb?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Each tenant hashes onto a deterministic subset of nodes (e.g., 6 of 24), bounding blast radius to 25% of the fleet",
+            "correct": true,
+            "feedback": "Correct: shuffle sharding prevents any single noisy tenant from touching every Ingester."
+          },
+          {
+            "id": "b",
+            "text": "It automatically deletes the tenant's S3 bucket",
+            "correct": false,
+            "feedback": "Shuffle sharding isolates ring placement rather than deleting historical data."
+          },
+          {
+            "id": "c",
+            "text": "It disables RF=3 replication for all tenants",
+            "correct": false,
+            "feedback": "RF=3 is preserved within the tenant's assigned shard subset."
+          }
+        ]
+      },
+      {
+        "question": "Why do Store Gateways memory-map only `index-header` files on local NVMe instead of caching entire 30-day S3 blocks?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Symbol tables and posting offsets are tiny compared to raw chunks, allowing fast label lookup followed by coalesced S3 Range GETs",
+            "correct": true,
+            "feedback": "Correct: keeping only the compact index-header on NVMe lets Gateways serve multi-terabyte S3 history cheaply."
+          },
+          {
+            "id": "b",
+            "text": "Gorilla XOR chunks cannot be stored on NVMe SSDs",
+            "correct": false,
+            "feedback": "Chunks are standard binary files; they stay in S3 simply for cost efficiency."
+          },
+          {
+            "id": "c",
+            "text": "PromQL queries never read sample values",
+            "correct": false,
+            "feedback": "PromQL reads sample values via targeted S3 Range GETs once postings identify the matching series."
+          }
+        ]
+      },
+      {
+        "question": "What happens to a 30-day PromQL `rate()` query when the Query Frontend splits it into 24-hour UTC buckets?",
+        "options": [
+          {
+            "id": "a",
+            "text": "29 historical UTC days hit immutable Redis cache keys while only Today fans out to live Ingesters and Store Gateways",
+            "correct": true,
+            "feedback": "Correct: aligning splits to UTC midnight maximizes Redis cache reuse across dashboard refreshes."
+          },
+          {
+            "id": "b",
+            "text": "The query drops the first 5 minutes of every day",
+            "correct": false,
+            "feedback": "The planner extends each bucket by the 5-minute lookback delta so `rate()` remains exact across midnight."
+          },
+          {
+            "id": "c",
+            "text": "All 30 days are re-ingested into the NVMe WAL",
+            "correct": false,
+            "feedback": "Historical blocks are read-only and never re-entered into the WAL."
+          }
+        ]
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "**Core Idea:** Never write millions of metrics straight to S3 or a SQL database. Route samples via consistent hashing to Ingesters that compress 2 hours of data in memory, back it with an NVMe WAL, and flush big blocks to S3.\n\n**How It Works:** Distributors split traffic evenly, Ingesters shrink 16-byte samples to ~1.37 bytes with Gorilla XOR, and the Query Frontend splits 30-day charts into 24-hour Redis-cached slices.\n\n**Key Lesson:** Batching 2 hours in RAM + WAL solves write amplification, while day-splitting makes 30-day dashboards fast.",
+      "spark": {
+        "summary": "Buffer 2M samples/sec in 2-hour compressed Ingester memory blocks with WAL durability before flushing to S3.",
+        "keyTakeaway": "When building a high-volume metrics system, compress 2 hours of samples in Ingester memory backed by a WAL so S3 only receives large, cheap blocks."
+      }
+    },
+    "intermediate": {
+      "byteSummary": "**Core Idea:** Decouple stateless Distributors (RF=3 consistent hash ring) from stateful Ingesters (NVMe WAL + 2h Gorilla XOR Head Block + Roaring Bitmap postings) and immutable S3 block storage.\n\n**How It Works:** Ingesters flush 2h blocks to S3; Compactors deduplicate RF=3 copies into 24h blocks; Store Gateways mmap `index-header` and issue S3 Range GETs; Query Frontend splits 30d PromQL into UTC day buckets.\n\n**Key Lesson:** Per-tenant cardinality caps (`100k` series) and UTC-aligned Redis caching protect both write and read p99.",
+      "spark": {
+        "summary": "Combine RF=3 hash-ring routing, 2h Gorilla XOR Head Blocks, S3 compaction, and UTC day-splitting in Redis.",
+        "keyTakeaway": "When scaling PromQL to 2M samples/sec, pair RF=3 Ingester Head Blocks with vertical S3 compaction and UTC-aligned query splitting so reads and writes stay bounded."
+      }
+    },
+    "advanced": {
+      "byteSummary": "**Core Idea:** Sustain 2M samples/sec (2.76 TB/day raw \u2192 236 GB/day Gorilla XOR) with 48 GB cluster Head RAM across 24 shuffle-sharded Ingesters (6/24 nodes per tenant), NVMe WAL group-commit, and zone-aware W=2/R=2 quorums.\n\n**How It Works:** Out-of-order samples (15m window) route to OOO Head chunks; Compactors vertically deduplicate RF=3 replicas (-66% S3) and horizontally merge 24h/7d rollups; Query Frontend isolates alert Rulers and enforces 50M-sample query caps.\n\n**Key Lesson:** Blast-radius isolation (shuffle sharding + cardinality caps + dedicated alert pools) matters more than raw throughput.",
+      "spark": {
+        "summary": "Enforce shuffle-sharded RF=3 quorums, 15m OOO Head chunks, `index-header` mmap Store Gateways, and isolated Ruler query pools.",
+        "keyTakeaway": "When operating multi-tenant PromQL at 2M samples/sec, combine shuffle sharding, 100k cardinality caps, and isolated Ruler pools so one noisy tenant never degrades cluster-wide alerting."
+      }
+    }
+  },
+  "simulation": {
+    "title": "Distributed TSDB Ingest & 30-Day Query Path",
+    "steps": [
+      {
+        "label": "1. Hash Ring Route",
+        "detail": "Distributor hashes (tenant_id, labels) to 3 AZ-distinct Ingesters (W=2) and checks 100k series cap."
+      },
+      {
+        "label": "2. WAL + Gorilla XOR",
+        "detail": "Ingester group-commits NVMe WAL and encodes sample into 1.37B Gorilla XOR 2h Head chunk."
+      },
+      {
+        "label": "3. S3 Flush & Compact",
+        "detail": "Every 2h, Head flushes to S3; Compactor deduplicates RF=3 copies into 24h blocks (-66% storage)."
+      },
+      {
+        "label": "4. PromQL Day-Split",
+        "detail": "Query Frontend serves 29 UTC days from Redis and fans out Today to Store Gateways + Ingesters."
+      }
+    ],
+    "nodes": [
+      {
+        "id": "client",
+        "label": "Client"
+      },
+      {
+        "id": "engine",
+        "label": "Core Engine"
+      }
+    ],
+    "edges": [
+      {
+        "from": "client",
+        "to": "engine",
+        "label": "Request"
+      }
+    ]
+  }
+}

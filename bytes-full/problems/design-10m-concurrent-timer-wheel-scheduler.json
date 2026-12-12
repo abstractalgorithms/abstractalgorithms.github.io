@@ -1,0 +1,653 @@
+{
+  "id": "design-10m-concurrent-timer-wheel-scheduler",
+  "problemId": "design-10m-concurrent-timer-wheel-scheduler",
+  "slug": "design-10m-concurrent-timer-wheel-scheduler",
+  "title": "Design a 10M+ Concurrent Timer Scheduler with Hierarchical Timing Wheels",
+  "pedagogicalFramework": "CLASSE",
+  "problemType": "concurrency",
+  "spark": {
+    "summary": "Design a 10M-timer scheduler using per-core sharded Hierarchical Timing Wheels, intrusive O(1) TimerNodes, MPSC command queues, and 64-bit monotonic ticks.",
+    "keyTakeaway": "When building a 10M+ concurrent timer scheduler, pair per-core Hierarchical Timing Wheels with intrusive doubly-linked nodes and MPSC ingress to achieve lock-free O(1) ops.",
+    "byteSummary": "Per-core 64-slot wheels (& 63 bitmask) + intrusive TimerNode (~800 MB for 10M) + MPSC queue + 64-bit monotonic clock + worker offload."
+  },
+  "prerequisites": [
+    {
+      "title": "Hierarchical Timing Wheels",
+      "summary": "Foundational understanding of Hierarchical Timing Wheels."
+    },
+    {
+      "title": "Intrusive Linked Lists",
+      "summary": "Foundational understanding of Intrusive Linked Lists."
+    },
+    {
+      "title": "Lock-Free MPSC Queues",
+      "summary": "Foundational understanding of Lock-Free MPSC Queues."
+    }
+  ],
+  "learningJourney": [
+    {
+      "id": "01-requirements-and-heap-failure",
+      "eyebrow": "Problem & Scale Wall",
+      "title": "10M Active Timers, 500k Ops/Sec & Why PriorityQueue Melts",
+      "level": "beginner",
+      "purpose": "Define concurrency bounds, memory footprint, and min-heap lock contention.",
+      "explanation": {
+        "foundation": "A high-throughput RPC gateway or broker must track:\n- **10,000,000** concurrent active timers.\n- **500,000** schedule/cancel ops per second.\n- **1 ms** tick resolution with <5 ms expiration jitter.",
+        "core": "A synchronized binary min-heap collapses under this load:\n- **12M+ Heap Shifts/Sec:** 24 comparisons per op under a single lock.\n- **O(N) Cancel Trap:** Canceling a completed RPC before timeout scans millions of elements.",
+        "deepDive": "Even with an auxiliary `HashMap<TaskId, HeapIndex>`, the global heap lock serializes all cores and thrashes L3 cache lines."
+      },
+      "markdownContent": "### Problem & Min-Heap Failure Walkthrough\n\nOn the left side of the diagram, 10M timers in a binary min-heap form a 24-level tree. Every insert or cancel acquires a global mutex and chases pointers across fragmented RAM, saturating CPU cores on lock contention and L3 cache misses.\n\n```java\n// Anti-pattern: global lock + O(log N) sift + O(N) remove\nPriorityQueue<TimerTask> heap = new PriorityQueue<>(Comparator.comparingLong(t -> t.deadlineMs));\nsynchronized (heap) { heap.add(task); }\n```",
+      "sections": [
+        {
+          "id": "problem-and-scale-wall",
+          "title": "Problem & Scale Wall",
+          "subsections": [
+            {
+              "id": "10m-active-timers,-500k-ops/sec-and-why-",
+              "title": "10M Active Timers, 500k Ops/Sec & Why PriorityQueu",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Problem & Min-Heap Failure Walkthrough\n\nOn the left side of the diagram, 10M timers in a binary min-heap form a 24-level tree. Every insert or cancel acquires a global mutex and chases pointers across fragmented RAM, saturating CPU cores on lock contention and L3 cache misses.\n\n```java\n// Anti-pattern: global lock + O(log N) sift + O(N) remove\nPriorityQueue<TimerTask> heap = new PriorityQueue<>(Comparator.comparingLong(t -> t.deadlineMs));\nsynchronized (heap) { heap.add(task); }\n```"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "title": "10M Timer Benchmark: Min-Heap vs. Sharded Wheel",
+        "before": {
+          "label": "Min-Heap + Global Lock",
+          "metrics": [
+            "40+ ms lock stalls",
+            "12M+ heap shifts/sec"
+          ]
+        },
+        "after": {
+          "label": "Sharded Timing Wheel",
+          "metrics": [
+            "<1% CPU overhead",
+            "O(1) insert & cancel"
+          ]
+        },
+        "imageUrl": "/diagrams/design-10m-concurrent-timer-wheel-scheduler/sections/01-requirements-and-heap-failure/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "Why does adding a HashMap index to a binary min-heap still fail at 500k ops/sec across 32 cores?",
+        "naiveSolution": "Because HashMap only stores strings.",
+        "whyItFails": "HashMap works with any key, but the underlying heap array still requires O(log N) swaps under a global lock.",
+        "alternatives": [
+          "Global heap lock contention + O(log N) cache misses",
+          "HashMap string limit",
+          "JVM GC pause"
+        ],
+        "decision": "Replace the global min-heap with per-core sharded Hierarchical Timing Wheels.",
+        "tradeoffs": "Trades strict cross-core global ordering for lock-free O(1) per-core throughput."
+      },
+      "decisionExercise": {
+        "question": "At 10M timers, roughly how deep is a binary min-heap?",
+        "options": [
+          {
+            "id": "a",
+            "text": "~24 levels (log2(10^7) \u2248 23.25)",
+            "correct": true,
+            "feedback": "Correct: 2^23 \u2248 8.38M and 2^24 \u2248 16.7M."
+          },
+          {
+            "id": "b",
+            "text": "3 levels",
+            "correct": false,
+            "feedback": "2^3 = 8, far smaller than 10M."
+          },
+          {
+            "id": "c",
+            "text": "1,000 levels",
+            "correct": false,
+            "feedback": "A balanced binary heap is logarithmic, not linear."
+          }
+        ]
+      }
+    },
+    {
+      "id": "02-intrusive-node-and-class-design",
+      "eyebrow": "Class & Memory Design",
+      "title": "Intrusive TimerNode, WheelLevel & O(1) Cancel State Machine",
+      "level": "intermediate",
+      "purpose": "Design cache-friendly classes with zero per-insert node wrapper allocations.",
+      "explanation": {
+        "foundation": "Allocating a `LinkedList.Node` wrapper on every insert triggers massive GC pressure:\n- **Intrusive Node:** `prev`, `next`, `bucket`, and `state` live directly inside `TimerHandle`.\n- **Zero Extra Allocations:** Unlinking takes 2 pointer writes.",
+        "core": "Three states govern thread-safe cancellation:\n- **`ACTIVE` -> `CANCELLED`:** Atomic CAS or owner-thread unlink.\n- **`ACTIVE` -> `EXPIRED`:** Fired by wheel tick; late cancel returns `false` cleanly.",
+        "deepDive": "Power-of-two `wheelSize = 64` replaces expensive integer modulo (`% 64`) with a single bitwise AND (`& 63`)."
+      },
+      "markdownContent": "### Intrusive Class Design Walkthrough\n\nAs shown on the right side of the diagram, embedding `prev` and `next` directly in `TimerNode` lets any slot unlink a canceled timer by memory address in `O(1)` without scanning the bucket list or allocating wrapper objects.\n\n```java\npublic final class TimerNode {\n    final long deadlineMs;\n    final Runnable task;\n    TimerNode prev, next;\n    TimerSlot ownerSlot;\n    volatile int state = 0; // 0=ACTIVE, 1=CANCELLED, 2=EXPIRED\n\n    public void unlink() {\n        if (ownerSlot == null) return;\n        if (prev != null) prev.next = next;\n        if (next != null) next.prev = prev;\n        if (ownerSlot.head == this) ownerSlot.head = next;\n        if (ownerSlot.tail == this) ownerSlot.tail = prev;\n        prev = next = null;\n        ownerSlot = null;\n    }\n}\n```",
+      "sections": [
+        {
+          "id": "class-and-memory-design",
+          "title": "Class & Memory Design",
+          "subsections": [
+            {
+              "id": "intrusive-timernode,-wheellevel-and-o(1)",
+              "title": "Intrusive TimerNode, WheelLevel & O(1) Cancel Stat",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Intrusive Class Design Walkthrough\n\nAs shown on the right side of the diagram, embedding `prev` and `next` directly in `TimerNode` lets any slot unlink a canceled timer by memory address in `O(1)` without scanning the bucket list or allocating wrapper objects.\n\n```java\npublic final class TimerNode {\n    final long deadlineMs;\n    final Runnable task;\n    TimerNode prev, next;\n    TimerSlot ownerSlot;\n    volatile int state = 0; // 0=ACTIVE, 1=CANCELLED, 2=EXPIRED\n\n    public void unlink() {\n        if (ownerSlot == null) return;\n        if (prev != null) prev.next = next;\n        if (next != null) next.prev = prev;\n        if (ownerSlot.head == this) ownerSlot.head = next;\n        if (ownerSlot.tail == this) ownerSlot.tail = prev;\n        prev = next = null;\n        ownerSlot = null;\n    }\n}\n```"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "title": "TimerNode Lifecycle State Machine",
+        "nodes": [
+          {
+            "id": "act",
+            "label": "ACTIVE (in slot)"
+          },
+          {
+            "id": "can",
+            "label": "CANCELLED (O(1) unlink)"
+          },
+          {
+            "id": "exp",
+            "label": "EXPIRED (executed)"
+          }
+        ],
+        "edges": [
+          {
+            "from": "act",
+            "to": "can",
+            "label": "cancel()"
+          },
+          {
+            "from": "act",
+            "to": "exp",
+            "label": "tick()"
+          }
+        ],
+        "imageUrl": "/diagrams/design-10m-concurrent-timer-wheel-scheduler/sections/02-intrusive-node-and-class-design/medium.png",
+        "states": [
+          {
+            "id": "init",
+            "label": "Init",
+            "tone": "blue"
+          },
+          {
+            "id": "ready",
+            "label": "Ready",
+            "tone": "green"
+          }
+        ]
+      },
+      "decisionFramework": {
+        "problem": "Why should TimerNode embed prev/next pointers directly instead of using java.util.LinkedList?",
+        "naiveSolution": "Because java.util.LinkedList does not support remove().",
+        "whyItFails": "LinkedList supports remove(Object), but it scans in O(N) and allocates a separate Node wrapper on every add.",
+        "alternatives": [
+          "Intrusive doubly-linked list on TimerNode (O(1) unlink, zero wrapper GC)",
+          "java.util.LinkedList",
+          "ArrayList"
+        ],
+        "decision": "Use an intrusive doubly-linked list inside TimerNode so cancellation unlinks in O(1) with zero wrapper allocation.",
+        "tradeoffs": "Requires careful nulling of prev/next on unlink, but eliminates millions of GC objects/sec."
+      },
+      "decisionExercise": {
+        "question": "Why do production timing wheels set wheelSize to a power of two like 64?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Slot indexing becomes a single-cycle bitwise AND (& 63) instead of integer division",
+            "correct": true,
+            "feedback": "Correct: bitmasking avoids division latency on the hot path."
+          },
+          {
+            "id": "b",
+            "text": "CPU caches only hold 64 bytes",
+            "correct": false,
+            "feedback": "Cache lines are 64 bytes, but wheelSize=64 is chosen for bitmasking."
+          },
+          {
+            "id": "c",
+            "text": "Timers only expire in multiples of 64 ms",
+            "correct": false,
+            "feedback": "Tick resolution is still 1 ms; 64 is the number of slots per wheel."
+          }
+        ]
+      }
+    },
+    {
+      "id": "03-cascading-overflow-and-delayqueue",
+      "eyebrow": "Cascading Engine",
+      "title": "Multi-Level Cascading & Bounded DelayQueue Advancement",
+      "level": "intermediate",
+      "purpose": "Implement hierarchical overflow wheels and eliminate idle tick wakeups.",
+      "explanation": {
+        "foundation": "When a deadline exceeds `currentMs + tickMs * 64`:\n- **Lazy Overflow:** Allocate `Wheel 1` (64\u00d764 ms = 4.096 s), `Wheel 2` (4.37 min), etc.\n- **Bucket Flush:** On clock advance, flush expired bucket and re-insert into finer wheels.",
+        "core": "An `O(W)` `DelayQueue` holds only non-empty buckets:\n- **Zero Empty Ticks:** Clock thread blocks cleanly until next non-empty bucket.\n- **Amortized O(1):** Each timer cascades at most `L` times total.",
+        "deepDive": "Watch out for clock skew: always use `System.nanoTime()` (monotonic clock) rather than `System.currentTimeMillis()` (wall clock) so NTP backward jumps never freeze timers."
+      },
+      "markdownContent": "### Cascading & Clock Walkthough\n\nWhen Wheel 1 ticks past a 64 ms boundary, its bucket is flushed and each timer's remaining delta is re-inserted into Wheel 0's 1 ms slots. Using `System.nanoTime()` guarantees monotonic progression immune to NTP wall-clock adjustments.\n\n```python\nimport time\n\ndef monotonic_ms() -> int:\n    return time.monotonic_ns() // 1_000_000\n```\n\n### Full Python Hierarchical Timing Wheel Implementation\n\n```python\nclass TimingWheel:\n    def __init__(self, tick_ms: int, wheel_size: int, start_ms: int) -> None:\n        self.tick_ms = tick_ms\n        self.wheel_size = wheel_size\n        self.interval = tick_ms * wheel_size\n        self.current_ms = start_ms - (start_ms % tick_ms)\n        self.buckets: list[list[tuple[int, str]]] = [[] for _ in range(wheel_size)]\n        self.overflow: TimingWheel | None = None\n\n    def add(self, expiration_ms: int, task_id: str) -> bool:\n        if expiration_ms < self.current_ms + self.tick_ms:\n            return False  # Due immediately\n        if expiration_ms < self.current_ms + self.interval:\n            slot = (expiration_ms // self.tick_ms) % self.wheel_size\n            self.buckets[slot].append((expiration_ms, task_id))\n            return True\n        if self.overflow is None:\n            self.overflow = TimingWheel(self.interval, self.wheel_size, self.current_ms)\n        return self.overflow.add(expiration_ms, task_id)\n\n    def advance_clock(self, now_ms: int) -> list[str]:\n        due: list[str] = []\n        while self.current_ms + self.tick_ms <= now_ms:\n            self.current_ms += self.tick_ms\n            slot = (self.current_ms // self.tick_ms) % self.wheel_size\n            bucket = self.buckets[slot]\n            self.buckets[slot] = []\n            for exp_ms, tid in bucket:\n                if exp_ms <= self.current_ms:\n                    due.append(tid)\n                else:\n                    self.add(exp_ms, tid)\n            if self.overflow is not None and self.current_ms % self.interval == 0:\n                for tid in self.overflow.advance_clock(self.current_ms):\n                    due.append(tid)\n        return due\n```\n\n### Diagram Walkthrough in Words \u2014 Multi-Level Cascading & Bounded DelayQueue Advancement\n\nThe accompanying section whiteboard diagram for **Design a 10M+ Concurrent Timer Scheduler with Hierarchical Timing Wheels** traces the execution boundary for **Multi-Level Cascading & Bounded DelayQueue Advancement**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew.",
+      "sections": [
+        {
+          "id": "cascading-engine",
+          "title": "Cascading Engine",
+          "subsections": [
+            {
+              "id": "multi-level-cascading-and-bounded-delayq",
+              "title": "Multi-Level Cascading & Bounded DelayQueue Advance",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Cascading & Clock Walkthough\n\nWhen Wheel 1 ticks past a 64 ms boundary, its bucket is flushed and each timer's remaining delta is re-inserted into Wheel 0's 1 ms slots. Using `System.nanoTime()` guarantees monotonic progression immune to NTP wall-clock adjustments.\n\n```python\nimport time\n\ndef monotonic_ms() -> int:\n    return time.monotonic_ns() // 1_000_000\n```\n\n### Full Python Hierarchical Timing Wheel Implementation\n\n```python\nclass TimingWheel:\n    def __init__(self, tick_ms: int, wheel_size: int, start_ms: int) -> None:\n        self.tick_ms = tick_ms\n        self.wheel_size = wheel_size\n        self.interval = tick_ms * wheel_size\n        self.current_ms = start_ms - (start_ms % tick_ms)\n        self.buckets: list[list[tuple[int, str]]] = [[] for _ in range(wheel_size)]\n        self.overflow: TimingWheel | None = None\n\n    def add(self, expiration_ms: int, task_id: str) -> bool:\n        if expiration_ms < self.current_ms + self.tick_ms:\n            return False  # Due immediately\n        if expiration_ms < self.current_ms + self.interval:\n            slot = (expiration_ms // self.tick_ms) % self.wheel_size\n            self.buckets[slot].append((expiration_ms, task_id))\n            return True\n        if self.overflow is None:\n            self.overflow = TimingWheel(self.interval, self.wheel_size, self.current_ms)\n        return self.overflow.add(expiration_ms, task_id)\n\n    def advance_clock(self, now_ms: int) -> list[str]:\n        due: list[str] = []\n        while self.current_ms + self.tick_ms <= now_ms:\n            self.current_ms += self.tick_ms\n            slot = (self.current_ms // self.tick_ms) % self.wheel_size\n            bucket = self.buckets[slot]\n            self.buckets[slot] = []\n            for exp_ms, tid in bucket:\n                if exp_ms <= self.current_ms:\n                    due.append(tid)\n                else:\n                    self.add(exp_ms, tid)\n            if self.overflow is not None and self.current_ms % self.interval == 0:\n                for tid in self.overflow.advance_clock(self.current_ms):\n                    due.append(tid)\n        return due\n```\n\n### Diagram Walkthrough in Words \u2014 Multi-Level Cascading & Bounded DelayQueue Advancement\n\nThe accompanying section whiteboard diagram for **Design a 10M+ Concurrent Timer Scheduler with Hierarchical Timing Wheels** traces the execution boundary for **Multi-Level Cascading & Bounded DelayQueue Advancement**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "ring",
+        "title": "Cascading Overflow Wheel Demotion",
+        "nodes": [
+          {
+            "id": "w2",
+            "label": "Wheel 2 (4.096s)"
+          },
+          {
+            "id": "w1",
+            "label": "Wheel 1 (64ms)"
+          },
+          {
+            "id": "w0",
+            "label": "Wheel 0 (1ms)"
+          }
+        ],
+        "edges": [
+          {
+            "from": "w2",
+            "to": "w1",
+            "label": "Re-insert"
+          },
+          {
+            "from": "w1",
+            "to": "w0",
+            "label": "Re-insert"
+          }
+        ],
+        "imageUrl": "/diagrams/design-10m-concurrent-timer-wheel-scheduler/sections/03-cascading-overflow-and-delayqueue/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "Which clock source must a high-concurrency timer wheel use?",
+        "naiveSolution": "System.currentTimeMillis() wall clock.",
+        "whyItFails": "NTP backward adjustments or leap seconds can jump wall clocks backward, stalling or prematurely firing timers.",
+        "alternatives": [
+          "Monotonic clock (System.nanoTime / time.monotonic_ns)",
+          "Wall clock (currentTimeMillis)",
+          "Database NOW()"
+        ],
+        "decision": "Drive all timer wheel ticks and deadlines exclusively from the OS monotonic clock.",
+        "tradeoffs": "Values are relative to process start rather than Unix epoch, so persistent timers must convert on restart."
+      },
+      "decisionExercise": {
+        "question": "How many wheel slots total are needed for 4 levels of 64-slot wheels?",
+        "options": [
+          {
+            "id": "a",
+            "text": "256 slots total, spanning up to ~4.6 hours at 1 ms resolution",
+            "correct": true,
+            "feedback": "Correct: 64^4 ms \u2248 16.77M ms \u2248 4.66 hours using just 4 \u00d7 64 = 256 slots."
+          },
+          {
+            "id": "b",
+            "text": "16,777,216 slots",
+            "correct": false,
+            "feedback": "That would be a flat 1-level wheel, not a 4-level hierarchy."
+          },
+          {
+            "id": "c",
+            "text": "64 slots",
+            "correct": false,
+            "feedback": "4 levels \u00d7 64 slots = 256 slots."
+          }
+        ]
+      }
+    },
+    {
+      "id": "04-per-core-sharding-and-thread-safety",
+      "eyebrow": "Concurrency Safety",
+      "title": "Per-Core Sharding, MPSC Pending Queues & Poison-Pill Guardrails",
+      "level": "advanced",
+      "purpose": "Scale across 32\u201364 CPU cores with zero lock contention and safe shutdown.",
+      "explanation": {
+        "foundation": "External threads cannot mutate another core's doubly-linked list directly:\n- **MPSC Ring Queue:** Producers push `AddTimer` / `CancelTimer` commands into the owning core's lock-free MPSC queue.\n- **Single-Writer Wheel:** Only the wheel's tick thread mutates slot pointers.",
+        "core": "Protect the tick thread from slow user callbacks:\n- **Never Block Tick Thread:** Dispatch heavy callbacks to a bounded worker pool.\n- **Graceful Shutdown:** `close()` drains pending queues and cancels remaining handles cleanly.",
+        "deepDive": "At 10M timers (~80 bytes/node = 800 MB RAM), per-core sharding across 16 event loops keeps each core's working set cache-friendly and lock-free."
+      },
+      "markdownContent": "### Per-Core Sharding Walkthrough\n\nFollowing Netty's `HashedWheelTimer` and LMAX-style single-writer design, external threads enqueue add/cancel commands into a lock-free MPSC queue drained once per tick by the owning wheel thread. Heavy task execution is offloaded to a worker pool so a slow callback never delays subsequent 1 ms ticks.\n\n### Architectural Trade-Off Table: Timer Data Structures at 10M Scale\n\n| Data Structure | Insert | Cancel | Tick Advance | Multi-Core Lock Contention |\n| :--- | :--- | :--- | :--- | :--- |\n| Binary Min-Heap (`PriorityQueue`) | `O(log N)` (~24 ops) | `O(N)` naive / `O(log N)` | `O(K log N)` | Severe global mutex stall |\n| Concurrent SkipListMap | `O(log N)` | `O(log N)` | `O(K log N)` | CAS contention on head nodes |\n| **Per-Core Hierarchical Wheel** | **`O(1)`** | **`O(1)` intrusive unlink** | **Amortized `O(1)`** | **Zero (single-writer MPSC)** |\n\n### Diagram Walkthrough in Words \u2014 Per-Core Sharding, MPSC Pending Queues & Poison-Pill Guardrails\n\nThe accompanying section whiteboard diagram for **Design a 10M+ Concurrent Timer Scheduler with Hierarchical Timing Wheels** traces the execution boundary for **Per-Core Sharding, MPSC Pending Queues & Poison-Pill Guardrails**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew.",
+      "sections": [
+        {
+          "id": "concurrency-safety",
+          "title": "Concurrency Safety",
+          "subsections": [
+            {
+              "id": "per-core-sharding,-mpsc-pending-queues-a",
+              "title": "Per-Core Sharding, MPSC Pending Queues & Poison-Pi",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Per-Core Sharding Walkthrough\n\nFollowing Netty's `HashedWheelTimer` and LMAX-style single-writer design, external threads enqueue add/cancel commands into a lock-free MPSC queue drained once per tick by the owning wheel thread. Heavy task execution is offloaded to a worker pool so a slow callback never delays subsequent 1 ms ticks.\n\n### Architectural Trade-Off Table: Timer Data Structures at 10M Scale\n\n| Data Structure | Insert | Cancel | Tick Advance | Multi-Core Lock Contention |\n| :--- | :--- | :--- | :--- | :--- |\n| Binary Min-Heap (`PriorityQueue`) | `O(log N)` (~24 ops) | `O(N)` naive / `O(log N)` | `O(K log N)` | Severe global mutex stall |\n| Concurrent SkipListMap | `O(log N)` | `O(log N)` | `O(K log N)` | CAS contention on head nodes |\n| **Per-Core Hierarchical Wheel** | **`O(1)`** | **`O(1)` intrusive unlink** | **Amortized `O(1)`** | **Zero (single-writer MPSC)** |\n\n### Diagram Walkthrough in Words \u2014 Per-Core Sharding, MPSC Pending Queues & Poison-Pill Guardrails\n\nThe accompanying section whiteboard diagram for **Design a 10M+ Concurrent Timer Scheduler with Hierarchical Timing Wheels** traces the execution boundary for **Per-Core Sharding, MPSC Pending Queues & Poison-Pill Guardrails**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "title": "Single-Writer Per-Core Wheel + MPSC Ingress",
+        "nodes": [
+          {
+            "id": "prod",
+            "label": "Caller Threads",
+            "col": 0,
+            "row": 0,
+            "tone": "blue"
+          },
+          {
+            "id": "mpsc",
+            "label": "MPSC Command Queue",
+            "col": 1,
+            "row": 0,
+            "tone": "amber"
+          },
+          {
+            "id": "whl",
+            "label": "Owner Wheel Thread",
+            "col": 2,
+            "row": 0,
+            "tone": "green"
+          }
+        ],
+        "edges": [
+          {
+            "from": "prod",
+            "to": "mpsc",
+            "label": "Lock-free Push"
+          },
+          {
+            "from": "mpsc",
+            "to": "whl",
+            "label": "Batch Drain"
+          }
+        ],
+        "imageUrl": "/diagrams/design-10m-concurrent-timer-wheel-scheduler/sections/04-per-core-sharding-and-thread-safety/medium.png",
+        "graphNodes": [
+          {
+            "id": "prod",
+            "label": "Caller Threads",
+            "col": 0,
+            "row": 0,
+            "tone": "blue"
+          },
+          {
+            "id": "mpsc",
+            "label": "MPSC Command Queue",
+            "col": 1,
+            "row": 0,
+            "tone": "amber"
+          },
+          {
+            "id": "whl",
+            "label": "Owner Wheel Thread",
+            "col": 2,
+            "row": 0,
+            "tone": "green"
+          }
+        ]
+      },
+      "decisionFramework": {
+        "problem": "What happens if a user's timer callback executes a 500 ms blocking database call directly on the wheel tick thread?",
+        "naiveSolution": "Only that single timer is delayed.",
+        "whyItFails": "Blocking the tick thread freezes the entire wheel, delaying all 10M other timers by 500 ms.",
+        "alternatives": [
+          "Offload callbacks to a bounded executor pool",
+          "Run blocking I/O on the tick thread",
+          "Spawn 1 OS thread per timer"
+        ],
+        "decision": "Keep the wheel tick thread strictly non-blocking and offload slow callbacks to a bounded worker pool.",
+        "tradeoffs": "Adds one thread-handoff (~5 \u00b5s) for heavy tasks, while guaranteeing 1 ms tick accuracy for all other timers."
+      },
+      "decisionExercise": {
+        "question": "Why does a single-writer MPSC command queue outperform per-bucket synchronized locks?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Only one thread ever touches the wheel's linked-list pointers, eliminating mutexes and false sharing",
+            "correct": true,
+            "feedback": "Correct: batch-draining an MPSC queue keeps slot mutations completely lock-free."
+          },
+          {
+            "id": "b",
+            "text": "MPSC queues compress pointers to 1 bit",
+            "correct": false,
+            "feedback": "MPSC queues avoid locks via atomic head/tail indices."
+          },
+          {
+            "id": "c",
+            "text": "Java forbids synchronized on arrays",
+            "correct": false,
+            "feedback": "Java allows synchronized, but lock contention kills multi-core throughput."
+          }
+        ]
+      }
+    },
+    {
+      "id": "05-capacity-math-and-verification",
+      "eyebrow": "Verification & Bounds",
+      "title": "800 MB Memory Budget, Integer Overflow Bounds & Test Plan",
+      "level": "advanced",
+      "purpose": "Verify memory limits, 64-bit tick counters, and deterministic verification.",
+      "explanation": {
+        "foundation": "Memory & bounds audit for 10M timers:\n- **Node Size:** ~80 bytes \u00d7 10M = **800 MB**.\n- **Tick Counter:** Use 64-bit `long` (32-bit `int` ms overflows in 24.8 days!).",
+        "core": "Deterministic unit & stress checks:\n- **Clock Injection:** Inject fake monotonic clock to test 12-day cascades in milliseconds.\n- **OOM Cap:** Enforce `maxPendingTimers` backpressure.",
+        "deepDive": "Production observability: export `wheel_active_timers`, `wheel_tick_lag_ms`, and `wheel_dropped_on_cap` gauges."
+      },
+      "markdownContent": "### Verification & Bounds Walkthrough\n\nUsing a 64-bit `long` tick counter prevents the classic 24.8-day `int` overflow bug. Enforcing a hard `maxPendingTimers` cap protects the JVM/process from OOM during downstream outage storms where millions of retry timers accumulate simultaneously.\n\n### Production Memory & Overflow Checklist\n- **Node Footprint:** Intrusive `TimerNode` (~80 bytes) \u00d7 `10,000,000` active timers = `800 MB` RAM; across 16 CPU cores = `50 MB` per core.\n- **Slot Array Footprint:** 5 levels \u00d7 64 slots = `320` bucket headers (`~10 KB` total\u2014fits completely inside L1/L2 CPU cache).\n- **32-bit Wraparound Guard:** Never store millisecond ticks in signed 32-bit `int` (wraps at `2^31 - 1 ms \u2248 24.85 days`); strictly use 64-bit `long` / `time.monotonic_ns()`.\n\n### Diagram Walkthrough in Words \u2014 800 MB Memory Budget, Integer Overflow Bounds & Test Plan\n\nThe accompanying section whiteboard diagram for **Design a 10M+ Concurrent Timer Scheduler with Hierarchical Timing Wheels** traces the execution boundary for **800 MB Memory Budget, Integer Overflow Bounds & Test Plan**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew.",
+      "sections": [
+        {
+          "id": "verification-and-bounds",
+          "title": "Verification & Bounds",
+          "subsections": [
+            {
+              "id": "800-mb-memory-budget,-integer-overflow-b",
+              "title": "800 MB Memory Budget, Integer Overflow Bounds & Te",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Verification & Bounds Walkthrough\n\nUsing a 64-bit `long` tick counter prevents the classic 24.8-day `int` overflow bug. Enforcing a hard `maxPendingTimers` cap protects the JVM/process from OOM during downstream outage storms where millions of retry timers accumulate simultaneously.\n\n### Production Memory & Overflow Checklist\n- **Node Footprint:** Intrusive `TimerNode` (~80 bytes) \u00d7 `10,000,000` active timers = `800 MB` RAM; across 16 CPU cores = `50 MB` per core.\n- **Slot Array Footprint:** 5 levels \u00d7 64 slots = `320` bucket headers (`~10 KB` total\u2014fits completely inside L1/L2 CPU cache).\n- **32-bit Wraparound Guard:** Never store millisecond ticks in signed 32-bit `int` (wraps at `2^31 - 1 ms \u2248 24.85 days`); strictly use 64-bit `long` / `time.monotonic_ns()`.\n\n### Diagram Walkthrough in Words \u2014 800 MB Memory Budget, Integer Overflow Bounds & Test Plan\n\nThe accompanying section whiteboard diagram for **Design a 10M+ Concurrent Timer Scheduler with Hierarchical Timing Wheels** traces the execution boundary for **800 MB Memory Budget, Integer Overflow Bounds & Test Plan**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "title": "Memory & Overflow Hardening",
+        "before": {
+          "label": "Unbounded 32-bit Wheel",
+          "metrics": [
+            "Overflows in 24.8 days",
+            "Unbounded OOM on retry storm"
+          ]
+        },
+        "after": {
+          "label": "Bounded 64-bit Wheel",
+          "metrics": [
+            "292M-year 64-bit range",
+            "800 MB cap + backpressure"
+          ]
+        },
+        "imageUrl": "/diagrams/design-10m-concurrent-timer-wheel-scheduler/sections/05-capacity-math-and-verification/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "Why must timer deadlines and tick counters use 64-bit signed integers instead of 32-bit ints?",
+        "naiveSolution": "Because 32-bit millisecond counters overflow after just 24.8 days of uptime.",
+        "whyItFails": "A 32-bit signed int holds 2.14B ms (~24.85 days), causing silent negative-wrap bugs in long-running servers.",
+        "alternatives": [
+          "64-bit long monotonic milliseconds",
+          "32-bit int milliseconds",
+          "16-bit short ticks"
+        ],
+        "decision": "Use 64-bit long monotonic millisecond counters and enforce a bounded maxPendingTimers cap.",
+        "tradeoffs": "Uses 8 extra bytes per timer node, completely eliminating 24-day uptime wraparound bugs."
+      },
+      "decisionExercise": {
+        "question": "At ~80 bytes per intrusive TimerNode, what is the approximate RAM footprint of 10M concurrent timers?",
+        "options": [
+          {
+            "id": "a",
+            "text": "~800 MB",
+            "correct": true,
+            "feedback": "Correct: 10,000,000 \u00d7 80 bytes = 800,000,000 bytes \u2248 800 MB."
+          },
+          {
+            "id": "b",
+            "text": "80 KB",
+            "correct": false,
+            "feedback": "10M nodes require ~800 MB, not 80 KB."
+          },
+          {
+            "id": "c",
+            "text": "80 GB",
+            "correct": false,
+            "feedback": "10M \u00d7 80 bytes is 800 MB, well within a single modern server."
+          }
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "kc1",
+        "question": "Why does a single-writer MPSC queue per core make timing wheel operations lock-free?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Only the owning wheel thread mutates doubly-linked list pointers, avoiding mutexes",
+            "correct": true,
+            "feedback": "Correct: callers push commands to the MPSC queue and the wheel drains them in batches."
+          },
+          {
+            "id": "b",
+            "text": "MPSC queues disable CPU caches",
+            "correct": false,
+            "feedback": "They improve cache locality by keeping wheel state on one core."
+          },
+          {
+            "id": "c",
+            "text": "It uses a global synchronized PriorityQueue",
+            "correct": false,
+            "feedback": "Global locks destroy multi-core scaling."
+          }
+        ]
+      },
+      {
+        "id": "kc2",
+        "question": "Why must slow callbacks be offloaded from the wheel tick thread?",
+        "options": [
+          {
+            "id": "a",
+            "text": "A blocking callback on the tick thread stalls all other timers on that wheel",
+            "correct": true,
+            "feedback": "Correct: keeping the tick thread non-blocking preserves 1 ms precision."
+          },
+          {
+            "id": "b",
+            "text": "Callbacks cannot access memory on the tick thread",
+            "correct": false,
+            "feedback": "They can, but blocking I/O delays subsequent ticks."
+          },
+          {
+            "id": "c",
+            "text": "Offloading reduces TimerNode size from 80 B to 8 B",
+            "correct": false,
+            "feedback": "Offloading protects tick latency, not struct size."
+          }
+        ]
+      },
+      {
+        "id": "kc3",
+        "question": "What happens if a 32-bit int is used for millisecond uptime ticks?",
+        "options": [
+          {
+            "id": "a",
+            "text": "It overflows after 24.85 days of server uptime",
+            "correct": true,
+            "feedback": "Correct: 2^31 - 1 ms \u2248 24.85 days; always use 64-bit long."
+          },
+          {
+            "id": "b",
+            "text": "It overflows after 100 years",
+            "correct": false,
+            "feedback": "64-bit long lasts 292M years; 32-bit int wraps in 24.85 days."
+          },
+          {
+            "id": "c",
+            "text": "It automatically converts to float64",
+            "correct": false,
+            "feedback": "Integer overflow wraps silently in Java."
+          }
+        ]
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Use a circular clock wheel per CPU core so 10 million timers can be added and canceled in constant time without waiting on locks.",
+      "keyTakeaway": "When building a 10M-timer scheduler, give each CPU core its own circular timing wheel and offload slow tasks to a worker pool.",
+      "byteSummary": "Per-core timing wheels with direct node unlinking handle 10M timers in ~800 MB RAM."
+    },
+    "intermediate": {
+      "summary": "Combine 64-slot Hierarchical Timing Wheels (& 63 bitmask), intrusive TimerNodes, MPSC command queues, 64-bit monotonic clocks, and worker-pool offloading.",
+      "keyTakeaway": "When engineering a concurrent 10M-timer scheduler, use intrusive TimerNodes, MPSC ingress, and worker-pool offloading on per-core timing wheels.",
+      "byteSummary": "O(1) insert/cancel, ~800 MB for 10M nodes, 64-bit monotonic ticks, and zero tick-thread blocking."
+    },
+    "advanced": {
+      "summary": "Architect lock-free per-core wheels with O(W) DelayQueue advancement, LIFO/cap backpressure (`maxPendingTimers`), 64-bit monotonic clocks, and deterministic clock-injected tests.",
+      "keyTakeaway": "When hardening a 10M-timer scheduler for production, enforce maxPendingTimers backpressure, 64-bit monotonic ticks, and non-blocking tick offload.",
+      "byteSummary": "Per-core MPSC + wheel (~800 MB), & 63 bitmask, O(W) DelayQueue, 64-bit monotonic clock, and bounded worker offload."
+    }
+  },
+  "simulation": {
+    "type": "concurrent-timer-wheel",
+    "defaultParams": {
+      "cores": 16,
+      "timers": 10000000,
+      "opsPerSec": 500000
+    },
+    "nodes": [
+      {
+        "id": "client",
+        "label": "Client"
+      },
+      {
+        "id": "engine",
+        "label": "Core Engine"
+      }
+    ],
+    "edges": [
+      {
+        "from": "client",
+        "to": "engine",
+        "label": "Request"
+      }
+    ]
+  },
+  "prompt": "Design a 10M-timer scheduler using per-core sharded Hierarchical Timing Wheels, intrusive O(1) TimerNodes, MPSC command queues, and 64-bit monotonic ticks."
+}

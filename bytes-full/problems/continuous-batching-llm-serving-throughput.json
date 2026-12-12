@@ -1,0 +1,629 @@
+{
+  "id": "continuous-batching-llm-serving-throughput",
+  "problemId": "continuous-batching-llm-serving-throughput",
+  "slug": "continuous-batching-llm-serving-throughput",
+  "title": "Eliminating GPU Bubbles with Continuous Batching in LLM Inference",
+  "pedagogicalFramework": "RESHADED",
+  "problemType": "ai-systems",
+  "spark": {
+    "summary": "Eliminate 75% GPU padding waste in LLM serving by evicting [EOS] sequences after every forward pass, reclaiming 16-token KV pages, and chunking long prefills.",
+    "keyTakeaway": "When serving variable-length LLM requests at scale, use iteration-level continuous batching with paged KV blocks to boost throughput 3.8x\u20134.2x without padding bubbles.",
+    "byteSummary": "Evict [EOS] per step (O(B)), reclaim 16-tok PagedAttention blocks, share Radix prefixes, and bound ITL with 512-tok chunked prefill."
+  },
+  "prerequisites": [
+    {
+      "title": "Iteration-Level Scheduling & KV-Slots",
+      "summary": "Foundational understanding of Iteration-Level Scheduling & KV-Slots."
+    },
+    {
+      "title": "Transformer KV-Cache",
+      "summary": "Foundational understanding of Transformer KV-Cache."
+    },
+    {
+      "title": "GPU Memory Hierarchy",
+      "summary": "Foundational understanding of GPU Memory Hierarchy."
+    }
+  ],
+  "learningJourney": [
+    {
+      "id": "01-static-batch-collapse",
+      "eyebrow": "Bottleneck Diagnosis",
+      "title": "Why Static Batching Collapses from 3,200 to 820 Tokens/Sec",
+      "level": "beginner",
+      "purpose": "Quantify GPU padding waste under skewed output length distributions.",
+      "explanation": {
+        "foundation": "In real LLM traffic, output lengths follow a heavy-tailed distribution:\n- **Median Reply:** 120\u2013150 tokens.\n- **p99 Outlier:** 1,000+ tokens (code generation or essays).",
+        "core": "A static batch of `B=32` waits for the single 1,000-token outlier:\n- **75% Wasted Slots:** 31 shorter slots sit idle executing padding.\n- **Throughput Collapse:** Drops from 3,200 tok/s to <820 tok/s.",
+        "deepDive": "Queueing delay compounds the damage: waiting requests stall behind the slowest sequence in the active batch, inflating p95 TTFT by **4.5x**."
+      },
+      "markdownContent": "### Bottleneck Diagnosis Walkthrough\n\nAs illustrated on the left panel of the diagram, `Req 1` (15 tokens) finishes at Step 15, yet its slot remains locked until `Req 2` reaches `[EOS]` at Step 1000. Meanwhile, `Req 3`, `Req 4`, and `Req 5` sit blocked in the waiting queue.\n\n```java\n// Anti-pattern: static batch holds all slots until max sequence completes\nwhile (anyActive) {\n    anyActive = false;\n    for (Request req : batch) {\n        if (!req.finished) {\n            if (modelStep(req) == EOS_TOKEN) req.finished = true;\n            else anyActive = true;\n        }\n    }\n}\n```",
+      "sections": [
+        {
+          "id": "bottleneck-diagnosis",
+          "title": "Bottleneck Diagnosis",
+          "subsections": [
+            {
+              "id": "why-static-batching-collapses-from-3,200",
+              "title": "Why Static Batching Collapses from 3,200 to 820 To",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Bottleneck Diagnosis Walkthrough\n\nAs illustrated on the left panel of the diagram, `Req 1` (15 tokens) finishes at Step 15, yet its slot remains locked until `Req 2` reaches `[EOS]` at Step 1000. Meanwhile, `Req 3`, `Req 4`, and `Req 5` sit blocked in the waiting queue.\n\n```java\n// Anti-pattern: static batch holds all slots until max sequence completes\nwhile (anyActive) {\n    anyActive = false;\n    for (Request req : batch) {\n        if (!req.finished) {\n            if (modelStep(req) == EOS_TOKEN) req.finished = true;\n            else anyActive = true;\n        }\n    }\n}\n```"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "title": "Throughput Under Heavy-Tailed Output Lengths",
+        "before": {
+          "label": "Static Batch (B=32)",
+          "metrics": [
+            "<820 tokens/sec",
+            "4.5x TTFT queue spike"
+          ]
+        },
+        "after": {
+          "label": "Continuous Batch (B=32)",
+          "metrics": [
+            "3,200+ tokens/sec",
+            "Zero padding bubbles"
+          ]
+        },
+        "imageUrl": "/diagrams/continuous-batching-llm-serving-throughput/sections/01-static-batch-collapse/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "What happens to throughput in a B=32 static batch when 1 request generates 1,000 tokens and 31 requests generate 150 tokens?",
+        "naiveSolution": "The GPU automatically skips the 31 finished slots and speeds up 31x.",
+        "whyItFails": "Static batching pads all 32 rows to the max sequence length, wasting ~75\u201385% of batch slots.",
+        "alternatives": [
+          "Iteration-level continuous batching",
+          "Static batching with timeout",
+          "Batch size 1"
+        ],
+        "decision": "Switch from static request-level batching to iteration-level continuous batching.",
+        "tradeoffs": "Requires ragged attention kernels (PagedAttention), but eliminates tail-length padding waste."
+      },
+      "decisionExercise": {
+        "question": "Why does p95 TTFT spike by 4.5x under static batching?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Queued requests cannot enter the GPU until the slowest 1,000-token request in the current batch finishes",
+            "correct": true,
+            "feedback": "Correct: head-of-line batch blocking delays every queued prompt."
+          },
+          {
+            "id": "b",
+            "text": "Static batching disables CUDA",
+            "correct": false,
+            "feedback": "CUDA still runs, just on mostly padded slots."
+          },
+          {
+            "id": "c",
+            "text": "Prompts are sent over SMTP",
+            "correct": false,
+            "feedback": "Inference uses HTTP/gRPC."
+          }
+        ]
+      }
+    },
+    {
+      "id": "02-iteration-scheduler-design",
+      "eyebrow": "Core Scheduler",
+      "title": "Designing the O(B) Iteration-Level Scheduler & Token Budget",
+      "level": "intermediate",
+      "purpose": "Implement step-by-step eviction, KV-block checks, and queue admission.",
+      "explanation": {
+        "foundation": "The scheduler runs once before every GPU forward pass:\n- **Evict:** Remove any sequence with `emitted_eos == True`.\n- **Admit:** Pop waiting requests while `free_kv_blocks >= need_blocks`.",
+        "core": "Maintain two budgets on every step:\n- **KV Memory Budget:** `free_kv_blocks` (16-token pages).\n- **Compute Budget:** `max_num_batched_tokens` (e.g., 2,048).",
+        "deepDive": "CPU scheduling runs in `O(B)` (~0.08 ms), overlapping asynchronously with the previous GPU kernel launch so host overhead is zero."
+      },
+      "markdownContent": "### Iteration-Level Scheduler Walkthrough\n\nOn the right side of the diagram, finished `[EOS]` sequences immediately release their KV-cache page blocks, allowing `Req 3` and `Req 4` to enter on iterations `t+1` and `t+2`. Below is the production Python scheduler loop.\n\n```python\nclass ContinuousBatchScheduler:\n    def __init__(self, max_batch_tokens: int, free_kv_blocks: int) -> None:\n        self.max_batch_tokens = max_batch_tokens\n        self.free_kv_blocks = free_kv_blocks\n        self.running: list[dict] = []\n        self.waiting: list[dict] = []\n\n    def step(self) -> int:\n        still_running = []\n        for seq in self.running:\n            if seq[\"emitted_eos\"] or seq[\"tokens\"] >= seq[\"max_tokens\"]:\n                self.free_kv_blocks += seq[\"kv_blocks\"]\n            else:\n                still_running.append(seq)\n        self.running = still_running\n        token_budget = self.max_batch_tokens - len(self.running)\n        while self.waiting and self.free_kv_blocks >= self.waiting[0][\"need_blocks\"]:\n            if self.waiting[0][\"prompt_tokens\"] > token_budget:\n                break\n            nxt = self.waiting.pop(0)\n            self.free_kv_blocks -= nxt[\"need_blocks\"]\n            token_budget -= nxt[\"prompt_tokens\"]\n            self.running.append(nxt)\n        return len(self.running)\n```",
+      "sections": [
+        {
+          "id": "core-scheduler",
+          "title": "Core Scheduler",
+          "subsections": [
+            {
+              "id": "designing-the-o(b)-iteration-level-sched",
+              "title": "Designing the O(B) Iteration-Level Scheduler & Tok",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Iteration-Level Scheduler Walkthrough\n\nOn the right side of the diagram, finished `[EOS]` sequences immediately release their KV-cache page blocks, allowing `Req 3` and `Req 4` to enter on iterations `t+1` and `t+2`. Below is the production Python scheduler loop.\n\n```python\nclass ContinuousBatchScheduler:\n    def __init__(self, max_batch_tokens: int, free_kv_blocks: int) -> None:\n        self.max_batch_tokens = max_batch_tokens\n        self.free_kv_blocks = free_kv_blocks\n        self.running: list[dict] = []\n        self.waiting: list[dict] = []\n\n    def step(self) -> int:\n        still_running = []\n        for seq in self.running:\n            if seq[\"emitted_eos\"] or seq[\"tokens\"] >= seq[\"max_tokens\"]:\n                self.free_kv_blocks += seq[\"kv_blocks\"]\n            else:\n                still_running.append(seq)\n        self.running = still_running\n        token_budget = self.max_batch_tokens - len(self.running)\n        while self.waiting and self.free_kv_blocks >= self.waiting[0][\"need_blocks\"]:\n            if self.waiting[0][\"prompt_tokens\"] > token_budget:\n                break\n            nxt = self.waiting.pop(0)\n            self.free_kv_blocks -= nxt[\"need_blocks\"]\n            token_budget -= nxt[\"prompt_tokens\"]\n            self.running.append(nxt)\n        return len(self.running)\n```"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "pipeline",
+        "title": "O(B) Scheduler Step Pipeline",
+        "stages": [
+          {
+            "id": "e",
+            "label": "Evict [EOS]"
+          },
+          {
+            "id": "r",
+            "label": "Reclaim KV Pages"
+          },
+          {
+            "id": "a",
+            "label": "Admit <= Budget"
+          }
+        ],
+        "imageUrl": "/diagrams/continuous-batching-llm-serving-throughput/sections/02-iteration-scheduler-design/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "Which two resource budgets must the scheduler check before admitting a queued request?",
+        "naiveSolution": "Only CPU core count.",
+        "whyItFails": "CPU cores are rarely the bottleneck; admitting a request without checking GPU KV pages causes OOM.",
+        "alternatives": [
+          "Free KV-cache page blocks AND max_num_batched_tokens",
+          "Only CPU cores",
+          "Only network bandwidth"
+        ],
+        "decision": "Check both free_kv_blocks and remaining max_num_batched_tokens before admitting each queued request.",
+        "tradeoffs": "Prevents both GPU OOM crashes and compute-bound prefill latency spikes."
+      },
+      "decisionExercise": {
+        "question": "What is the time complexity of the scheduler's eviction and admission loop per forward step?",
+        "options": [
+          {
+            "id": "a",
+            "text": "O(B) where B is the active batch size (~0.08 ms)",
+            "correct": true,
+            "feedback": "Correct: scanning B active sequences and popping from the queue head is O(B)."
+          },
+          {
+            "id": "b",
+            "text": "O(N^2) in vocabulary size",
+            "correct": false,
+            "feedback": "The scheduler does not iterate over vocabulary logits."
+          },
+          {
+            "id": "c",
+            "text": "O(total historical requests)",
+            "correct": false,
+            "feedback": "Completed requests are evicted and no longer scanned."
+          }
+        ]
+      }
+    },
+    {
+      "id": "03-paged-kv-and-radix-sharing",
+      "eyebrow": "Memory & Prefix Cache",
+      "title": "PagedAttention Blocks & RadixAttention System-Prompt Sharing",
+      "level": "intermediate",
+      "purpose": "Eliminate internal KV fragmentation and share common prompt prefixes across requests.",
+      "explanation": {
+        "foundation": "Pre-allocating contiguous `max_len` buffers wastes >60% of VRAM:\n- **16-Token Pages:** Logical-to-physical block table grows on demand.\n- **Zero External Fragmentation:** Any free page fits any sequence.",
+        "core": "System prompts and few-shot examples repeat across thousands of requests:\n- **Radix Tree:** Indexes cached KV page hashes by token prefix.\n- **Zero-Copy Hit:** Multiple requests read the same physical KV pages with reference counting.",
+        "deepDive": "Reference-counted RadixAttention blocks cut memory usage by 40\u201360% on agentic and RAG workloads, enabling larger concurrent batches."
+      },
+      "markdownContent": "### Paged KV & Radix Sharing Walkthrough\n\nWhen `Req 3` and `Req 4` enter the batch sharing the same 1,000-token system prompt, the scheduler looks up their prefix in the RadixAttention tree and increments the reference count on those physical KV pages instead of allocating duplicate memory or recomputing prefill.\n\n### PagedAttention Block Table & Radix Prefix Math\n\nFor Llama-3-70B (GQA `8` KV heads, `d_head = 128`, `80` layers, FP8):\n- Each 16-token physical KV block occupies `16 \u00d7 160 KB = 2.56 MB` of HBM.\n- On an H100-80GB GPU (~38 GB free for KV cache after weights), the pool holds `~14,800` physical blocks (~`236,800` total tokens).\n- Sharing a `1,024`-token system prompt across `64` concurrent requests via RadixAttention saves `63 \u00d7 64 blocks \u00d7 2.56 MB \u2248 10.3 GB` of VRAM\u2014allowing batch size to double without OOM.\n\n### Diagram Walkthrough in Words \u2014 PagedAttention Blocks & RadixAttention System-Prompt Sharing\n\nThe accompanying section whiteboard diagram for **Eliminating GPU Bubbles with Continuous Batching in LLM Inference** traces the execution boundary for **PagedAttention Blocks & RadixAttention System-Prompt Sharing**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew.",
+      "sections": [
+        {
+          "id": "memory-and-prefix-cache",
+          "title": "Memory & Prefix Cache",
+          "subsections": [
+            {
+              "id": "pagedattention-blocks-and-radixattention",
+              "title": "PagedAttention Blocks & RadixAttention System-Prom",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Paged KV & Radix Sharing Walkthrough\n\nWhen `Req 3` and `Req 4` enter the batch sharing the same 1,000-token system prompt, the scheduler looks up their prefix in the RadixAttention tree and increments the reference count on those physical KV pages instead of allocating duplicate memory or recomputing prefill.\n\n### PagedAttention Block Table & Radix Prefix Math\n\nFor Llama-3-70B (GQA `8` KV heads, `d_head = 128`, `80` layers, FP8):\n- Each 16-token physical KV block occupies `16 \u00d7 160 KB = 2.56 MB` of HBM.\n- On an H100-80GB GPU (~38 GB free for KV cache after weights), the pool holds `~14,800` physical blocks (~`236,800` total tokens).\n- Sharing a `1,024`-token system prompt across `64` concurrent requests via RadixAttention saves `63 \u00d7 64 blocks \u00d7 2.56 MB \u2248 10.3 GB` of VRAM\u2014allowing batch size to double without OOM.\n\n### Diagram Walkthrough in Words \u2014 PagedAttention Blocks & RadixAttention System-Prompt Sharing\n\nThe accompanying section whiteboard diagram for **Eliminating GPU Bubbles with Continuous Batching in LLM Inference** traces the execution boundary for **PagedAttention Blocks & RadixAttention System-Prompt Sharing**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "tree-index",
+        "title": "RadixAttention Shared Prefix KV Blocks",
+        "nodes": [
+          {
+            "id": "sys",
+            "label": "System Prompt (ref=3)"
+          },
+          {
+            "id": "r1",
+            "label": "Req 1 Suffix"
+          },
+          {
+            "id": "r2",
+            "label": "Req 2 Suffix"
+          }
+        ],
+        "edges": [
+          {
+            "from": "sys",
+            "to": "r1",
+            "label": "Zero-copy"
+          },
+          {
+            "from": "sys",
+            "to": "r2",
+            "label": "Zero-copy"
+          }
+        ],
+        "imageUrl": "/diagrams/continuous-batching-llm-serving-throughput/sections/03-paged-kv-and-radix-sharing/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "How do you avoid recomputing the same 1,000-token system prompt for every incoming request?",
+        "naiveSolution": "Truncate the system prompt to 10 tokens.",
+        "whyItFails": "Truncating the system prompt breaks instruction adherence and accuracy.",
+        "alternatives": [
+          "RadixAttention prefix caching with ref-counted KV pages",
+          "Truncate system prompts",
+          "Pre-allocate max_len per request"
+        ],
+        "decision": "Index computed KV pages in a Radix tree so identical prompt prefixes are shared zero-copy.",
+        "tradeoffs": "Adds ref-counting on page eviction, but cuts prefill compute and KV VRAM by up to 50%."
+      },
+      "decisionExercise": {
+        "question": "When can a shared RadixAttention KV block be evicted from VRAM?",
+        "options": [
+          {
+            "id": "a",
+            "text": "When its active reference count drops to 0 and an LRU policy needs pages for new requests",
+            "correct": true,
+            "feedback": "Correct: ref=0 blocks stay cached for future hits until VRAM pressure triggers LRU eviction."
+          },
+          {
+            "id": "b",
+            "text": "Immediately after every single token",
+            "correct": false,
+            "feedback": "Immediate eviction would destroy prefix reuse."
+          },
+          {
+            "id": "c",
+            "text": "Never, even if the GPU OOMs",
+            "correct": false,
+            "feedback": "Unreferenced blocks must be evictable under memory pressure."
+          }
+        ]
+      }
+    },
+    {
+      "id": "04-chunked-prefill-and-preemption",
+      "eyebrow": "Latency Isolation",
+      "title": "Chunked Prefill, LIFO Preemption & Starvation Prevention",
+      "level": "advanced",
+      "purpose": "Keep streaming inter-token latency (ITL) under 25 ms even during heavy prefill bursts.",
+      "explanation": {
+        "foundation": "Long RAG prompts (8k tokens) compete with short decode steps:\n- **Prefill Spike:** Unchunked 8k prefill stalls active streams by 250+ ms.\n- **512-Token Slices:** Interleave prefill chunks with decode tokens.",
+        "core": "Guard against starvation and OOM:\n- **LIFO Preemption:** Reclaim blocks from the newest sequence if VRAM hits 100%.\n- **Aging Priority:** Prevent very long prompts from starving behind continuous short arrivals.",
+        "deepDive": "Disaggregated prefill/decode clusters (used in large-scale deployments) go one step further\u2014running prefill on dedicated compute GPUs and transferring KV caches via RDMA/NVLink to decode GPUs."
+      },
+      "markdownContent": "### Latency Isolation Walkthrough\n\nBy bounding `max_num_batched_tokens = 2,048` and slicing long prompts into 512-token prefill chunks, active decode streams never experience a 250 ms stutter. Combined with LIFO preemption and priority aging, the scheduler guarantees both high throughput (3.8x\u20134.2x) and predictable streaming cadence.\n\n### Java Production Guard: Token-Budget & Chunked Prefill Gate\n\n```java\npublic final class ChunkedPrefillBatchBuilder {\n    private final int maxBatchedTokens;\n    private int freeKvBlocks;\n\n    public ChunkedPrefillBatchBuilder(int maxBatchedTokens, int freeKvBlocks) {\n        this.maxBatchedTokens = maxBatchedTokens;\n        this.freeKvBlocks = freeKvBlocks;\n    }\n\n    public int buildNextStep(List<Sequence> running, Deque<Sequence> waiting, int prefillSlice) {\n        int stepTokens = running.size(); // 1 decode token per active sequence\n        while (!waiting.isEmpty() && stepTokens < maxBatchedTokens) {\n            Sequence next = waiting.peekFirst();\n            int remainingPrefill = next.promptLen - next.prefilledTokens;\n            int chunk = Math.min(prefillSlice, Math.min(remainingPrefill, maxBatchedTokens - stepTokens));\n            int neededBlocks = (chunk + 15) / 16;\n            if (neededBlocks > freeKvBlocks || chunk <= 0) break;\n            freeKvBlocks -= neededBlocks;\n            next.prefilledTokens += chunk;\n            stepTokens += chunk;\n            if (next.prefilledTokens == next.promptLen) {\n                running.add(waiting.pollFirst());\n            }\n        }\n        return stepTokens;\n    }\n}\n```\n\n### Diagram Walkthrough in Words \u2014 Chunked Prefill, LIFO Preemption & Starvation Prevention\n\nThe accompanying section whiteboard diagram for **Eliminating GPU Bubbles with Continuous Batching in LLM Inference** traces the execution boundary for **Chunked Prefill, LIFO Preemption & Starvation Prevention**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew.",
+      "sections": [
+        {
+          "id": "latency-isolation",
+          "title": "Latency Isolation",
+          "subsections": [
+            {
+              "id": "chunked-prefill,-lifo-preemption-and-sta",
+              "title": "Chunked Prefill, LIFO Preemption & Starvation Prev",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Latency Isolation Walkthrough\n\nBy bounding `max_num_batched_tokens = 2,048` and slicing long prompts into 512-token prefill chunks, active decode streams never experience a 250 ms stutter. Combined with LIFO preemption and priority aging, the scheduler guarantees both high throughput (3.8x\u20134.2x) and predictable streaming cadence.\n\n### Java Production Guard: Token-Budget & Chunked Prefill Gate\n\n```java\npublic final class ChunkedPrefillBatchBuilder {\n    private final int maxBatchedTokens;\n    private int freeKvBlocks;\n\n    public ChunkedPrefillBatchBuilder(int maxBatchedTokens, int freeKvBlocks) {\n        this.maxBatchedTokens = maxBatchedTokens;\n        this.freeKvBlocks = freeKvBlocks;\n    }\n\n    public int buildNextStep(List<Sequence> running, Deque<Sequence> waiting, int prefillSlice) {\n        int stepTokens = running.size(); // 1 decode token per active sequence\n        while (!waiting.isEmpty() && stepTokens < maxBatchedTokens) {\n            Sequence next = waiting.peekFirst();\n            int remainingPrefill = next.promptLen - next.prefilledTokens;\n            int chunk = Math.min(prefillSlice, Math.min(remainingPrefill, maxBatchedTokens - stepTokens));\n            int neededBlocks = (chunk + 15) / 16;\n            if (neededBlocks > freeKvBlocks || chunk <= 0) break;\n            freeKvBlocks -= neededBlocks;\n            next.prefilledTokens += chunk;\n            stepTokens += chunk;\n            if (next.prefilledTokens == next.promptLen) {\n                running.add(waiting.pollFirst());\n            }\n        }\n        return stepTokens;\n    }\n}\n```\n\n### Diagram Walkthrough in Words \u2014 Chunked Prefill, LIFO Preemption & Starvation Prevention\n\nThe accompanying section whiteboard diagram for **Eliminating GPU Bubbles with Continuous Batching in LLM Inference** traces the execution boundary for **Chunked Prefill, LIFO Preemption & Starvation Prevention**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "title": "Chunked Prefill & Disaggregated KV Flow",
+        "nodes": [
+          {
+            "id": "pre",
+            "label": "512-Tok Prefill Slice",
+            "col": 0,
+            "row": 0,
+            "tone": "amber"
+          },
+          {
+            "id": "dec",
+            "label": "Decode Batch (B=64)",
+            "col": 1,
+            "row": 0,
+            "tone": "green"
+          },
+          {
+            "id": "kv",
+            "label": "Paged KV Pool",
+            "col": 2,
+            "row": 0,
+            "tone": "blue"
+          }
+        ],
+        "edges": [
+          {
+            "from": "pre",
+            "to": "dec",
+            "label": "Co-batched <=2048"
+          },
+          {
+            "from": "dec",
+            "to": "kv",
+            "label": "LIFO Safe"
+          }
+        ],
+        "imageUrl": "/diagrams/continuous-batching-llm-serving-throughput/sections/04-chunked-prefill-and-preemption/medium.png",
+        "graphNodes": [
+          {
+            "id": "pre",
+            "label": "512-Tok Prefill Slice",
+            "col": 0,
+            "row": 0,
+            "tone": "amber"
+          },
+          {
+            "id": "dec",
+            "label": "Decode Batch (B=64)",
+            "col": 1,
+            "row": 0,
+            "tone": "green"
+          },
+          {
+            "id": "kv",
+            "label": "Paged KV Pool",
+            "col": 2,
+            "row": 0,
+            "tone": "blue"
+          }
+        ]
+      },
+      "decisionFramework": {
+        "problem": "What happens if you admit an 8,192-token prompt in a single forward pass alongside 64 streaming decode users?",
+        "naiveSolution": "All 64 streaming users get faster tokens.",
+        "whyItFails": "An 8k compute-bound prefill takes 250+ ms, freezing token delivery for all 64 decode users.",
+        "alternatives": [
+          "Chunked prefill (512-token slices)",
+          "Unchunked 8k admission",
+          "Drop all decode users"
+        ],
+        "decision": "Slice long prompts into 512-token chunked prefill steps capped by max_num_batched_tokens.",
+        "tradeoffs": "Slightly lengthens TTFT on massive prompts while keeping p99 ITL flat for all streaming users."
+      },
+      "decisionExercise": {
+        "question": "Why does LIFO preemption minimize wasted work compared to FIFO preemption?",
+        "options": [
+          {
+            "id": "a",
+            "text": "The newest request has generated the fewest tokens, so recomputing it wastes the least GPU work",
+            "correct": true,
+            "feedback": "Correct: oldest requests are closest to [EOS] and freeing their blocks permanently."
+          },
+          {
+            "id": "b",
+            "text": "Newest requests have smaller vocabularies",
+            "correct": false,
+            "feedback": "All requests share the same model vocabulary."
+          },
+          {
+            "id": "c",
+            "text": "LIFO avoids using RAM",
+            "correct": false,
+            "feedback": "It minimizes wasted FLOPs, not RAM."
+          }
+        ]
+      }
+    },
+    {
+      "id": "05-production-economics-and-benchmarks",
+      "eyebrow": "Production Economics",
+      "title": "Unit Economics, Throughput Benchmarks & When Static Wins",
+      "level": "advanced",
+      "purpose": "Quantify 3.8x\u20134.2x throughput gains and identify rare offline batch exceptions.",
+      "explanation": {
+        "foundation": "Real-world impact on 70B serving:\n- **Static Batching:** ~820 tok/s per node, high tail TTFT.\n- **Continuous Batching:** ~3,200+ tok/s per node (-74% cost per million tokens).",
+        "core": "Verify production readiness:\n- **Metrics:** Track `gpu_kv_cache_usage_perc`, `num_preemptions`, `ttft_p95`, and `itl_p99`.\n- **Alerting:** Page when preemptions > 5/min (indicates under-provisioned VRAM).",
+        "deepDive": "When NOT to use continuous batching: offline bulk evaluation over fixed-length 256-token synthetic prompts where every sequence finishes on the exact same step\u2014there, static batching has zero padding waste and simpler code."
+      },
+      "markdownContent": "### Production Economics & Benchmarks Walkthrough\n\nAcross production serving engines (vLLM, Orca, TensorRT-LLM, SGLang), continuous batching delivers **3.8x\u20134.2x higher token throughput** and cuts cost per million tokens by ~74% on variable-length interactive traffic. Only offline fixed-length batch scoring jobs should stick to static batching.\n\n### Static vs. Continuous Batching Production Comparison\n\n| Metric | Static Request Batch (`B=32`) | Continuous Batching + PagedAttention | Impact |\n| :--- | :--- | :--- | :--- |\n| Effective Throughput | < 820 tokens/sec | **3,200+ tokens/sec** | **3.9x speedup** |\n| GPU KV-Cache Utilization | ~38% (internal fragmentation) | **> 95%** (16-token blocks) | **2.5x concurrency** |\n| p95 Queueing TTFT | 4.5x inflated (head-of-line) | Bounded (< 120 ms) | Smooth interactive SLA |\n| Cost per 1M Output Tokens | Baseline 1.0x | **0.26x (-74% cost)** | Massive unit-economics win |\n\n### Diagram Walkthrough in Words \u2014 Unit Economics, Throughput Benchmarks & When Static Wins\n\nThe accompanying section whiteboard diagram for **Eliminating GPU Bubbles with Continuous Batching in LLM Inference** traces the execution boundary for **Unit Economics, Throughput Benchmarks & When Static Wins**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew.",
+      "sections": [
+        {
+          "id": "production-economics",
+          "title": "Production Economics",
+          "subsections": [
+            {
+              "id": "unit-economics,-throughput-benchmarks-an",
+              "title": "Unit Economics, Throughput Benchmarks & When Stati",
+              "elements": [
+                {
+                  "type": "markdown",
+                  "markdownContent": "### Production Economics & Benchmarks Walkthrough\n\nAcross production serving engines (vLLM, Orca, TensorRT-LLM, SGLang), continuous batching delivers **3.8x\u20134.2x higher token throughput** and cuts cost per million tokens by ~74% on variable-length interactive traffic. Only offline fixed-length batch scoring jobs should stick to static batching.\n\n### Static vs. Continuous Batching Production Comparison\n\n| Metric | Static Request Batch (`B=32`) | Continuous Batching + PagedAttention | Impact |\n| :--- | :--- | :--- | :--- |\n| Effective Throughput | < 820 tokens/sec | **3,200+ tokens/sec** | **3.9x speedup** |\n| GPU KV-Cache Utilization | ~38% (internal fragmentation) | **> 95%** (16-token blocks) | **2.5x concurrency** |\n| p95 Queueing TTFT | 4.5x inflated (head-of-line) | Bounded (< 120 ms) | Smooth interactive SLA |\n| Cost per 1M Output Tokens | Baseline 1.0x | **0.26x (-74% cost)** | Massive unit-economics win |\n\n### Diagram Walkthrough in Words \u2014 Unit Economics, Throughput Benchmarks & When Static Wins\n\nThe accompanying section whiteboard diagram for **Eliminating GPU Bubbles with Continuous Batching in LLM Inference** traces the execution boundary for **Unit Economics, Throughput Benchmarks & When Static Wins**. Incoming requests pass through bounded admission controls on the left, traverse the core algorithmic or state-transition engine in the center where capacity ceilings and invariants are enforced, and commit durably or return bounded responses on the right-hand storage and egress tier while isolating overload and hot-key skew."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "title": "70B Node Economics: Static vs. Continuous",
+        "before": {
+          "label": "Static Batching",
+          "metrics": [
+            "820 tok/s",
+            "38% KV utilization"
+          ]
+        },
+        "after": {
+          "label": "Continuous + Paged",
+          "metrics": [
+            "3,200+ tok/s (3.9x)",
+            ">95% KV utilization"
+          ]
+        },
+        "imageUrl": "/diagrams/continuous-batching-llm-serving-throughput/sections/05-production-economics-and-benchmarks/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "When is static batching actually preferable to continuous batching?",
+        "naiveSolution": "For interactive multi-turn Voice AI chat.",
+        "whyItFails": "Interactive chat has wildly variable response lengths, which is the worst case for static batching.",
+        "alternatives": [
+          "Offline fixed-length batch scoring",
+          "Interactive chat",
+          "Streaming code copilot"
+        ],
+        "decision": "Use static batching only for offline bulk jobs with uniform fixed output lengths; use continuous batching everywhere else.",
+        "tradeoffs": "Simpler offline job runner when lengths are identical, while continuous batching dominates interactive serving."
+      },
+      "decisionExercise": {
+        "question": "Which metric spike indicates your GPU KV-cache pool is overcommitted?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Rising num_preemptions alongside >95% kv_cache_usage_perc",
+            "correct": true,
+            "feedback": "Correct: frequent LIFO preemptions mean active batches exceed available KV pages."
+          },
+          {
+            "id": "b",
+            "text": "0% GPU utilization",
+            "correct": false,
+            "feedback": "0% utilization means idle GPUs, not KV overcommitment."
+          },
+          {
+            "id": "c",
+            "text": "Low CPU temperature",
+            "correct": false,
+            "feedback": "CPU temperature does not measure KV-cache pressure."
+          }
+        ]
+      }
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "kc1",
+        "question": "Why does static batching drop 70B throughput from 3,200 tok/s to <820 tok/s?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Short sequences waste ~75% of GPU batch slots as padding waiting for long tail requests",
+            "correct": true,
+            "feedback": "Correct: heavy-tailed output lengths create severe padding bubbles."
+          },
+          {
+            "id": "b",
+            "text": "Static batching runs on CPU",
+            "correct": false,
+            "feedback": "It runs on GPU, just inefficiently."
+          },
+          {
+            "id": "c",
+            "text": "Static batching disables HBM",
+            "correct": false,
+            "feedback": "It still reads HBM weights every step."
+          }
+        ]
+      },
+      {
+        "id": "kc2",
+        "question": "How does chunked prefill protect streaming decode latency?",
+        "options": [
+          {
+            "id": "a",
+            "text": "It slices long prompts into 512-token chunks capped by max_num_batched_tokens",
+            "correct": true,
+            "feedback": "Correct: bounding step tokens prevents 250 ms prefill stalls."
+          },
+          {
+            "id": "b",
+            "text": "It drops prompts longer than 512 tokens",
+            "correct": false,
+            "feedback": "It processes them incrementally, not by dropping them."
+          },
+          {
+            "id": "c",
+            "text": "It disables attention layers",
+            "correct": false,
+            "feedback": "Full causal attention is preserved across chunks."
+          }
+        ]
+      },
+      {
+        "id": "kc3",
+        "question": "What does RadixAttention add on top of PagedAttention?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Zero-copy sharing of identical prompt prefix KV blocks across concurrent requests",
+            "correct": true,
+            "feedback": "Correct: shared system prompts use 1x VRAM instead of Bx VRAM."
+          },
+          {
+            "id": "b",
+            "text": "Static request-level barriers",
+            "correct": false,
+            "feedback": "RadixAttention works seamlessly with continuous batching."
+          },
+          {
+            "id": "c",
+            "text": "TCP WebSocket framing",
+            "correct": false,
+            "feedback": "RadixAttention is a KV-cache memory manager."
+          }
+        ]
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Swap finished LLM requests out after every single generated word so the GPU never sits idle waiting for long answers.",
+      "keyTakeaway": "When serving LLMs, evict finished replies after every token step so new users never wait behind long essays.",
+      "byteSummary": "Continuous batching replaces static batching to remove 75% idle GPU padding and boost speed ~4x."
+    },
+    "intermediate": {
+      "summary": "Run an O(B) per-step scheduler that evicts [EOS] sequences, reclaims 16-token KV pages, and co-batches 512-token prefill slices for 3.8x\u20134.2x throughput.",
+      "keyTakeaway": "When optimizing LLM serving throughput, pair iteration-level scheduling with 16-token paged KV reclamation and chunked prefill.",
+      "byteSummary": "3,200+ tok/s (vs 820 static), O(B) step loop (~0.08 ms), >95% KV utilization, and <25 ms ITL."
+    },
+    "advanced": {
+      "summary": "Architect production vLLM/SGLang clusters with RadixAttention ref-counted prefix trees, LIFO preemption, max_num_batched_tokens=2048, and disaggregated prefill/decode.",
+      "keyTakeaway": "When operating production LLM clusters, combine continuous batching, RadixAttention prefix sharing, and LIFO preemption to cut cost/token by 74%.",
+      "byteSummary": "3.9x throughput, -74% $/M tokens, RadixAttention zero-copy prefixes, LIFO preemption, and disaggregated prefill/decode."
+    }
+  },
+  "simulation": {
+    "type": "llm-throughput-batching",
+    "defaultParams": {
+      "batchSize": 32,
+      "p99OutTokens": 1000,
+      "medianOutTokens": 150
+    },
+    "nodes": [
+      {
+        "id": "client",
+        "label": "Client"
+      },
+      {
+        "id": "engine",
+        "label": "Core Engine"
+      }
+    ],
+    "edges": [
+      {
+        "from": "client",
+        "to": "engine",
+        "label": "Request"
+      }
+    ]
+  },
+  "prompt": "Eliminate 75% GPU padding waste in LLM serving by evicting [EOS] sequences after every forward pass, reclaiming 16-token KV pages, and chunking long prefills."
+}
