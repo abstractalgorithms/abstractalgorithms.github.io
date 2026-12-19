@@ -1,0 +1,1209 @@
+{
+  "id": "bounded-connection-pools",
+  "slug": "bounded-connection-pools",
+  "name": "Thread-Safe Bounded Connection Pool & Health Sweeper",
+  "domain": "Distributed Concurrency & Multithreading",
+  "tagline": "Guarantee O(1) borrow/return, strict O(C) socket caps via CAS, and zero leaked handles using ArrayBlockingQueue and AutoCloseable.",
+  "purpose": "Prevent TCP+TLS handshake storms, DB max_connections exhaustion, and stale-socket failures across 500+ concurrent worker threads.",
+  "spark": {
+    "summary": "A thread-safe bounded connection pool pairs a fixed-capacity ArrayBlockingQueue with an AtomicInteger CAS slot counter, deadline-bounded poll(timeout), AutoCloseable handle return, and maxLifetime health sweeping.",
+    "keyTakeaway": "When architecting Thread-Safe Bounded Connection Pool & Health Sweeper, if replicas diverge under asymmetric network delays, capping physical sockets with CAS before dialing and wrapping borrowed handles in AutoCloseable guarantees strict O(C) resource bounds even under exceptions and 10x traffic bursts.",
+    "byteSummary": "Core Mechanics & Why Naive Approaches Fail: Opening a new TCP+TLS database socket per request incurs ~15 ms of handshake overhead and at 2,000 req/s exhausts PostgreSQL's max_connections = 100 ceiling in milliseconds. Conversely, an unbounded LinkedList pool without borrow timeouts causes OOM heap growth and lets 500 threads block indefinitely on dead sockets.\n\nBounded Queue + CAS Slot Reservation: A production pool uses an ArrayBlockingQueue<PooledConn> of fixed capacity C (e.g., C = 32). Calling borrow(timeoutMs) first polls idle connections in O(1) time. If none are available, it atomically reserves a creation slot via totalCreated.compareAndSet(cur, cur + 1) when cur < C\u2014preventing check-then-act (TOCTOU) over-allocation. If the pool is at capacity C, callers wait only up to remaining deadline nanoseconds before failing fast with TimeoutException.\n\nLiveness, AutoCloseable & Failure Modes: Every borrowed connection is validated via isAlive() and !isExpired(maxLifetimeMs) before handoff, and a background Health Sweeper evicts idle stale sockets. Wrapping handles in AutoCloseable ensures try-with-resources always returns slots in O(1) time, while decrements on destroyQuietly() prevent permanent slot leaks."
+  },
+  "learningJourney": [
+    {
+      "id": "stage-1",
+      "eyebrow": "Stage 1 \u00b7 Foundation",
+      "title": "The Per-Request Handshake & Unbounded Pool Trap",
+      "level": "foundation",
+      "purpose": "Quantify why per-request TCP+TLS dialing and unbounded queues crash databases under burst concurrency.",
+      "explanation": {
+        "foundation": "Every fresh PostgreSQL or Redis TLS socket requires a TCP 3-way handshake plus TLS negotiation (~10\u201320 ms) and server-side backend process/memory allocation. At 2,000 req/s across 500 worker threads, opening sockets per request or letting an unbounded pool grow unchecked immediately exceeds `max_connections = 100`.",
+        "core": "```java\n// Anti-pattern: new TCP+TLS connection per request\npublic ResultSet queryNaive(String sql) throws SQLException {\n try (Connection conn = DriverManager.getConnection(DB_URL, USER, PASS)) {\n return conn.createStatement().executeQuery(sql);\n }\n}\n```",
+        "deepDive": "In production deployments of Thread-Safe Bounded Connection Pool & Health Sweeper, watch how the per-request handshake & unbounded pool trap interacts with tail latency, retry amplification, and partial failures. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "Naive Baseline",
+        "title": "Per-Request Dialing Exhausts DB max_connections",
+        "actors": [
+          {
+            "id": "500 Worker Threads",
+            "label": "500 Worker Threads"
+          },
+          {
+            "id": "15 ms TCP+TLS Dial",
+            "label": "15 ms TCP+TLS Dial"
+          },
+          {
+            "id": "DB max_connections=100",
+            "label": "DB max_connections=100"
+          }
+        ],
+        "events": [
+          {
+            "from": "500 Worker Threads",
+            "to": "15 ms TCP+TLS Dial",
+            "label": "1. Dial per query"
+          },
+          {
+            "from": "15 ms TCP+TLS Dial",
+            "to": "DB max_connections=100",
+            "label": "2. Saturation in <50ms"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Handshake Tax",
+            "detail": "15 ms TCP+TLS setup dominates a 2 ms SQL query by 7.5x."
+          },
+          {
+            "label": "File Descriptor Limit",
+            "detail": "TIME_WAIT sockets exhaust ephemeral ports and OS file descriptors."
+          }
+        ],
+        "summary": "Caption: Per-request socket creation wastes 15ms per query and saturates database connection limits.",
+        "caption": "Caption: Per-request socket creation wastes 15ms per query and saturates database connection limits.",
+        "imageUrl": "/diagrams/bounded-connection-pools/sections/stage-1/medium.png"
+      },
+      "sections": [
+        {
+          "id": "the-per-request-handshake-unbounded-pool-trap",
+          "level": 2,
+          "title": "The Per-Request Handshake & Unbounded Pool Trap",
+          "elements": [
+            {
+              "id": "the-per-request-handshake-unbounded-pool-trap-el-01",
+              "type": "paragraph",
+              "markdownContent": "Quantify why per-request TCP+TLS dialing and unbounded queues crash databases under burst concurrency."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 The Per-Request Handshake & Unbounded Pool Trap\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **The Per-Request Handshake & Unbounded Pool Trap**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "code",
+                  "language": "java",
+                  "markdownContent": "```java\n// Anti-pattern: new TCP+TLS connection per request\npublic ResultSet queryNaive(String sql) throws SQLException {\n try (Connection conn = DriverManager.getConnection(DB_URL, USER, PASS)) {\n return conn.createStatement().executeQuery(sql);\n }\n}\n```"
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "In production deployments of Thread-Safe Bounded Connection Pool & Health Sweeper, watch how the per-request handshake & unbounded pool trap interacts with tail latency, retry amplification, and partial failures. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 The Per-Request Handshake & Unbounded Pool Trap\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **The Per-Request Handshake & Unbounded Pool Trap**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    },
+    {
+      "id": "stage-2",
+      "eyebrow": "Stage 2 \u00b7 Foundation",
+      "title": "Fixed-Capacity ArrayBlockingQueue & Lazy Slot Reservation",
+      "level": "foundation",
+      "purpose": "Bound idle handles in an O(1) ring-buffer queue and lazily create connections up to maxSize.",
+      "explanation": {
+        "foundation": "Think of **Fixed-Capacity ArrayBlockingQueue & Lazy Slot Reservation** as the intuition layer for Thread-Safe Bounded Connection Pool & Health Sweeper: Bound idle handles in an O(1) ring-buffer queue and lazily create connections up to maxSize.",
+        "core": "An `ArrayBlockingQueue<PooledConn>(maxSize)` pre-allocates a fixed circular array of capacity `C` (zero per-node GC allocations unlike `LinkedBlockingQueue`). Instead of pre-dialing all `C` sockets at startup (which slows boot and wastes idle DB slots), track live connections with `AtomicInteger totalCreated`.",
+        "deepDive": "Under heavy load or partial failure, fixed-capacity arrayblockingqueue & lazy slot reservation becomes a critical lever for predictable latency and correctness. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Bounded Storage",
+        "title": "ArrayBlockingQueue + Lazy AtomicInteger Cap",
+        "graphNodes": [
+          {
+            "id": "q",
+            "label": "ArrayBlockingQueue(C)",
+            "role": "Fixed ring buffer, O(1) ops",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "cas",
+            "label": "AtomicInteger totalCreated",
+            "role": "Lazy creation up to C",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "db",
+            "label": "<= C Physical Sockets",
+            "role": "Strict O(C) cap enforced",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "q",
+            "to": "cas",
+            "label": "If idle queue empty"
+          },
+          {
+            "from": "cas",
+            "to": "db",
+            "label": "Dial only on CAS win"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Zero Node Allocation",
+            "detail": "ArrayBlockingQueue reuses a fixed Object[] array, eliminating GC churn on hot borrow/return."
+          },
+          {
+            "label": "Lazy Warmup",
+            "detail": "Low-traffic services hold only as many sockets as needed, scaling up to C under load."
+          }
+        ],
+        "summary": "Caption: Pairing ArrayBlockingQueue with an atomic counter enforces a hard cap C with zero per-op heap allocation.",
+        "caption": "Caption: Pairing ArrayBlockingQueue with an atomic counter enforces a hard cap C with zero per-op heap allocation.",
+        "imageUrl": "/diagrams/bounded-connection-pools/sections/stage-2/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "How to implement Thread-Safe Bounded Connection Pool & Health Sweeper without hitting unbounded tail latency, state divergence, or operational fragility.",
+        "naiveSolution": "Use a single unpartitioned path with unbounded retries and synchronous global coordination.",
+        "whyItFails": "Global coordination serializes throughput under load, while unbounded retries amplify transient stalls into full outages.",
+        "alternatives": "Compare synchronous strict-consistency paths against bounded asynchronous replication, local caching, or partitioned ownership.",
+        "decision": "If replicas diverge under asymmetric network delays, capping physical sockets with CAS before dialing and wrapping borrowed handles in AutoCloseable guarantees strict O(C) resource bounds even under exceptions and 10x traffic bursts.",
+        "tradeOffs": "Gains predictable p99 latency and fault isolation in exchange for explicit bounding, observability, and slightly higher implementation complexity."
+      },
+      "decisionExercise": {
+        "prompt": "When Thread-Safe Bounded Connection Pool & Health Sweeper experiences a sudden 5x traffic spike alongside a slow downstream dependency, which engineering choice best protects system stability?",
+        "options": [
+          {
+            "id": "unbounded-retry",
+            "text": "Increase retry counts and remove client timeouts so every request eventually succeeds.",
+            "correct": false,
+            "feedback": "Unbounded retries multiply load on an already struggling dependency and exhaust worker pools."
+          },
+          {
+            "id": "bounded-isolation",
+            "text": "Enforce strict latency budgets, bounded jittered retries, and graceful fallback or load shedding.",
+            "correct": true,
+            "feedback": "Bounding retries and isolating slow paths preserves healthy capacity and keeps tail latency predictable."
+          }
+        ]
+      },
+      "sections": [
+        {
+          "id": "fixed-capacity-arrayblockingqueue-lazy-slot-reservation",
+          "level": 2,
+          "title": "Fixed-Capacity ArrayBlockingQueue & Lazy Slot Reservation",
+          "elements": [
+            {
+              "id": "fixed-capacity-arrayblockingqueue-lazy-slot-reservation-el-01",
+              "type": "paragraph",
+              "markdownContent": "Bound idle handles in an O(1) ring-buffer queue and lazily create connections up to maxSize."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 Fixed-Capacity ArrayBlockingQueue & Lazy Slot Reservation\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **Fixed-Capacity ArrayBlockingQueue & Lazy Slot Reservation**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "An `ArrayBlockingQueue<PooledConn>(maxSize)` pre-allocates a fixed circular array of capacity `C` (zero per-node GC allocations unlike `LinkedBlockingQueue`). Instead of pre-dialing all `C` sockets at startup (which slows boot and wastes idle DB slots), track live connections with `AtomicInteger totalCreated`."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Under heavy load or partial failure, fixed-capacity arrayblockingqueue & lazy slot reservation becomes a critical lever for predictable latency and correctness. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+                }
+              ]
+            },
+            {
+              "id": "decision-framework",
+              "level": 3,
+              "title": "Decision Framework",
+              "elements": [
+                {
+                  "id": "decision-framework-el-01",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- **Problem:** How to implement Thread-Safe Bounded Connection Pool & Health Sweeper without hitting unbounded tail latency, state divergence, or operational fragility.\n- **Naive Solution:** Use a single unpartitioned path with unbounded retries and synchronous global coordination.\n- **Why It Fails:** Global coordination serializes throughput under load, while unbounded retries amplify transient stalls into full outages.\n- **Decision:** If replicas diverge under asymmetric network delays, capping physical sockets with CAS before dialing and wrapping borrowed handles in AutoCloseable guarantees strict O(C) resource bounds even under exceptions and 10x traffic bursts.\n- **Trade-Offs:** Gains predictable p99 latency and fault isolation in exchange for explicit bounding, observability, and slightly higher implementation complexity."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 Fixed-Capacity ArrayBlockingQueue & Lazy Slot Reservation\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **Fixed-Capacity ArrayBlockingQueue & Lazy Slot Reservation**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    },
+    {
+      "id": "stage-3",
+      "eyebrow": "Stage 3 \u00b7 Intermediate",
+      "title": "TOCTOU-Free CAS Reservation & Deadline-Bounded Wait",
+      "level": "intermediate",
+      "purpose": "Prevent two threads from racing past maxSize and ensure callers fail fast after timeoutMs.",
+      "explanation": {
+        "foundation": "If two threads both read `totalCreated.get() < maxSize` and dial without CAS, the pool silently exceeds `maxSize`!\n\n- Using `totalCreated.compareAndSet(cur, cur + 1)` guarantees only one thread wins each slot.\n- If `totalCreated == maxSize`, callers compute `rem = deadline - System.nanoTime()` and wait via `idle.poll(rem, TimeUnit.NANOSECONDS)`.",
+        "core": "```java\nint cur = totalCreated.get();\nif (cur < maxSize && totalCreated.compareAndSet(cur, cur + 1)) {\n try {\n return new PooledConn(this);\n } catch (RuntimeException e) {\n totalCreated.decrementAndGet(); // Never leak slot on dial failure!\n throw e;\n }\n}\n```",
+        "deepDive": "In production deployments of Thread-Safe Bounded Connection Pool & Health Sweeper, watch how toctou-free cas reservation & deadline-bounded wait interacts with tail latency, retry amplification, and partial failures. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Concurrency Control",
+        "title": "CAS Slot Reservation & Monotonic Deadline Wait",
+        "before": {
+          "label": "idle.poll()",
+          "metrics": [
+            "Fast-path O(1) non-blocking",
+            "Queue empty & cur < C"
+          ],
+          "steps": [
+            "If two threads both read `totalCreated.get() < maxSize` and dial without CAS, the pool silently exceeds `maxSi.",
+            "Traverse idle.poll() without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "idle.poll(rem, NS)",
+          "metrics": [
+            "TimeoutException if rem <= 0",
+            "Dial-Failure Rollback"
+          ],
+          "steps": [
+            "Route through CAS(cur \u2192 cur + 1) (Rollback slot if dial throws)",
+            "Route through idle.poll(rem, NS) (TimeoutException if rem <= 0)"
+          ]
+        },
+        "cards": [
+          {
+            "label": "Dial-Failure Rollback",
+            "detail": "Always decrement totalCreated in catch if socket creation fails, or slots permanently leak."
+          },
+          {
+            "label": "System.nanoTime()",
+            "detail": "Use monotonic nanoTime() rather than currentTimeMillis() so NTP clock jumps never break timeouts."
+          }
+        ],
+        "summary": "Caption: CAS slot reservation prevents over-allocation while monotonic nanoTime deadlines enforce fail-fast backpressure.",
+        "caption": "Caption: CAS slot reservation prevents over-allocation while monotonic nanoTime deadlines enforce fail-fast backpressure.",
+        "imageUrl": "/diagrams/bounded-connection-pools/sections/stage-3/medium.png"
+      },
+      "sections": [
+        {
+          "id": "toctou-free-cas-reservation-deadline-bounded-wait",
+          "level": 2,
+          "title": "TOCTOU-Free CAS Reservation & Deadline-Bounded Wait",
+          "elements": [
+            {
+              "id": "toctou-free-cas-reservation-deadline-bounded-wait-el-01",
+              "type": "paragraph",
+              "markdownContent": "Prevent two threads from racing past maxSize and ensure callers fail fast after timeoutMs."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "If two threads both read `totalCreated.get() < maxSize` and dial without CAS, the pool silently exceeds `maxSize`!"
+                },
+                {
+                  "id": "foundation-el-02",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 TOCTOU-Free CAS Reservation & Deadline-Bounded Wait\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **TOCTOU-Free CAS Reservation & Deadline-Bounded Wait**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "code",
+                  "language": "java",
+                  "markdownContent": "```java\nint cur = totalCreated.get();\nif (cur < maxSize && totalCreated.compareAndSet(cur, cur + 1)) {\n try {\n return new PooledConn(this);\n } catch (RuntimeException e) {\n totalCreated.decrementAndGet(); // Never leak slot on dial failure!\n throw e;\n }\n}\n```"
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "In production deployments of Thread-Safe Bounded Connection Pool & Health Sweeper, watch how toctou-free cas reservation & deadline-bounded wait interacts with tail latency, retry amplification, and partial failures. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 TOCTOU-Free CAS Reservation & Deadline-Bounded Wait\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **TOCTOU-Free CAS Reservation & Deadline-Bounded Wait**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    },
+    {
+      "id": "stage-4",
+      "eyebrow": "Stage 4 \u00b7 Intermediate",
+      "title": "AutoCloseable Handle Pattern: Leak-Proof O(1) Return",
+      "level": "intermediate",
+      "purpose": "Guarantee borrowed connections return to the pool even when SQL queries or business logic throw exceptions.",
+      "explanation": {
+        "foundation": "Think of **AutoCloseable Handle Pattern: Leak-Proof O(1) Return** as the intuition layer for Thread-Safe Bounded Connection Pool & Health Sweeper: Guarantee borrowed connections return to the pool even when SQL queries or business logic throw exceptions.",
+        "core": "Relying on callers to manually call `pool.release(conn)` leads to leaked slots whenever an early `return` or exception occurs. Wrapping `PooledConn` with `AutoCloseable` (and an idempotent `AtomicBoolean closed` guard so double-close cannot push the same handle twice!) makes `try (var c = pool.borrow(50))` leak-proof.",
+        "deepDive": "Under heavy load or partial failure, autocloseable handle pattern: leak-proof o(1) return becomes a critical lever for predictable latency and correctness. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "Resource Safety",
+        "title": "Idempotent AutoCloseable Return Guard",
+        "graphNodes": [
+          {
+            "id": "try",
+            "label": "try (var c = pool.borrow(50))",
+            "role": "Caller uses handle",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "guard",
+            "label": "closed.compareAndSet(false, true)",
+            "role": "Prevents double-return",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "ret",
+            "label": "idle.offer(conn)",
+            "role": "O(1) return or destroyQuietly()",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "try",
+            "to": "guard",
+            "label": "Normal exit or exception"
+          },
+          {
+            "from": "guard",
+            "to": "ret",
+            "label": "Single release guaranteed"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Double-Close Bug",
+            "detail": "Without an idempotent flag, calling close() twice puts the same connection in the queue twice\u2014corrupting concurrent queries!"
+          },
+          {
+            "label": "Reset Clean State",
+            "detail": "Rollback any uncommitted transaction before offering the socket back to idle."
+          }
+        ],
+        "summary": "Caption: An idempotent AutoCloseable wrapper guarantees every borrowed slot is returned exactly once.",
+        "caption": "Caption: An idempotent AutoCloseable wrapper guarantees every borrowed slot is returned exactly once.",
+        "imageUrl": "/diagrams/bounded-connection-pools/sections/stage-4/medium.png"
+      },
+      "sections": [
+        {
+          "id": "autocloseable-handle-pattern-leak-proof-o-1-return",
+          "level": 2,
+          "title": "AutoCloseable Handle Pattern: Leak-Proof O(1) Return",
+          "elements": [
+            {
+              "id": "autocloseable-handle-pattern-leak-proof-o-1-return-el-01",
+              "type": "paragraph",
+              "markdownContent": "Guarantee borrowed connections return to the pool even when SQL queries or business logic throw exceptions."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 AutoCloseable Handle Pattern: Leak-Proof O(1) Return\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **AutoCloseable Handle Pattern: Leak-Proof O(1) Return**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Relying on callers to manually call `pool.release(conn)` leads to leaked slots whenever an early `return` or exception occurs. Wrapping `PooledConn` with `AutoCloseable` (and an idempotent `AtomicBoolean closed` guard so double-close cannot push the same handle twice!) makes `try (var c = pool.borrow(50))` leak-proof."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Under heavy load or partial failure, autocloseable handle pattern: leak-proof o(1) return becomes a critical lever for predictable latency and correctness. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 AutoCloseable Handle Pattern: Leak-Proof O(1) Return\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **AutoCloseable Handle Pattern: Leak-Proof O(1) Return**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    },
+    {
+      "id": "stage-5",
+      "eyebrow": "Stage 5 \u00b7 Intermediate",
+      "title": "Stale-Socket Defense: isAlive(), maxLifetime & Health Sweeper",
+      "level": "intermediate",
+      "purpose": "Evict half-open TCP sockets killed by NAT/firewall idle timeouts or DB restarts before callers hit errors.",
+      "explanation": {
+        "foundation": "Think of **Stale-Socket Defense: isAlive(), maxLifetime & Health Sweeper** as the intuition layer for Thread-Safe Bounded Connection Pool & Health Sweeper: Evict half-open TCP sockets killed by NAT/firewall idle timeouts or DB restarts before callers hit errors.",
+        "core": "Cloud load balancers and NAT gateways silently drop idle TCP connections after 60\u2013300 seconds without sending a FIN packet. Defend in two layers: (1) validate `conn.isAlive() && !conn.isExpired(maxLifetimeMs)` on borrow/return, and (2) run a periodic background Health Sweeper that drains expired idle sockets and decrements `totalCreated`.",
+        "deepDive": "Under heavy load or partial failure, stale-socket defense: isalive(), maxlifetime & health sweeper becomes a critical lever for predictable latency and correctness. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Liveness & Hygiene",
+        "title": "Borrow-Time Validation + Background Health Sweeper",
+        "before": {
+          "label": "Background Sweeper",
+          "metrics": [
+            "Runs every 30s on idle queue",
+            "Inspect idle handles"
+          ],
+          "steps": [
+            "Think of **Stale-Socket Defense: isAlive(), maxLifetime & Health Sweeper** as the intuition layer for Thread-S.",
+            "Traverse Background Sweeper without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "destroyQuietly() + decr",
+          "metrics": [
+            "Frees CAS slot for fresh dial",
+            "Jittered maxLifetime"
+          ],
+          "steps": [
+            "Route through isAlive() & !isExpired() (Enforce maxLifetimeMs)",
+            "Route through destroyQuietly() + decr (Frees CAS slot for fresh dial)"
+          ]
+        },
+        "cards": [
+          {
+            "label": "Jittered maxLifetime",
+            "detail": "Add +/-10% jitter to maxLifetimeMs so all 32 connections do not expire and re-dial simultaneously."
+          },
+          {
+            "label": "Fast Liveness Check",
+            "detail": "Skip full round-trip SELECT 1 if the socket was used within the last 500ms (HikariCP optimization)."
+          }
+        ],
+        "summary": "Caption: Combining borrow-time liveness checks with a jittered background sweeper eliminates stale-socket errors.",
+        "caption": "Caption: Combining borrow-time liveness checks with a jittered background sweeper eliminates stale-socket errors.",
+        "imageUrl": "/diagrams/bounded-connection-pools/sections/stage-5/medium.png"
+      },
+      "sections": [
+        {
+          "id": "stale-socket-defense-isalive-maxlifetime-health-sweeper",
+          "level": 2,
+          "title": "Stale-Socket Defense: isAlive(), maxLifetime & Health Sweeper",
+          "elements": [
+            {
+              "id": "stale-socket-defense-isalive-maxlifetime-health-sweeper-el-01",
+              "type": "paragraph",
+              "markdownContent": "Evict half-open TCP sockets killed by NAT/firewall idle timeouts or DB restarts before callers hit errors."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 Stale-Socket Defense: isAlive(), maxLifetime & Health Sweeper\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **Stale-Socket Defense: isAlive(), maxLifetime & Health Sweeper**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Cloud load balancers and NAT gateways silently drop idle TCP connections after 60\u2013300 seconds without sending a FIN packet. Defend in two layers: (1) validate `conn.isAlive() && !conn.isExpired(maxLifetimeMs)` on borrow/return, and (2) run a periodic background Health Sweeper that drains expired idle sockets and decrements `totalCreated`."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Under heavy load or partial failure, stale-socket defense: isalive(), maxlifetime & health sweeper becomes a critical lever for predictable latency and correctness. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 Stale-Socket Defense: isAlive(), maxLifetime & Health Sweeper\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **Stale-Socket Defense: isAlive(), maxLifetime & Health Sweeper**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    },
+    {
+      "id": "stage-6",
+      "eyebrow": "Stage 6 \u00b7 Advanced",
+      "title": "Python Equivalent: Bounded Queue + Context Manager",
+      "level": "advanced",
+      "purpose": "Implement the same bounded, leak-proof pool invariants in Python using queue.LifoQueue and contextlib.",
+      "explanation": {
+        "foundation": "In Python, `queue.LifoQueue(maxsize=C)` (or `asyncio.LifoQueue`) gives LIFO reuse\u2014keeping the hottest connections active so idle ones can be swept\u2014paired with a `threading.Lock` for slot counting and a `@contextmanager` for guaranteed return.",
+        "core": "```python\nimport queue, threading, time\nfrom contextlib import contextmanager\n\nclass BoundedPool:\n def __init__(self, max_size: int = 32):\n self._max = max_size\n self._created = 0\n self._lock = threading.Lock()\n self._idle: queue.LifoQueue = queue.LifoQueue(maxsize=max_size)",
+        "deepDive": "@contextmanager\n def borrow(self, timeout_s: float = 0.05):\n conn = self._acquire(timeout_s)\n try:\n yield conn\n finally:\n self._release(conn)\n```"
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "LIFO Reuse",
+        "title": "Python LifoQueue + Context Manager Pattern",
+        "actors": [
+          {
+            "id": "LifoQueue(maxsize=C)",
+            "label": "LifoQueue(maxsize=C)"
+          },
+          {
+            "id": "@contextmanager borrow()",
+            "label": "@contextmanager borrow()"
+          },
+          {
+            "id": "Cold Tail Eviction",
+            "label": "Cold Tail Eviction"
+          }
+        ],
+        "events": [
+          {
+            "from": "LifoQueue(maxsize=C)",
+            "to": "@contextmanager borrow()",
+            "label": "1. Acquire"
+          },
+          {
+            "from": "@contextmanager borrow()",
+            "to": "Cold Tail Eviction",
+            "label": "2. Cold sockets idle out"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Why LIFO > FIFO",
+            "detail": "LIFO concentrates traffic on a few warm sockets, letting unused ones hit idleTimeout cleanly."
+          },
+          {
+            "label": "Exception Safety",
+            "detail": "finally blocks execute even on KeyboardInterrupt or query exceptions."
+          }
+        ],
+        "summary": "Caption: LIFO pooling concentrates load on warm sockets while context managers guarantee exception-safe returns.",
+        "caption": "Caption: LIFO pooling concentrates load on warm sockets while context managers guarantee exception-safe returns.",
+        "imageUrl": "/diagrams/bounded-connection-pools/sections/stage-6/medium.png"
+      },
+      "sections": [
+        {
+          "id": "python-equivalent-bounded-queue-context-manager",
+          "level": 2,
+          "title": "Python Equivalent: Bounded Queue + Context Manager",
+          "elements": [
+            {
+              "id": "python-equivalent-bounded-queue-context-manager-el-01",
+              "type": "paragraph",
+              "markdownContent": "Implement the same bounded, leak-proof pool invariants in Python using queue.LifoQueue and contextlib."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 Python Equivalent: Bounded Queue + Context Manager\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **Python Equivalent: Bounded Queue + Context Manager**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "code",
+                  "language": "python",
+                  "markdownContent": "```python\nimport queue, threading, time\nfrom contextlib import contextmanager\n\nclass BoundedPool:\n def __init__(self, max_size: int = 32):\n self._max = max_size\n self._created = 0\n self._lock = threading.Lock()\n self._idle: queue.LifoQueue = queue.LifoQueue(maxsize=max_size)"
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "@contextmanager\n def borrow(self, timeout_s: float = 0.05):\n conn = self._acquire(timeout_s)\n try:\n yield conn\n finally:\n self._release(conn)"
+                },
+                {
+                  "id": "deep-dive-el-02",
+                  "type": "code",
+                  "markdownContent": "```"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 Python Equivalent: Bounded Queue + Context Manager\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **Python Equivalent: Bounded Queue + Context Manager**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    },
+    {
+      "id": "stage-7",
+      "eyebrow": "Stage 7 \u00b7 Advanced",
+      "title": "Graceful Shutdown, Metrics & Fail-Fast Shedding",
+      "level": "advanced",
+      "purpose": "Drain active connections cleanly on SIGTERM and expose pool saturation metrics before outages hit.",
+      "explanation": {
+        "foundation": "Think of **Graceful Shutdown, Metrics & Fail-Fast Shedding** as the intuition layer for Thread-Safe Bounded Connection Pool & Health Sweeper: Drain active connections cleanly on SIGTERM and expose pool saturation metrics before outages hit.",
+        "core": "During `close()`, mark the pool `shuttingDown = true` so new `borrow()` calls fail immediately, close all idle sockets, and let in-flight handles close on return. Export `pool_active_connections`, `pool_wait_queue_depth`, and `pool_borrow_timeout_total`\u2014if wait time exceeds SLO, shedding load with HTTP 503/429 protects the database from retry storms.",
+        "deepDive": "Under heavy load or partial failure, graceful shutdown, metrics & fail-fast shedding becomes a critical lever for predictable latency and correctness. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+      },
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "Production Hardening",
+        "title": "Shutdown Drain & Saturation Telemetry",
+        "states": [
+          {
+            "id": "sig",
+            "label": "POOLCLOSE__SIGTERM"
+          },
+          {
+            "id": "drain",
+            "label": "DRAIN_ACTIVE_HANDLES"
+          },
+          {
+            "id": "met",
+            "label": "PROMETHEUS_METRICS"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "sig",
+            "to": "drain",
+            "label": "Close idle immediately"
+          },
+          {
+            "from": "drain",
+            "to": "met",
+            "label": "Zero orphaned DB sockets"
+          }
+        ],
+        "cards": [
+          {
+            "label": "Fast-Fail Backpressure",
+            "detail": "A 50ms borrow timeout converts downstream DB stalls into fast 503s instead of thread-pool exhaustion."
+          },
+          {
+            "label": "Clean Draining",
+            "detail": "Destroying returned handles during shutdown prevents half-closed sockets on rolling deploys."
+          }
+        ],
+        "summary": "Caption: Rejecting new borrows on shutdown and alerting on borrow timeouts keeps rolling deploys and traffic spikes safe.",
+        "caption": "Caption: Rejecting new borrows on shutdown and alerting on borrow timeouts keeps rolling deploys and traffic spikes safe.",
+        "imageUrl": "/diagrams/bounded-connection-pools/sections/stage-7/medium.png"
+      },
+      "sections": [
+        {
+          "id": "graceful-shutdown-metrics-fail-fast-shedding",
+          "level": 2,
+          "title": "Graceful Shutdown, Metrics & Fail-Fast Shedding",
+          "elements": [
+            {
+              "id": "graceful-shutdown-metrics-fail-fast-shedding-el-01",
+              "type": "paragraph",
+              "markdownContent": "Drain active connections cleanly on SIGTERM and expose pool saturation metrics before outages hit."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 Graceful Shutdown, Metrics & Fail-Fast Shedding\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **Graceful Shutdown, Metrics & Fail-Fast Shedding**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "During `close()`, mark the pool `shuttingDown = true` so new `borrow()` calls fail immediately, close all idle sockets, and let in-flight handles close on return. Export `pool_active_connections`, `pool_wait_queue_depth`, and `pool_borrow_timeout_total`\u2014if wait time exceeds SLO, shedding load with HTTP 503/429 protects the database from retry storms."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Under heavy load or partial failure, graceful shutdown, metrics & fail-fast shedding becomes a critical lever for predictable latency and correctness. Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 Graceful Shutdown, Metrics & Fail-Fast Shedding\n\nThe accompanying section diagram for **bounded-connection-pools** illustrates the architectural boundary for **Graceful Shutdown, Metrics & Fail-Fast Shedding**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "kc-1",
+        "question": "Why must a bounded connection pool use an AtomicInteger CAS (compareAndSet) to reserve a slot before dialing a new connection?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Because ArrayBlockingQueue cannot store more than 10 items.",
+            "correct": false,
+            "feedback": "Incorrect: ArrayBlockingQueue supports arbitrary fixed capacity C."
+          },
+          {
+            "id": "b",
+            "text": "To prevent a TOCTOU race where multiple threads simultaneously observe totalCreated < maxSize and dial more than C sockets.",
+            "correct": true,
+            "feedback": "Correct: Without atomic CAS reservation, concurrent threads can all pass the < maxSize check and exceed the DB connection cap."
+          },
+          {
+            "id": "c",
+            "text": "Because CAS automatically encrypts TLS handshakes.",
+            "correct": false,
+            "feedback": "Incorrect: CAS is a CPU synchronization primitive, not a TLS cipher."
+          },
+          {
+            "id": "d",
+            "text": "To disable borrow timeouts.",
+            "correct": false,
+            "feedback": "Incorrect: Borrow timeouts are enforced via poll(rem, NS)."
+          }
+        ],
+        "explanation": "Atomic CAS reservation eliminates the check-then-act race so total physical sockets never exceed maxSize C."
+      },
+      {
+        "id": "kc-2",
+        "question": "In `borrow(timeoutMs)`, what happens if `new PooledConn(this)` throws an exception after `totalCreated.compareAndSet(cur, cur + 1)` succeeded?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Nothing needs to be done because Java's GC resets AtomicInteger.",
+            "correct": false,
+            "feedback": "Incorrect: GC does not decrement an AtomicInteger field on the pool."
+          },
+          {
+            "id": "b",
+            "text": "The pool automatically increases maxSize by 1.",
+            "correct": false,
+            "feedback": "Incorrect: maxSize is fixed."
+          },
+          {
+            "id": "c",
+            "text": "You must call totalCreated.decrementAndGet() in a catch/finally block, otherwise that pool slot is permanently leaked.",
+            "correct": true,
+            "feedback": "Correct: Failing to decrement totalCreated on dial failure permanently reduces effective pool capacity."
+          },
+          {
+            "id": "d",
+            "text": "The thread retries forever without checking the deadline.",
+            "correct": false,
+            "feedback": "Incorrect: Retrying forever violates the bounded timeoutMs contract."
+          }
+        ],
+        "explanation": "Every failed connection dial after a successful CAS increment must decrement totalCreated so capacity is never leaked."
+      },
+      {
+        "id": "kc-3",
+        "question": "Why should `PooledConn.close()` use an idempotent `AtomicBoolean closed` guard before calling `pool.release(this)`?",
+        "options": [
+          {
+            "id": "a",
+            "text": "To prevent a buggy caller calling close() twice from inserting the same connection handle into the idle queue twice.",
+            "correct": true,
+            "feedback": "Correct: Duplicate queue insertion would hand the same socket to two concurrent worker threads simultaneously."
+          },
+          {
+            "id": "b",
+            "text": "To make TCP handshakes faster.",
+            "correct": false,
+            "feedback": "Incorrect: close() returns an existing pooled connection rather than dialing."
+          },
+          {
+            "id": "c",
+            "text": "To bypass maxLifetimeMs expiration.",
+            "correct": false,
+            "feedback": "Incorrect: Expired connections are destroyed during release(), not bypassed."
+          },
+          {
+            "id": "d",
+            "text": "Because try-with-resources cannot call close().",
+            "correct": false,
+            "feedback": "Incorrect: try-with-resources automatically invokes close() on exit."
+          }
+        ],
+        "explanation": "An idempotent closed guard ensures calling close() multiple times never enqueues the same connection handle twice."
+      },
+      {
+        "id": "kc-bounded-connection-pools-4",
+        "question": "In a Principal/Staff interview discussing Thread-Safe Bounded Connection Pool & Health Sweeper under PRIME, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "PRIME prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      },
+      {
+        "id": "thread-safe-connection-pool-lld-kc-1",
+        "question": "How does a bounded pool prevent DB max_connections crashes (Check 1)?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Infinite retries",
+            "correct": false,
+            "feedback": "A CAS counter strictly caps total open connections at C."
+          },
+          {
+            "id": "b",
+            "text": "CAS cap + bounded ArrayBlockingQueue + borrow timeout",
+            "correct": true,
+            "feedback": "Correct! A CAS counter strictly caps total open connections at C."
+          },
+          {
+            "id": "c",
+            "text": "New socket per query",
+            "correct": false,
+            "feedback": "A CAS counter strictly caps total open connections at C."
+          },
+          {
+            "id": "d",
+            "text": "Disable TLS",
+            "correct": false,
+            "feedback": "A CAS counter strictly caps total open connections at C."
+          }
+        ],
+        "explanation": "A CAS counter strictly caps total open connections at C."
+      },
+      {
+        "id": "thread-safe-connection-pool-lld-kc-2",
+        "question": "How does a bounded pool prevent DB max_connections crashes (Check 2)?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Infinite retries",
+            "correct": false,
+            "feedback": "A CAS counter strictly caps total open connections at C."
+          },
+          {
+            "id": "b",
+            "text": "CAS cap + bounded ArrayBlockingQueue + borrow timeout",
+            "correct": true,
+            "feedback": "Correct! A CAS counter strictly caps total open connections at C."
+          },
+          {
+            "id": "c",
+            "text": "New socket per query",
+            "correct": false,
+            "feedback": "A CAS counter strictly caps total open connections at C."
+          },
+          {
+            "id": "d",
+            "text": "Disable TLS",
+            "correct": false,
+            "feedback": "A CAS counter strictly caps total open connections at C."
+          }
+        ],
+        "explanation": "A CAS counter strictly caps total open connections at C."
+      },
+      {
+        "id": "thread-safe-connection-pool-lld-kc-3",
+        "question": "How does a bounded pool prevent DB max_connections crashes (Check 3)?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Infinite retries",
+            "correct": false,
+            "feedback": "A CAS counter strictly caps total open connections at C."
+          },
+          {
+            "id": "b",
+            "text": "CAS cap + bounded ArrayBlockingQueue + borrow timeout",
+            "correct": true,
+            "feedback": "Correct! A CAS counter strictly caps total open connections at C."
+          },
+          {
+            "id": "c",
+            "text": "New socket per query",
+            "correct": false,
+            "feedback": "A CAS counter strictly caps total open connections at C."
+          },
+          {
+            "id": "d",
+            "text": "Disable TLS",
+            "correct": false,
+            "feedback": "A CAS counter strictly caps total open connections at C."
+          }
+        ],
+        "explanation": "A CAS counter strictly caps total open connections at C."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "A connection pool keeps a small, fixed set of open database sockets in a thread-safe queue so 500 threads can share 32 connections without crashing the database.",
+      "keyTakeaway": "If replicas diverge under asymmetric network delays, capping physical sockets with CAS before dialing and wrapping borrowed handles in AutoCloseable guarantees strict O(C) resource bounds even under exceptions and 10x traffic bursts.",
+      "byteSummary": "Opening a fresh database socket for every request is slow and overwhelms the database. A bounded pool reuses up to C=32 open connections in an ArrayBlockingQueue and automatically returns each one when the query finishes."
+    },
+    "intermediate": {
+      "summary": "Combine ArrayBlockingQueue(C), AtomicInteger CAS slot reservation, nanoTime deadline polling, idempotent AutoCloseable return, and maxLifetime sweeping.",
+      "keyTakeaway": "If replicas diverge under asymmetric network delays, capping physical sockets with CAS before dialing and wrapping borrowed handles in AutoCloseable guarantees strict O(C) resource bounds even under exceptions and 10x traffic bursts.",
+      "byteSummary": "Using CAS prevents TOCTOU over-allocation, monotonic nanoTime() deadlines enforce fail-fast backpressure, and borrow-time liveness + background sweeping eliminate half-open NAT/firewall socket failures."
+    },
+    "advanced": {
+      "summary": "Production pools add LIFO reuse for idle tail eviction, jittered maxLifetime to avoid thundering-herd re-dials, dial-failure CAS rollback, and graceful shutdown draining.",
+      "keyTakeaway": "If replicas diverge under asymmetric network delays, capping physical sockets with CAS before dialing and wrapping borrowed handles in AutoCloseable guarantees strict O(C) resource bounds even under exceptions and 10x traffic bursts.",
+      "byteSummary": "At 2,000+ req/s, subtle bugs\u2014such as missing totalCreated decrements on dial exceptions, double-close queue duplication, or synchronized maxLifetime expirations\u2014cause outages; guarding every invariant keeps p99 latency flat."
+    }
+  },
+  "pedagogicalFramework": "PRIME",
+  "simulation": {
+    "title": "Thread-Safe Bounded Connection Pool & Health Sweeper \u2014 Interactive Walkthrough",
+    "nodes": [
+      {
+        "id": "prod",
+        "label": "Producers",
+        "role": "Concurrent Tasks"
+      },
+      {
+        "id": "queue",
+        "label": "Bounded Queue",
+        "role": "Backpressure Gate"
+      },
+      {
+        "id": "pool",
+        "label": "Worker Pool",
+        "role": "Isolated Threads"
+      },
+      {
+        "id": "sink",
+        "label": "Shared Memory",
+        "role": "CAS / Padded State"
+      }
+    ],
+    "edges": [
+      {
+        "from": "prod",
+        "to": "queue",
+        "label": "offer(task)"
+      },
+      {
+        "from": "queue",
+        "to": "pool",
+        "label": "dispatch"
+      },
+      {
+        "from": "pool",
+        "to": "sink",
+        "label": "CAS update"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "The Per-Request Handshake & Unbounded Pool Trap",
+        "actionLabel": "offer(task)",
+        "status": "healthy",
+        "activeNodeIds": [
+          "prod",
+          "queue"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "phase": "offer(task)",
+          "p99_ms": 6,
+          "status": "nominal"
+        },
+        "explanation": "Producers sends work to Bounded Queue (The Per-Request Handshake & Unbounded Pool Trap)."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Fixed-Capacity ArrayBlockingQueue & Lazy Slot Reservation",
+        "actionLabel": "dispatch",
+        "status": "healthy",
+        "activeNodeIds": [
+          "queue",
+          "pool"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "phase": "dispatch",
+          "p99_ms": 14,
+          "throughput": "peak"
+        },
+        "explanation": "Bounded Queue coordinates with Worker Pool while preserving the core invariant (Fixed-Capacity ArrayBlockingQueue & Lazy Slot Reservation)."
+      },
+      {
+        "stepNumber": 3,
+        "title": "TOCTOU-Free CAS Reservation & Deadline-Bounded Wait",
+        "actionLabel": "Handle spike or partial fault",
+        "status": "warning",
+        "activeNodeIds": [
+          "pool",
+          "sink"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Contention / Fallback",
+          "p99_ms": 48,
+          "guarded": "true"
+        },
+        "explanation": "Under load skew or dependency lag, Shared Memory absorbs pressure without cascading (TOCTOU-Free CAS Reservation & Deadline-Bounded Wait)."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Graceful Shutdown, Metrics & Fail-Fast Shedding",
+        "actionLabel": "Converge within SLO",
+        "status": "healthy",
+        "activeNodeIds": [
+          "prod",
+          "queue",
+          "pool",
+          "sink"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "phase": "Converged",
+          "p99_ms": 9,
+          "errors": 0
+        },
+        "explanation": "The system stabilizes cleanly within its latency and correctness budget (Graceful Shutdown, Metrics & Fail-Fast Shedding)."
+      }
+    ]
+  },
+  "prerequisites": [
+    {
+      "title": "PRIME Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Thread-Safe Bounded Connection Pool & Health Sweeper before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ]
+}

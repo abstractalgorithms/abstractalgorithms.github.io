@@ -1,0 +1,975 @@
+{
+  "id": "redis",
+  "slug": "redis",
+  "title": "Redis & In-Memory Data Structures",
+  "pedagogicalFramework": "SCOPE",
+  "spark": {
+    "summary": "Treating Redis like a bottomless key-value dump—running `KEYS *`, calling `DEL` on a 5M-member Sorted Set, omitting jitter on cache TTLs, or letting a celebrity key hammer one cluster shard—freezes the single-threaded event loop and triggers cascading database stampedes. Mastering Redis requires exploiting single-threaded atomic data structures (`ZSET`, `HyperLogLog`, Lua scripts), non-blocking `UNLINK`/`SCAN`, singleflight stampede locks, and `maxmemory` eviction discipline.",
+    "keyTakeaway": "When operating Redis in production, keep command time complexity O(1) or O(log N) on bounded keys, replace blocking `DEL`/`KEYS` with `UNLINK`/`SCAN`, and protect hot keys and cache misses with singleflight request coalescing and jittered TTLs so the single-threaded event loop never stalls.",
+    "byteSummary": "Redis achieves ~100K+ ops/sec per core at sub-millisecond latency by executing commands sequentially on a single main event loop over in-memory data structures—eliminating lock contention and context switches.\n\nBecause one thread serves every client on that shard, a single `O(N)` command (`KEYS *`, `SMEMBERS` on a 1M-element set, or synchronous `DEL` on a multi-megabyte key) blocks all other requests for hundreds of milliseconds.\n\nProduction Redis engineering centers on four invariants: (1) bounding key sizes and using `UNLINK` + `SCAN`, (2) preventing cache stampedes and penetration with singleflight locks, jittered TTLs, and Bloom filters, (3) avoiding `fork()` copy-on-write OOM spikes during RDB/AOF rewrites by capping maxmemory at ~65–70% of host RAM, and (4) isolating hot keys via local L1 micro-caches or key salting."
+  },
+  "domain": {
+    "purpose": "Design, shard, and operate high-throughput Redis caches, rate limiters, leaderboards, and distributed coordination tiers without event-loop stalls, fork OOMs, or cache stampedes.",
+    "audience": [
+      "Backend & Systems Engineers",
+      "Staff/Principal Architects",
+      "Distributed Systems Interview Candidates"
+    ]
+  },
+  "prerequisites": [
+    {
+      "title": "Single-Threaded Event Loop & Command Time Complexity",
+      "summary": "Redis multiplexes network I/O via epoll/kqueue on one command thread; any O(N) command on a large collection stalls every concurrent client on that shard."
+    },
+    {
+      "title": "RDB/AOF Persistence & Linux fork() Copy-on-Write Physics",
+      "summary": "Background snapshots fork the Redis process; under heavy write traffic, OS page-table duplication can double physical RAM consumption and trigger OOMKill."
+    }
+  ],
+  "learningJourney": [
+    {
+      "id": "01-single-threaded-event-loop-physics",
+      "eyebrow": "STAGE 01 · SHIFT IN MINDSET & EVENT-LOOP PHYSICS",
+      "title": "Why One Slow Command Freezes 50,000 Concurrent Clients",
+      "level": "foundation",
+      "purpose": "Understand epoll multiplexing, O(1)/O(log N) command budgets, and non-blocking UNLINK/SCAN.",
+      "explanation": {
+        "foundation": "Redis uses I/O threads for socket read/write parsing in modern versions, but **command execution remains single-threaded** so complex data structures (`ZSET` skip lists, `Hash`, `Stream`, `Geo`) mutate atomically without mutexes.",
+        "core": "If a shard executes 80,000 `GET`s/sec (~12 microseconds each), a single `KEYS user:*` scan over 10M keys takes ~400 ms—queuing **32,000 client requests** behind it and spiking p99 latency across the entire microservice tier.\n\n- Replace `KEYS` with cursor-based `SCAN 0 MATCH user:* COUNT 100`.\n- Replace `DEL big_zset` with `UNLINK big_zset` (unlinks key from dict in O(1) and frees memory asynchronously on a background bio-thread).\n- Replace `SMEMBERS` / `HGETALL` on large collections with `SSCAN` / `HSCAN` or bounded `ZRANGE`.",
+        "deepDive": "**Pipelining & Lua Atomicity**: Grouping 50 commands into one TCP pipeline cuts network RTT overhead by 50x, while `EVALSHA` Lua scripts execute multi-step check-and-set invariants atomically—provided scripts stay under ~1 ms. On a 0.5 ms intra-AZ RTT, 50 sequential commands spend ~25 ms on network round-trips versus ~0.5–1 ms pipelined; any Lua script exceeding `lua-time-limit` (default 5,000 ms) blocks all other clients until `SCRIPT KILL` or `SHUTDOWN NOSAVE`."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "BLOCKING O(N) VS. NON-BLOCKING O(1) COMMANDS",
+        "title": "Protecting the Single-Threaded Redis Event Loop From Head-of-Line Stalls",
+        "before": {
+          "label": "Blocking DEL & Unbounded KEYS *",
+          "metrics": [
+            "400 ms event-loop freeze",
+            "32,000 queued requests",
+            "p99 timeout cascade"
+          ],
+          "steps": [
+            "Client runs DEL on 2M-item ZSET",
+            "Main thread frees 2M skip-list nodes synchronously",
+            "All concurrent GET/SET calls stall"
+          ]
+        },
+        "after": {
+          "label": "UNLINK + Cursor SCAN + Pipelining",
+          "metrics": [
+            "<0.1 ms main-thread unblock",
+            "Async background deallocation",
+            "Predictable <1 ms p99"
+          ],
+          "steps": [
+            "Client runs UNLINK big_key (O(1) pointer detach)",
+            "Background bio-thread reclaims RAM off-loop",
+            "Main event loop serves 80K ops/s uninterrupted"
+          ]
+        }
+      },
+      "sections": [
+        {
+          "id": "why-one-slow-command-freezes-50-000-concurrent-clients",
+          "level": 2,
+          "title": "Why One Slow Command Freezes 50,000 Concurrent Clients",
+          "elements": [
+            {
+              "id": "why-one-slow-command-freezes-50-000-concurrent-clients-el-01",
+              "type": "paragraph",
+              "markdownContent": "Understand epoll multiplexing, O(1)/O(log N) command budgets, and non-blocking UNLINK/SCAN."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Redis uses I/O threads for socket read/write parsing in modern versions, but **command execution remains single-threaded** so complex data structures (`ZSET` skip lists, `Hash`, `Stream`, `Geo`) mutate atomically without mutexes."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "If a shard executes 80,000 `GET`s/sec (~12 microseconds each), a single `KEYS user:*` scan over 10M keys takes ~400 ms—queuing **32,000 client requests** behind it and spiking p99 latency across the entire microservice tier."
+                },
+                {
+                  "id": "core-mechanics-el-02",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- Replace `KEYS` with cursor-based `SCAN 0 MATCH user:* COUNT 100`.\n- Replace `DEL big_zset` with `UNLINK big_zset` (unlinks key from dict in O(1) and frees memory asynchronously on a background bio-thread).\n- Replace `SMEMBERS` / `HGETALL` on large collections with `SSCAN` / `HSCAN` or bounded `ZRANGE`."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "**Pipelining & Lua Atomicity**: Grouping 50 commands into one TCP pipeline cuts network RTT overhead by 50x, while `EVALSHA` Lua scripts execute multi-step check-and-set invariants atomically—provided scripts stay under ~1 ms. On a 0.5 ms intra-AZ RTT, 50 sequential commands spend ~25 ms on network round-trips versus ~0.5–1 ms pipelined; any Lua script exceeding `lua-time-limit` (default 5,000 ms) blocks all other clients until `SCRIPT KILL` or `SHUTDOWN NOSAVE`."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "02-cache-stampede-penetration-avalanche",
+      "eyebrow": "STAGE 02 · CORE PRIMITIVES & CACHE FAILURE MODES",
+      "title": "Defending Against Cache Stampede, Avalanche & Penetration",
+      "level": "core",
+      "purpose": "Eliminate thundering herds when hot keys expire, clusters restart, or attackers query non-existent IDs.",
+      "explanation": {
+        "foundation": "Three distinct cache failure modes bring down backing SQL databases:\n1. **Cache Stampede (Dogpile)**: A viral key expires at `12:00:00`, and 5,000 concurrent threads miss Redis simultaneously and hammer PostgreSQL with the exact same query.\n2. **Cache Avalanche**: 100,000 keys loaded during a batch job share an identical `TTL = 3600s`, expiring in the exact same second.\n3. **Cache Penetration**: Attackers query `GET /users/non_existent_999999` which misses both Redis and SQL every single time.",
+        "core": "**Production Defenses**:\n- **Singleflight / Mutex Coalescing**: Only one thread acquires a short Redis lock (`SET lock:{key} token NX PX 2000`) to recompute from DB while peers wait briefly or read stale-while-revalidate values.\n- **Jittered TTLs**: Always set `ttl = base_ttl + random(0, 0.2 * base_ttl)`.\n- **Negative Caching + Bloom Filter**: Cache `NULL` sentinels (`TTL = 30s`) and check an in-memory/RedisBloom filter before querying SQL on unknown IDs.",
+        "deepDive": "**Eviction Policy Discipline**: For pure caches, configure `maxmemory-policy allkeys-lfu` (Least Frequently Used) so one-off batch scans do not evict hot working-set keys; for persistent rate limiters/queues, use `noeviction` so Redis returns explicit OOM errors instead of silently dropping lock keys."
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "SINGLEFLIGHT STAMPEDE PROTECTION",
+        "title": "Coalescing 5,000 Concurrent Cache Misses Into One Database Query",
+        "actors": [
+          {
+            "id": "5,000 App Threads",
+            "label": "5,000 App Threads"
+          },
+          {
+            "id": "Redis Cache",
+            "label": "Redis Cache"
+          },
+          {
+            "id": "PostgreSQL Primary",
+            "label": "PostgreSQL Primary"
+          }
+        ],
+        "events": [
+          {
+            "from": "5,000 App Threads",
+            "to": "Redis Cache",
+            "label": "1. Key 'hot:feed' expires → 5,000 cache misses"
+          },
+          {
+            "from": "5,000 App Threads",
+            "to": "Redis Cache",
+            "label": "2. SET lock:hot:feed NX PX 2000 → Thread #1 wins"
+          },
+          {
+            "from": "5,000 App Threads",
+            "to": "PostgreSQL Primary",
+            "label": "3. Only Thread #1 queries SQL (4,999 wait/serve stale)"
+          },
+          {
+            "from": "PostgreSQL Primary",
+            "to": "Redis Cache",
+            "label": "4. Thread #1 populates Redis with jittered TTL → all 5,000 succeed"
+          }
+        ],
+        "summary": "Distributed singleflight locking prevents cache expirations from turning into database DDoS attacks."
+      },
+      "sections": [
+        {
+          "id": "defending-against-cache-stampede-avalanche-penetration",
+          "level": 2,
+          "title": "Defending Against Cache Stampede, Avalanche & Penetration",
+          "elements": [
+            {
+              "id": "defending-against-cache-stampede-avalanche-penetration-el-01",
+              "type": "paragraph",
+              "markdownContent": "Eliminate thundering herds when hot keys expire, clusters restart, or attackers query non-existent IDs."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Three distinct cache failure modes bring down backing SQL databases:"
+                },
+                {
+                  "id": "foundation-el-02",
+                  "type": "list",
+                  "ordered": true,
+                  "markdownContent": "1. **Cache Stampede (Dogpile)**: A viral key expires at `12:00:00`, and 5,000 concurrent threads miss Redis simultaneously and hammer PostgreSQL with the exact same query.\n2. **Cache Avalanche**: 100,000 keys loaded during a batch job share an identical `TTL = 3600s`, expiring in the exact same second.\n3. **Cache Penetration**: Attackers query `GET /users/non_existent_999999` which misses both Redis and SQL every single time."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "**Production Defenses**:"
+                },
+                {
+                  "id": "core-mechanics-el-02",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- **Singleflight / Mutex Coalescing**: Only one thread acquires a short Redis lock (`SET lock:{key} token NX PX 2000`) to recompute from DB while peers wait briefly or read stale-while-revalidate values.\n- **Jittered TTLs**: Always set `ttl = base_ttl + random(0, 0.2 * base_ttl)`.\n- **Negative Caching + Bloom Filter**: Cache `NULL` sentinels (`TTL = 30s`) and check an in-memory/RedisBloom filter before querying SQL on unknown IDs."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "**Eviction Policy Discipline**: For pure caches, configure `maxmemory-policy allkeys-lfu` (Least Frequently Used) so one-off batch scans do not evict hot working-set keys; for persistent rate limiters/queues, use `noeviction` so Redis returns explicit OOM errors instead of silently dropping lock keys."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "03-atomic-lua-rate-limiter-code",
+      "eyebrow": "STAGE 03 · INVARIANT & ATOMIC LUA IMPLEMENTATION",
+      "title": "Atomic Sliding-Window Rate Limiter & Safe Lock Release in Python + Lua",
+      "level": "core",
+      "purpose": "Eliminate check-then-act race conditions in distributed rate limiters and locks using atomic Lua scripts.",
+      "explanation": {
+        "foundation": "Running `GET count` in Python followed by `INCR count` and `EXPIRE count 60` is non-atomic: if the client crashes between `INCR` and `EXPIRE`, the key persists forever without a TTL, permanently locking out the user.",
+        "core": "```python\nimport time\nimport uuid\nimport redis\n\n# Atomic sliding-window check-and-increment in Redis Lua\nATOMIC_SLIDING_WINDOW_LUA = \"\"\"\nlocal key = KEYS[1]\nlocal now_ms = tonumber(ARGV[1])\nlocal window_ms = tonumber(ARGV[2])\nlocal limit = tonumber(ARGV[3])\nlocal member = ARGV[4]\n\nredis.call('ZREMRANGEBYSCORE', key, '-inf', now_ms - window_ms)\nlocal current = redis.call('ZCARD', key)\nif current >= limit then\n return 0\nend\nredis.call('ZADD', key, now_ms, member)\nredis.call('PEXPIRE', key, window_ms)\nreturn 1\n\"\"\"\n\n# Atomic compare-and-delete lock release so a slow worker never deletes another worker's lock\nSAFE_UNLOCK_LUA = \"\"\"\nif redis.call('GET', KEYS[1]) == ARGV[1] then\n return redis.call('DEL', KEYS[1])\nelse\n return 0\nend\n\"\"\"\n\ndef allow_request(redis_client, tenant_id: str, limit_per_min: int = 100) -> bool:\n if not tenant_id or limit_per_min <= 0:\n raise ValueError(\"tenant_id must be non-empty and limit_per_min must be > 0\")\n now_ms = int(time.time() * 1000)\n member = f\"{now_ms}:{uuid.uuid4().hex[:8]}\"\n script = redis_client.register_script(ATOMIC_SLIDING_WINDOW_LUA)\n try:\n allowed = script(keys=[f\"rl:{tenant_id}\"], args=[now_ms, 60_000, limit_per_min, member])\n return int(allowed) == 1\n except redis.exceptions.RedisError:\n # Fail-open on transient Redis timeout to protect availability; alert on fallback rate\n return True\n```",
+        "deepDive": "**Production Case Study (Stripe API Rate Limiter)** & Clock/Degradation Physics: Stripe uses Redis-backed token-bucket rate limiters where read-modify-write state transitions must be atomic across concurrent API servers; executing the check-and-decrement inside Redis avoids race windows that would let bursty clients bypass limits, accepting a single-shard Redis RTT on the request path in exchange for consistent HTTP `429` protection.\n\n- Note two subtle production edges: (1) passing client wall-clock `time.time()` exposes the window to **NTP clock drift** across stateless app nodes (use Redis `TIME` inside Lua if sub-second skew matters), and (2) split **graceful degradation** by endpoint criticality—fail-open on general read APIs, but fall back to a bounded in-process token bucket on login/payment endpoints.\n- Similarly, `SAFE_UNLOCK_LUA` compares the owner's unique UUID token before calling `DEL` so a worker recovering from a 40-second GC pause never deletes a lock acquired by a second worker."
+      },
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "ATOMIC LUA EXECUTION",
+        "title": "Executing Multi-Step Check-and-Mutate Without Race Windows",
+        "states": [
+          {
+            "id": "s1",
+            "label": "1_ZREMRANGEBYSCORE"
+          },
+          {
+            "id": "s2",
+            "label": "2_ZCARD_LIMIT_CHECK"
+          },
+          {
+            "id": "s3",
+            "label": "3_ZADD__PEXPIRE"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "s1",
+            "to": "s2",
+            "label": "flow"
+          },
+          {
+            "from": "s2",
+            "to": "s3",
+            "label": "flow"
+          }
+        ],
+        "cards": [
+          {
+            "title": "Zero Orphan Keys",
+            "body": "PEXPIRE always executes inside the same atomic Lua step as ZADD."
+          },
+          {
+            "title": "O(log N) Bounded Cost",
+            "body": "Rate limit buckets hold at most `limit` members (e.g. 100 items)."
+          }
+        ],
+        "summary": "Lua scripting guarantees check-and-set atomicity on the single-threaded event loop without distributed locks."
+      },
+      "sections": [
+        {
+          "id": "atomic-sliding-window-rate-limiter-safe-lock-release-in-python-lua",
+          "level": 2,
+          "title": "Atomic Sliding-Window Rate Limiter & Safe Lock Release in Python + Lua",
+          "elements": [
+            {
+              "id": "atomic-sliding-window-rate-limiter-safe-lock-release-in-python-lua-el-01",
+              "type": "paragraph",
+              "markdownContent": "Eliminate check-then-act race conditions in distributed rate limiters and locks using atomic Lua scripts."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Running `GET count` in Python followed by `INCR count` and `EXPIRE count 60` is non-atomic: if the client crashes between `INCR` and `EXPIRE`, the key persists forever without a TTL, permanently locking out the user."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "code",
+                  "language": "python",
+                  "markdownContent": "```python\nimport time\nimport uuid\nimport redis\n\n# Atomic sliding-window check-and-increment in Redis Lua\nATOMIC_SLIDING_WINDOW_LUA = \"\"\"\nlocal key = KEYS[1]\nlocal now_ms = tonumber(ARGV[1])\nlocal window_ms = tonumber(ARGV[2])\nlocal limit = tonumber(ARGV[3])\nlocal member = ARGV[4]\n\nredis.call('ZREMRANGEBYSCORE', key, '-inf', now_ms - window_ms)\nlocal current = redis.call('ZCARD', key)\nif current >= limit then\n return 0\nend\nredis.call('ZADD', key, now_ms, member)\nredis.call('PEXPIRE', key, window_ms)\nreturn 1\n\"\"\"\n\n# Atomic compare-and-delete lock release so a slow worker never deletes another worker's lock\nSAFE_UNLOCK_LUA = \"\"\"\nif redis.call('GET', KEYS[1]) == ARGV[1] then\n return redis.call('DEL', KEYS[1])\nelse\n return 0\nend\n\"\"\"\n\ndef allow_request(redis_client, tenant_id: str, limit_per_min: int = 100) -> bool:\n if not tenant_id or limit_per_min <= 0:\n raise ValueError(\"tenant_id must be non-empty and limit_per_min must be > 0\")\n now_ms = int(time.time() * 1000)\n member = f\"{now_ms}:{uuid.uuid4().hex[:8]}\"\n script = redis_client.register_script(ATOMIC_SLIDING_WINDOW_LUA)\n try:\n allowed = script(keys=[f\"rl:{tenant_id}\"], args=[now_ms, 60_000, limit_per_min, member])\n return int(allowed) == 1\n except redis.exceptions.RedisError:\n # Fail-open on transient Redis timeout to protect availability; alert on fallback rate\n return True\n```"
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "**Production Case Study (Stripe API Rate Limiter)** & Clock/Degradation Physics: Stripe uses Redis-backed token-bucket rate limiters where read-modify-write state transitions must be atomic across concurrent API servers; executing the check-and-decrement inside Redis avoids race windows that would let bursty clients bypass limits, accepting a single-shard Redis RTT on the request path in exchange for consistent HTTP `429` protection."
+                },
+                {
+                  "id": "deep-dive-el-02",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- Note two subtle production edges: (1) passing client wall-clock `time.time()` exposes the window to **NTP clock drift** across stateless app nodes (use Redis `TIME` inside Lua if sub-second skew matters), and (2) split **graceful degradation** by endpoint criticality—fail-open on general read APIs, but fall back to a bounded in-process token bucket on login/payment endpoints.\n- Similarly, `SAFE_UNLOCK_LUA` compares the owner's unique UUID token before calling `DEL` so a worker recovering from a 40-second GC pause never deletes a lock acquired by a second worker."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "04-redis-cluster-hot-keys-and-fork-oom",
+      "eyebrow": "STAGE 04 · MECHANICS AT SCALE",
+      "title": "Redis Cluster 16,384 Hash Slots, Hot Keys & fork() Memory Headroom",
+      "level": "deepDive",
+      "purpose": "Scale across Redis Cluster shards, mitigate celebrity hot keys, and prevent BGSAVE/AOF fork OOM kills.",
+      "explanation": {
+        "foundation": "**Redis Cluster** partitions the keyspace across **16,384 CRC16 hash slots** (`CRC16(key) % 16384`). Multi-key commands (`MGET`, Lua scripts) require all keys to hash to the same slot using **hash tags** (`{user:42}:profile`, `{user:42}:cart`).",
+        "core": "- **Hot-Key Saturation**: If 100,000 RPS hit a single key (`config:global_flags`), all 100K RPS route to one shard and saturate its single CPU thread. Mitigate by caching hot read keys in application-local L1 memory (`Caffeine` / `functools.lru_cache` with 1–5s TTL) or key salting across shards (`config:global_flags:0`..`config:global_flags:15`).\n- **Persistence `fork()` OOM Trap**: When `BGSAVE` or AOF rewrite forks on a 32 GB box holding 28 GB of Redis data, copy-on-write page duplication during heavy writes pushes RAM past 32 GB and triggers Linux OOMKiller. Always cap `maxmemory` at **65–70% of physical RAM**.",
+        "deepDive": "**Production Case Study (Instagram Hash Bucketing)**: Storing hundreds of millions of small string keys wastes 70–80% of RAM on per-key dictionary pointers.\n\n- Instagram collapsed millions of ID mappings into 1,000-item Redis Hashes sized below `hash-max-ziplist-entries` (`512`) and `hash-max-ziplist-value` (`64` bytes; `listpack` in modern Redis), packing entries into contiguous byte arrays to cut memory by an order of magnitude at the trade-off of key-bucketing logic in the app tier.\n- Also use `WAIT` only when necessary: Redis asynchronous replication cannot guarantee strict linearizability across network partitions (use etcd/Consul/ZooKeeper for strict consensus locks)."
+      },
+      "decisionFramework": {
+        "problem": "How to stop a viral feature-flag key receiving 120,000 GET/sec from saturating a single Redis Cluster primary shard.",
+        "naiveSolution": "Add 10 more shards to the Redis Cluster.",
+        "whyItFails": "A single key hashes to exactly one CRC16 slot on one shard, so adding shards leaves 100% of those 120,000 GET/sec hitting the exact same primary.",
+        "alternatives": "Compare adding cluster shards, routing reads to replicas, and L1 in-process micro-caching (2s TTL) + read-replica salting.",
+        "decision": "Add a bounded in-process L1 cache (`TTL = 2s`, max 10,000 keys) in the stateless API tier (absorbing >99% of identical hot-key reads in nanoseconds) and distribute residual cache misses across read replicas.",
+        "tradeOffs": "Cuts Redis shard CPU from 100% to <2% in exchange for up to 2 seconds of propagation delay on flag updates."
+      },
+      "decisionExercise": {
+        "prompt": "Your 32 GB Redis primary holds 27 GB of data and sustains 25,000 writes/sec. Every night at 02:00 UTC when `BGSAVE` triggers an RDB snapshot, the Linux OOM killer terminates the Redis process (`Out of memory: Killed process redis-server`). Why does this happen even though 5 GB of RAM appeared free?",
+        "options": [
+          {
+            "id": "cow-fork-oom",
+            "text": "Linux `fork()` uses Copy-on-Write (CoW); 25,000 writes/sec mutates memory pages while the child dumps the snapshot, duplicating >5 GB of dirty pages and exceeding 32 GB RAM.",
+            "correct": true,
+            "feedback": "Correct: capping `maxmemory` at ~20–22 GB (65–70% of 32 GB) leaves safe Copy-on-Write headroom for `fork()` snapshots."
+          },
+          {
+            "id": "rdb-compresses-ram",
+            "text": "RDB snapshots decompress all keys into raw ASCII text inside main memory.",
+            "correct": false,
+            "feedback": "RDB writes compact binary serialization to disk; OS Copy-on-Write page duplication is what consumes extra RAM."
+          },
+          {
+            "id": "scan-leak",
+            "text": "The `SCAN` command leaks 6 GB of memory every midnight.",
+            "correct": false,
+            "feedback": "`SCAN` is stateless and uses O(1) server memory."
+          }
+        ]
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "TWO-TIER L1 + REDIS CLUSTER",
+        "title": "Shielding Single-Shard Hot Keys With L1 In-Process Micro-Caches",
+        "graphNodes": [
+          {
+            "id": "req",
+            "label": "120,000 Hot-Key GET/s",
+            "role": "tier 1",
+            "col": 0,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "l1",
+            "label": "App L1 Cache (Caffeine, 2s TTL)",
+            "role": "tier 2",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "rc",
+            "label": "Redis Cluster Slot #8192",
+            "role": "tier 3",
+            "col": 0,
+            "row": 1,
+            "tone": "accent"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "req",
+            "to": "l1",
+            "label": "flow"
+          },
+          {
+            "from": "l1",
+            "to": "rc",
+            "label": "flow"
+          }
+        ],
+        "cards": [
+          {
+            "title": "Eliminates Single-Core Wall",
+            "body": "Breaks through the ~100K ops/s single-shard Redis ceiling."
+          },
+          {
+            "title": "Bounded Staleness",
+            "body": "Short 1–2s L1 TTLs keep updates fresh without pub/sub complexity."
+          }
+        ],
+        "summary": "L1 micro-caching plus Redis Cluster hash slots handle both uniform scale and extreme hot-key skew."
+      },
+      "sections": [
+        {
+          "id": "redis-cluster-16-384-hash-slots-hot-keys-fork-memory-headroom",
+          "level": 2,
+          "title": "Redis Cluster 16,384 Hash Slots, Hot Keys & fork() Memory Headroom",
+          "elements": [
+            {
+              "id": "redis-cluster-16-384-hash-slots-hot-keys-fork-memory-headroom-el-01",
+              "type": "paragraph",
+              "markdownContent": "Scale across Redis Cluster shards, mitigate celebrity hot keys, and prevent BGSAVE/AOF fork OOM kills."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "**Redis Cluster** partitions the keyspace across **16,384 CRC16 hash slots** (`CRC16(key) % 16384`). Multi-key commands (`MGET`, Lua scripts) require all keys to hash to the same slot using **hash tags** (`{user:42}:profile`, `{user:42}:cart`)."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- **Hot-Key Saturation**: If 100,000 RPS hit a single key (`config:global_flags`), all 100K RPS route to one shard and saturate its single CPU thread. Mitigate by caching hot read keys in application-local L1 memory (`Caffeine` / `functools.lru_cache` with 1–5s TTL) or key salting across shards (`config:global_flags:0`..`config:global_flags:15`).\n- **Persistence `fork()` OOM Trap**: When `BGSAVE` or AOF rewrite forks on a 32 GB box holding 28 GB of Redis data, copy-on-write page duplication during heavy writes pushes RAM past 32 GB and triggers Linux OOMKiller. Always cap `maxmemory` at **65–70% of physical RAM**."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "**Production Case Study (Instagram Hash Bucketing)**: Storing hundreds of millions of small string keys wastes 70–80% of RAM on per-key dictionary pointers."
+                },
+                {
+                  "id": "deep-dive-el-02",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- Instagram collapsed millions of ID mappings into 1,000-item Redis Hashes sized below `hash-max-ziplist-entries` (`512`) and `hash-max-ziplist-value` (`64` bytes; `listpack` in modern Redis), packing entries into contiguous byte arrays to cut memory by an order of magnitude at the trade-off of key-bucketing logic in the app tier.\n- Also use `WAIT` only when necessary: Redis asynchronous replication cannot guarantee strict linearizability across network partitions (use etcd/Consul/ZooKeeper for strict consensus locks)."
+                }
+              ]
+            },
+            {
+              "id": "decision-framework",
+              "level": 3,
+              "title": "Decision Framework",
+              "elements": [
+                {
+                  "id": "decision-framework-el-01",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- **Problem:** How to stop a viral feature-flag key receiving 120,000 GET/sec from saturating a single Redis Cluster primary shard.\n- **Naive Solution:** Add 10 more shards to the Redis Cluster.\n- **Why It Fails:** A single key hashes to exactly one CRC16 slot on one shard, so adding shards leaves 100% of those 120,000 GET/sec hitting the exact same primary.\n- **Decision:** Add a bounded in-process L1 cache (`TTL = 2s`, max 10,000 keys) in the stateless API tier (absorbing >99% of identical hot-key reads in nanoseconds) and distribute residual cache misses across read replicas.\n- **Trade-Offs:** Cuts Redis shard CPU from 100% to <2% in exchange for up to 2 seconds of propagation delay on flag updates."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "05-when-not-to-use-redis",
+      "eyebrow": "STAGE 05 · PRODUCTION BOUNDARIES & WHEN NOT TO USE REDIS",
+      "title": "Durability Limits, Memory Economics & When Disk/SQL Engines Win",
+      "level": "deepDive",
+      "purpose": "Recognize workloads where Redis's RAM-first architecture is too expensive or insufficiently durable.",
+      "explanation": {
+        "foundation": "**Durability & Consensus Warning**: Even with `appendfsync everysec`, Redis can lose up to 1 second of acknowledged writes on power loss, and asynchronous failover can drop acknowledged writes when an isolated primary is demoted. Never use Redis as the sole system of record for financial ledgers or irreplaceable user data.",
+        "core": "**When NOT to Use Redis**:\n- **Multi-Terabyte Cold Datasets**: RAM costs ~10x–20x more per GB than NVMe SSDs; datasets exceeding working-set memory belong in PostgreSQL, RocksDB, or ScyllaDB.\n- **Complex Relational Queries & Joins**: Redis has no query optimizer or ad-hoc multi-attribute filtering.\n- **Strict Linearizable Distributed Locks**: Use etcd, ZooKeeper, or database fencing tokens when lock safety under arbitrary GC pauses and network partitions is mandatory.\n- **Observability & Client Guardrails**: Track `mem_fragmentation_ratio` (`used_memory_rss / used_memory`), `evicted_keys`, `latest_fork_usec`, `SLOWLOG GET`, and `LATENCY DOCTOR`; enforce strict client socket timeouts, bounded connection pools, and circuit-broken retries with jitter so a stalled shard does not exhaust app-tier threads.",
+        "deepDive": "**Operational Economics (When Not to Run a Redis Cluster)**: Under ~30K RPS and <15 GB of hot data, a single-shard managed primary + read replica (or in-process `Caffeine`/`lru_cache` for static lookups) eliminates cluster slot routing, `{hash_tag}` constraints, and cross-shard operational toil. **Glossary**: **Hash Tag**: Substring inside `{...}` in a Redis key forcing Redis Cluster to hash only that tag so related keys land in the same CRC16 slot. **UNLINK**: Non-blocking asynchronous key deletion. **RDB / AOF**: Point-in-time binary snapshot vs. Append-Only File command log."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "REDIS PRODUCTION PATTERNS",
+        "title": "Matching Redis Data Structures to Low-Latency Use Cases",
+        "before": {
+          "label": "Application Tier",
+          "metrics": [
+            "Higher tail latency / contention",
+            "Jittered TTL + L1 shield"
+          ],
+          "steps": [
+            "**Durability & Consensus Warning**: Even with `appendfsync everysec`, Redis can lose up to 1 second of acknowl.",
+            "Traverse Application Tier without isolation or pre-filtering"
+          ]
+        },
+        "after": {
+          "label": "HyperLogLog (12 KB Unique Counters)",
+          "metrics": [
+            "Bounded p99 & isolated blast radius",
+            "Deterministic invariant enforcement"
+          ],
+          "steps": [
+            "Route through String / Hash (Singleflight Cache)",
+            "Route through ZSET + Lua (Atomic Rate Limiter)",
+            "Route through HyperLogLog (12 KB Unique Counters)"
+          ]
+        }
+      },
+      "sections": [
+        {
+          "id": "durability-limits-memory-economics-when-disk-sql-engines-win",
+          "level": 2,
+          "title": "Durability Limits, Memory Economics & When Disk/SQL Engines Win",
+          "elements": [
+            {
+              "id": "durability-limits-memory-economics-when-disk-sql-engines-win-el-01",
+              "type": "paragraph",
+              "markdownContent": "Recognize workloads where Redis's RAM-first architecture is too expensive or insufficiently durable."
+            }
+          ],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "**Durability & Consensus Warning**: Even with `appendfsync everysec`, Redis can lose up to 1 second of acknowledged writes on power loss, and asynchronous failover can drop acknowledged writes when an isolated primary is demoted. Never use Redis as the sole system of record for financial ledgers or irreplaceable user data."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "**When NOT to Use Redis**:"
+                },
+                {
+                  "id": "core-mechanics-el-02",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- **Multi-Terabyte Cold Datasets**: RAM costs ~10x–20x more per GB than NVMe SSDs; datasets exceeding working-set memory belong in PostgreSQL, RocksDB, or ScyllaDB.\n- **Complex Relational Queries & Joins**: Redis has no query optimizer or ad-hoc multi-attribute filtering.\n- **Strict Linearizable Distributed Locks**: Use etcd, ZooKeeper, or database fencing tokens when lock safety under arbitrary GC pauses and network partitions is mandatory.\n- **Observability & Client Guardrails**: Track `mem_fragmentation_ratio` (`used_memory_rss / used_memory`), `evicted_keys`, `latest_fork_usec`, `SLOWLOG GET`, and `LATENCY DOCTOR`; enforce strict client socket timeouts, bounded connection pools, and circuit-broken retries with jitter so a stalled shard does not exhaust app-tier threads."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "**Operational Economics (When Not to Run a Redis Cluster)**: Under ~30K RPS and <15 GB of hot data, a single-shard managed primary + read replica (or in-process `Caffeine`/`lru_cache` for static lookups) eliminates cluster slot routing, `{hash_tag}` constraints, and cross-shard operational toil. **Glossary**: **Hash Tag**: Substring inside `{...}` in a Redis key forcing Redis Cluster to hash only that tag so related keys land in the same CRC16 slot. **UNLINK**: Non-blocking asynchronous key deletion. **RDB / AOF**: Point-in-time binary snapshot vs. Append-Only File command log."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "endToEndExample": {
+    "title": "High-Concurrency API Gateway Rate Limiter & Session Cache (150K RPS)",
+    "scenario": "An edge gateway enforces per-tenant sliding-window rate limits and caches user session profiles at 150,000 RPS with < 2 ms p99 Redis overhead and zero cache-expiration stampedes.",
+    "architecture": "Two dedicated 6-shard Redis Clusters (~25K RPS/shard, leaving 3x+ headroom below the ~80K–100K ops/s single-core ceiling; 10M x 1 KB sessions = 10 GB working set within a 65% `maxmemory` cap: `allkeys-lfu` for session cache, `noeviction` for rate-limit state) execute atomic Lua sliding-window scripts, pair Caffeine 2s L1 caches for hot global configs, and use singleflight locks + jittered TTLs on session misses."
+  },
+  "decisionFramework": [
+    {
+      "question": "How do you delete a 5-million-element Redis Sorted Set without freezing the main event loop?",
+      "reason": "Use `UNLINK key` instead of `DEL key` so Redis detaches the key in O(1) and frees memory asynchronously on a background thread."
+    },
+    {
+      "question": "How do you prevent a viral expiring cache key from triggering a database stampede?",
+      "reason": "Combine jittered TTLs with singleflight mutex locking (`SET lock:{key} token NX PX 2000`) or stale-while-revalidate serving."
+    }
+  ],
+  "simulation": {
+    "title": "Redis Singleflight Stampede Defense & UNLINK Simulator",
+    "nodes": [
+      {
+        "id": "api",
+        "label": "API Fleet (1,000 Pods)",
+        "role": "L1 Cache + Singleflight"
+      },
+      {
+        "id": "redis",
+        "label": "Redis Shard",
+        "role": "Single-Threaded Event Loop"
+      },
+      {
+        "id": "db",
+        "label": "PostgreSQL Primary",
+        "role": "Protected Origin Store"
+      }
+    ],
+    "edges": [
+      {
+        "from": "api",
+        "to": "redis",
+        "label": "GET + SET NX lock"
+      },
+      {
+        "from": "api",
+        "to": "db",
+        "label": "1 coalesced origin query"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Hot Key Expires → Singleflight Coalescing",
+        "actionLabel": "1 winner queries DB; 999 callers wait/serve stale",
+        "status": "healthy",
+        "activeNodeIds": [
+          "api",
+          "redis",
+          "db"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "db_qps": 1,
+          "redis_p99_ms": 0.6,
+          "stampede_blocked": true
+        },
+        "explanation": "Singleflight lock collapses 1,000 simultaneous cache misses into 1 SQL query."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Non-Blocking Big-Key Eviction",
+        "actionLabel": "UNLINK old_leaderboard → 0.05 ms main thread cost",
+        "status": "healthy",
+        "activeNodeIds": [
+          "api",
+          "redis"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "event_loop_stall_ms": 0.05,
+          "bg_free_mb": 420
+        },
+        "explanation": "Background bio-thread reclaims 420 MB without stalling live client commands."
+      }
+    ]
+  },
+  "practice": {
+    "knowledgeCheck": {
+      "id": "kc-redis-1",
+      "question": "Why can running `KEYS *` or synchronous `DEL` on a 3-million-element Sorted Set cause an outage across unrelated endpoints sharing that Redis shard?",
+      "options": [
+        {
+          "id": "a",
+          "text": "Because Redis executes commands sequentially on a single main thread; an O(N) operation blocks all other clients queued behind it.",
+          "correct": true,
+          "feedback": "Correct: use `SCAN` and `UNLINK` so the single-threaded event loop never blocks on large keyspaces."
+        },
+        {
+          "id": "b",
+          "text": "Because `KEYS *` deletes all expired keys from disk synchronously.",
+          "correct": false,
+          "feedback": "`KEYS *` is a read scan that blocks the main thread while iterating the entire keyspace."
+        },
+        {
+          "id": "c",
+          "text": "Because `DEL` triggers a full cluster resharding across all 16,384 slots.",
+          "correct": false,
+          "feedback": "`DEL` affects only the target key, but frees large collections synchronously on the main thread."
+        },
+        {
+          "id": "d",
+          "text": "Because Redis disables TCP keepalive whenever `KEYS` runs.",
+          "correct": false,
+          "feedback": "Connections stay open, but requests queue up and time out."
+        }
+      ],
+      "explanation": "Keep every production Redis command O(1) or O(log N) on bounded collections."
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-redis-1",
+        "question": "Why can running `KEYS *` or synchronous `DEL` on a 3-million-element Sorted Set cause an outage across unrelated endpoints sharing that Redis shard?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Because Redis executes commands sequentially on a single main thread; an O(N) operation blocks all other clients queued behind it.",
+            "correct": true,
+            "feedback": "Correct: use `SCAN` and `UNLINK` so the single-threaded event loop never blocks on large keyspaces."
+          },
+          {
+            "id": "b",
+            "text": "Because `KEYS *` deletes all expired keys from disk synchronously.",
+            "correct": false,
+            "feedback": "`KEYS *` is a read scan that blocks the main thread while iterating the entire keyspace."
+          },
+          {
+            "id": "c",
+            "text": "Because `DEL` triggers a full cluster resharding across all 16,384 slots.",
+            "correct": false,
+            "feedback": "`DEL` affects only the target key, but frees large collections synchronously on the main thread."
+          },
+          {
+            "id": "d",
+            "text": "Because Redis disables TCP keepalive whenever `KEYS` runs.",
+            "correct": false,
+            "feedback": "Connections stay open, but requests queue up and time out."
+          }
+        ],
+        "explanation": "Keep every production Redis command O(1) or O(log N) on bounded collections."
+      },
+      {
+        "id": "kc-redis-2",
+        "question": "How do you prevent a popular cache key (`home_feed`) from causing a database stampede the exact millisecond its TTL expires?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Set TTL = 0 so keys never expire.",
+            "correct": false,
+            "feedback": "Never expiring keys serves permanently stale data and fills RAM."
+          },
+          {
+            "id": "b",
+            "text": "Use singleflight lock coalescing (`SET lock:home_feed token NX PX 2000`) plus jittered TTLs so only one worker queries the database while peers wait or read stale data.",
+            "correct": true,
+            "feedback": "Correct: coalescing concurrent misses into one origin query protects the database during expiration spikes."
+          },
+          {
+            "id": "c",
+            "text": "Run `FLUSHALL` every 5 minutes.",
+            "correct": false,
+            "feedback": "`FLUSHALL` wipes the entire cache and guarantees a massive stampede."
+          },
+          {
+            "id": "d",
+            "text": "Increase Redis `maxclients` to 100,000.",
+            "correct": false,
+            "feedback": "More Redis connections do not stop thousands of threads from querying PostgreSQL simultaneously on a miss."
+          }
+        ],
+        "explanation": "Singleflight locking + jittered TTLs eliminate cache dogpiles."
+      },
+      {
+        "id": "kc-redis-3",
+        "question": "Why must a distributed lock in Redis be released using an atomic Lua compare-and-delete script rather than a plain `DEL lock_key` command?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Because `DEL` does not work on string keys.",
+            "correct": false,
+            "feedback": "`DEL` works on all key types, but unconditionally deletes the key even if another worker now owns it."
+          },
+          {
+            "id": "b",
+            "text": "If Worker A pauses (e.g., JVM GC) past the lock's TTL and Worker B acquires a new lock, Worker A calling plain `DEL` would delete Worker B's active lock.",
+            "correct": true,
+            "feedback": "Correct: checking `GET lock_key == worker_uuid` inside Lua ensures a worker deletes only its own lock."
+          },
+          {
+            "id": "c",
+            "text": "Because Lua scripts bypass `maxmemory` limits.",
+            "correct": false,
+            "feedback": "Lua scripts still respect memory limits."
+          },
+          {
+            "id": "d",
+            "text": "Because `DEL` broadcasts to all 16,384 cluster slots.",
+            "correct": false,
+            "feedback": "`DEL` routes to the single slot of `lock_key`."
+          }
+        ],
+        "explanation": "Owner-token verification in Lua prevents delayed workers from releasing another node's lock."
+      },
+      {
+        "id": "kc-redis-4",
+        "question": "Why should `maxmemory` on a Redis host with `BGSAVE` or AOF rewrites enabled be capped around 65–70% of physical host RAM?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Because Redis reserves 30% of RAM for SQL query parsing.",
+            "correct": false,
+            "feedback": "Redis does not parse SQL."
+          },
+          {
+            "id": "b",
+            "text": "During `fork()`, Linux Copy-on-Write duplicates modified memory pages as concurrent writes arrive; leaving 30–35% RAM headroom prevents kernel OOMKill.",
+            "correct": true,
+            "feedback": "Correct: heavy write traffic during a snapshot can duplicate gigabytes of pages before the child process finishes."
+          },
+          {
+            "id": "c",
+            "text": "Because CRC16 hash slots require 10 GB of empty RAM.",
+            "correct": false,
+            "feedback": "Hash slot metadata takes negligible memory."
+          },
+          {
+            "id": "d",
+            "text": "Because TCP buffers consume 30% of RAM per connection.",
+            "correct": false,
+            "feedback": "Socket buffers are small unless clients stall reading huge outputs."
+          }
+        ],
+        "explanation": "Leaving Copy-on-Write headroom prevents Linux OOMKill during background persistence."
+      }
+    ]
+  },
+  "relatedConcepts": [
+    {
+      "slug": "caching",
+      "title": "Distributed Caching Patterns & Eviction"
+    },
+    {
+      "slug": "rate-limiting",
+      "title": "Distributed Rate Limiting Algorithms"
+    },
+    {
+      "slug": "distributed-locking",
+      "title": "Distributed Locking & Fencing Tokens"
+    }
+  ],
+  "courseCurriculum": [
+    {
+      "moduleNumber": 1,
+      "id": "01-single-threaded-event-loop-physics",
+      "title": "Single-Threaded Event Loop & Complexity Discipline",
+      "description": "epoll multiplexing, O(1)/O(log N) budgets, UNLINK, and SCAN.",
+      "conceptSlugs": [
+        "caching"
+      ]
+    },
+    {
+      "moduleNumber": 2,
+      "id": "02-cache-stampede-penetration-avalanche",
+      "title": "Stampede, Penetration & Avalanche Defenses",
+      "description": "Singleflight coalescing, jittered TTLs, Bloom filters, and LFU eviction.",
+      "conceptSlugs": [
+        "cache-avalanche-ttl",
+        "cache-penetration-bloom"
+      ]
+    },
+    {
+      "moduleNumber": 3,
+      "id": "03-atomic-lua-rate-limiter-code",
+      "title": "Atomic Lua Scripts & Distributed Locks",
+      "description": "Sliding-window rate limiters and safe compare-and-delete lock release.",
+      "conceptSlugs": [
+        "rate-limiting",
+        "distributed-locking"
+      ]
+    },
+    {
+      "moduleNumber": 4,
+      "id": "04-redis-cluster-hot-keys-and-fork-oom",
+      "title": "Redis Cluster, Hot Keys & fork() CoW Headroom",
+      "description": "16,384 CRC16 slots, hash tags, L1 micro-caches, and maxmemory sizing.",
+      "conceptSlugs": [
+        "celebrity-hot-keys"
+      ]
+    },
+    {
+      "moduleNumber": 5,
+      "id": "05-when-not-to-use-redis",
+      "title": "Durability Boundaries & Memory Economics",
+      "description": "Async replication caveats and when NVMe/SQL storage wins.",
+      "conceptSlugs": [
+        "btree-vs-lsmtree"
+      ]
+    }
+  ],
+  "appliedCaseStudies": [
+    {
+      "source": "problem",
+      "slug": "100m-player-leaderboard",
+      "title": "100M-Player Distributed Leaderboard at 200K Writes/Sec",
+      "summary": "Sharding Redis ZSETs across 16 instances with 500 ms Min-Heap Top-100 caching."
+    },
+    {
+      "source": "problem",
+      "slug": "cache-invalidation-races",
+      "title": "Eliminating Cache Invalidation Races & Stale Reads",
+      "summary": "Coordinating write-through/CDC invalidation and singleflight leases."
+    }
+  ],
+  "tipsAndTricks": [
+    "Never run `KEYS *` or synchronous `DEL` on large collections in production; always use `SCAN` and `UNLINK`.",
+    "Cap `maxmemory` at 65–70% of physical RAM whenever RDB `BGSAVE` or AOF rewrites are enabled to avoid Copy-on-Write OOM kills.",
+    "Shield viral read-heavy keys with a 1–2s in-process L1 cache (`Caffeine`) so single-shard CPU never saturates."
+  ],
+  "finalSummary": "Redis delivers sub-millisecond performance when respected as a single-threaded, memory-bound engine: keep commands O(1)/O(log N), replace blocking operations with `UNLINK`/`SCAN`, guard against stampedes with singleflight locks and jittered TTLs, and protect hot keys with L1 micro-caches.",
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Redis is an ultra-fast in-memory data store supporting Strings, Hashes, Lists, Sets, and Sorted Sets—ideal for caching, session storage, rate limiters, and real-time leaderboards.",
+      "keyTakeaway": "When using Redis for caching or counters, always set expiration TTLs with random jitter and avoid slow full-scan commands so your cache stays fast and never runs out of memory.",
+      "byteSummary": "Because Redis keeps data in RAM and runs commands on one fast thread, lookups take under a millisecond. Adding random jitter to expiration times and avoiding huge single keys prevents sudden traffic spikes from overwhelming your database."
+    },
+    "intermediate": {
+      "summary": "Operate Redis safely at scale using `UNLINK`/`SCAN` instead of `DEL`/`KEYS`, singleflight lock coalescing against stampedes, atomic Lua scripts for rate limiting and lock release, and `allkeys-lfu` eviction.",
+      "keyTakeaway": "When building production caches and rate limiters on Redis, pair atomic Lua scripts and singleflight coalescing with `allkeys-lfu` for caches or `noeviction` for limiters so race conditions, stampedes, and silent key evictions cannot corrupt state.",
+      "byteSummary": "Single-threaded execution eliminates lock overhead but makes any O(N) command on a big key a latency hazard for every client on that shard. Atomic Lua scripts, singleflight locks, and non-blocking `UNLINK` keep tail latency sub-millisecond."
+    },
+    "advanced": {
+      "summary": "Budget 30–35% host RAM headroom for Linux `fork()` Copy-on-Write snapshots, isolate celebrity hot keys via in-process L1 micro-caches, use `{hash_tags}` intentionally for multi-key Lua atomicity, and avoid relying on async Redis replication for linearizable consensus locks.",
+      "keyTakeaway": "When scaling Redis Cluster under heavy write and hot-key loads, leave 30% physical RAM headroom for `fork()` Copy-on-Write snapshots and shield hot CRC16 slots with L1 in-process micro-caches so background persistence never triggers OOMKill and single-shard CPU never saturates.",
+      "byteSummary": "At high write throughput, `BGSAVE` Copy-on-Write page duplication and single-slot hot-key CPU saturation are the top production failure modes. Proper `maxmemory` ratios and L1 micro-caching prevent OOM kills and single-core bottlenecks."
+    }
+  },
+  "name": "Redis & In-Memory Data Structures",
+  "tagline": "Treating Redis like a bottomless key-value dump—running `KEYS *`, calling `DEL` on a 5M-member Sorted Set, omitting jitter on cache TTLs, or letting a celebrity key hammer one cluster shard—freezes the single-threaded event loop and triggers cascading database stampedes. Mastering Redis requires exploiting single-threaded atomic data structures (`ZSET`, `HyperLogLog`, Lua scripts), non-blocking `UNLINK`/`SCAN`, singleflight stampede locks, and `maxmemory` eviction discipline.",
+  "purpose": "End-to-end engineering walkthrough of Redis & In-Memory Data Structures."
+}

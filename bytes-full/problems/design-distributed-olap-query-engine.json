@@ -1,0 +1,849 @@
+{
+  "id": "design-distributed-olap-query-engine",
+  "slug": "design-distributed-olap-query-engine",
+  "title": "Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3",
+  "problemType": "architecture",
+  "difficulty": "hard",
+  "domain": "SQL & Analytical Engines",
+  "tagline": "Querying 500 TB of Parquet on S3 in <500 ms using metadata pruning, NVMe row-group caching, Arrow Flight shuffles, and OOM spill guards.",
+  "purpose": "Design a ClickHouse/Velox/Presto-scale serverless OLAP engine that avoids S3 `LIST`/footer bottlenecks, scales joins over Arrow Flight, and survives skewed `GROUP BY` keys without OOMing.",
+  "prompt": "Design a distributed SQL OLAP engine querying 500 TB of Apache Parquet on S3 across 50 stateless workers (64 GB RAM, 2 TB NVMe each), achieving <500 ms p95 on selective dashboard queries, 100+ concurrent BI users, and zero OOM crashes on skewed joins.",
+  "pedagogicalFramework": "RESHADED",
+  "prerequisites": [
+    {
+      "title": "Arrow Flight & Vectorized Execution",
+      "summary": "Know 2,048-row SIMD execution, Selection Vectors, and zero-copy Arrow Flight shuffles."
+    },
+    {
+      "title": "Parquet Row Groups & Min/Max Statistics",
+      "summary": "Understand that Parquet stores column min/max stats and Bloom filters in the file Footer."
+    }
+  ],
+  "spark": {
+    "summary": "Prune S3 partitions via an Iceberg/catalog metadata index, cache Parquet footers and hot column pages on worker NVMe via consistent hashing, shuffle with Arrow Flight, and spill skewed hash tables to NVMe.",
+    "keyTakeaway": "When querying 500 TB of Parquet on S3 in under 500 ms, eliminate S3 metadata round-trips with cached Iceberg manifests and consistent-hashed NVMe worker caches, shuffle over Arrow Flight, and add dynamic NVMe spill-to-disk for skewed joins.",
+    "byteSummary": "Scanning 500 TB of Parquet on S3 naively hits three walls: (1) S3 `LIST` and reading 50,000 Parquet footers takes 3\u20135 seconds before a single row is scanned; (2) Re-downloading hot Parquet columns from S3 on every dashboard refresh caps throughput at S3 NIC limits; (3) Skewed `JOIN` or `GROUP BY` keys (e.g., `user_id = NULL` or bots) send 80% of rows to one worker, crashing it with OOM.\n\nThe engine solves all three: (1) The SQL Coordinator reads an Iceberg/catalog manifest cached in RAM to prune 98% of files via partition + min/max column stats in <15 ms; (2) Tasks are assigned to the 50 stateless workers using **Consistent Hashing on `(s3_uri, row_group_id)`**, giving >90% cache hit rates on each worker's 2 TB local NVMe cache for hot footers and column chunks; (3) Workers run SIMD vectorized scans + hash joins, exchange partitions over zero-copy Arrow Flight, and spill hash-table partitions to local NVMe whenever memory crosses 75%.\n\nCombined with adaptive skewed-join splitting, selective BI dashboards return in <500 ms p95 with zero OOM failures."
+  },
+  "learningJourney": [
+    {
+      "id": "stage-1-requirements-estimations",
+      "stageNumber": 1,
+      "title": "R & E \u00b7 Requirements, S3 Pruning & NVMe Cache Math",
+      "whyThisMatters": "Quantifies why S3 `LIST`/footer reads violate the 500 ms SLA and how NVMe caching fixes it.",
+      "explanation": {
+        "foundation": "500 TB of Parquet (~500,000 files at 1 GB/file or 2M files at 256 MB/file) cannot be `LIST`ed from S3 per query (`1,000 keys/LIST` = 2,000 S3 API calls = 10+ seconds).",
+        "core": "Illustrative Sizing: An Iceberg/Delta metadata catalog keeps partition + file min/max stats in Coordinator RAM (~2 GB for 2M files), pruning a typical dashboard query (`last 7 days, region='US'`) down to ~200 MB of actual column chunks! With 50 workers x 2 TB NVMe = 100 TB of aggregate NVMe cache (20% of total 500 TB dataset), consistent-hashed task routing hits local NVMe at ~3 GB/s per worker\u2014reading 200 MB in ~15\u201340 ms instead of 200+ ms over S3.",
+        "deepDive": "Each worker's 64 GB RAM reserves 48 GB for vectorized execution + hash tables and 16 GB for OS/Arrow buffers, leaving plenty of headroom for 100 concurrent BI queries via admission-controlled memory pools."
+      },
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "Cold S3 vs. Warm NVMe",
+        "title": "Per-Query S3 LIST + Download (5s+) vs. Catalog Prune + Consistent NVMe (<500 ms)",
+        "before": {
+          "label": "Naive S3 Scan",
+          "metrics": [
+            "S3 LIST + Footer GETs take 3\u20135s",
+            "Zero worker cache locality",
+            "Skewed join OOMs 64 GB RAM"
+          ]
+        },
+        "after": {
+          "label": "Iceberg Prune + NVMe + Spill",
+          "metrics": [
+            "<15 ms metadata pruning",
+            ">90% local NVMe cache hits",
+            "Dynamic NVMe spill prevents OOM"
+          ]
+        },
+        "imageUrl": "/diagrams/design-distributed-olap-query-engine/sections/stage-1-requirements-estimations/medium.png"
+      },
+      "sections": [
+        {
+          "id": "r-e-requirements-s3-pruning-nvme-cache-math",
+          "level": 2,
+          "title": "R & E \u00b7 Requirements, S3 Pruning & NVMe Cache Math",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 R & E \u00b7 Requirements, S3 Pruning & NVMe Cache Math\n\nThe accompanying section diagram for **Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3** illustrates the architectural boundary for **R & E \u00b7 Requirements, S3 Pruning & NVMe Cache Math**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Illustrative Sizing: An Iceberg/Delta metadata catalog keeps partition + file min/max stats in Coordinator RAM (~2 GB for 2M files), pruning a typical dashboard query (`last 7 days, region='US'`) down to ~200 MB of actual column chunks! With 50 workers x 2 TB NVMe = 100 TB of aggregate NVMe cache (20% of total 500 TB dataset), consistent-hashed task routing hits local NVMe at ~3 GB/s per worker\u2014reading 200 MB in ~15\u201340 ms instead of 200+ ms over S3."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Each worker's 64 GB RAM reserves 48 GB for vectorized execution + hash tables and 16 GB for OS/Arrow buffers, leaving plenty of headroom for 100 concurrent BI queries via admission-controlled memory pools."
+                }
+              ]
+            },
+            {
+              "id": "why-this-matters",
+              "level": 3,
+              "title": "Why This Matters",
+              "elements": [
+                {
+                  "id": "why-this-matters-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Quantifies why S3 `LIST`/footer reads violate the 500 ms SLA and how NVMe caching fixes it."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 R & E \u00b7 Requirements, S3 Pruning & NVMe Cache Math\n\nThe accompanying section diagram for **Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3** illustrates the architectural boundary for **R & E \u00b7 Requirements, S3 Pruning & NVMe Cache Math**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    },
+    {
+      "id": "stage-2-storage-schema-cache-affinity",
+      "stageNumber": 2,
+      "title": "S \u00b7 Storage: Consistent-Hashed NVMe Cache & Parquet Coalescing",
+      "whyThisMatters": "Explains how stateless workers achieve stateful NVMe cache locality without sticky sessions.",
+      "explanation": {
+        "foundation": "If the Coordinator schedules `file_42.parquet` onto Worker 1 on Query A and Worker 37 on Query B, every worker ends up caching duplicate copies of the same hot files.",
+        "core": "The Coordinator assigns `(s3_uri, row_group_id)` via **Bounded-Load Consistent Hashing** across the 50 workers.\n\n- Worker 1 always owns `file_42`, caching its Parquet Footer + hot Zstd column pages on its 2 TB local NVMe.\n- On a cache miss, the worker issues **Coalesced S3 Byte-Range GETs** (merging nearby column offsets within 1 MB into one HTTP request) to cut S3 request fees and RTTs.",
+        "deepDive": "Using Bounded-Load Consistent Hashing (`cap = 1.25 * avg_load`) ensures that if 10 queries simultaneously hit the same hot partition, overflow tasks spill to a secondary replica worker rather than overloading Worker 1."
+      },
+      "sectionDiagram": {
+        "kind": "cache-tier",
+        "eyebrow": "Storage & Cache Affinity",
+        "title": "Iceberg Catalog \u2192 Consistent Hash Affinity \u2192 Worker NVMe \u2192 Coalesced S3",
+        "nodes": [
+          {
+            "label": "Iceberg Metadata",
+            "sub": "Min/Max prune <15 ms"
+          },
+          {
+            "label": "Consistent Hash",
+            "sub": "Pin RowGroup \u2192 Worker"
+          },
+          {
+            "label": "2 TB Worker NVMe",
+            "sub": "Footers + hot columns"
+          },
+          {
+            "label": "S3 Range Coalesce",
+            "sub": "Merge <1 MB gaps"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-olap-query-engine/sections/stage-2-storage-schema-cache-affinity/medium.png"
+      },
+      "sections": [
+        {
+          "id": "s-storage-consistent-hashed-nvme-cache-parquet-coalescing",
+          "level": 2,
+          "title": "S \u00b7 Storage: Consistent-Hashed NVMe Cache & Parquet Coalescing",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 S \u00b7 Storage: Consistent-Hashed NVMe Cache & Parquet Coalescing\n\nThe accompanying section diagram for **Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3** illustrates the architectural boundary for **S \u00b7 Storage: Consistent-Hashed NVMe Cache & Parquet Coalescing**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "The Coordinator assigns `(s3_uri, row_group_id)` via **Bounded-Load Consistent Hashing** across the 50 workers."
+                },
+                {
+                  "id": "core-mechanics-el-02",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- Worker 1 always owns `file_42`, caching its Parquet Footer + hot Zstd column pages on its 2 TB local NVMe.\n- On a cache miss, the worker issues **Coalesced S3 Byte-Range GETs** (merging nearby column offsets within 1 MB into one HTTP request) to cut S3 request fees and RTTs."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Using Bounded-Load Consistent Hashing (`cap = 1.25 * avg_load`) ensures that if 10 queries simultaneously hit the same hot partition, overflow tasks spill to a secondary replica worker rather than overloading Worker 1."
+                }
+              ]
+            },
+            {
+              "id": "why-this-matters",
+              "level": 3,
+              "title": "Why This Matters",
+              "elements": [
+                {
+                  "id": "why-this-matters-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Explains how stateless workers achieve stateful NVMe cache locality without sticky sessions."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 S \u00b7 Storage: Consistent-Hashed NVMe Cache & Parquet Coalescing\n\nThe accompanying section diagram for **Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3** illustrates the architectural boundary for **S \u00b7 Storage: Consistent-Hashed NVMe Cache & Parquet Coalescing**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    },
+    {
+      "id": "stage-3-high-level-architecture",
+      "stageNumber": 3,
+      "title": "H & A \u00b7 Coordinator DAG, Arrow Flight Shuffle & BI Streaming",
+      "whyThisMatters": "Traces distributed SQL execution from AST planning through multi-stage Arrow Flight shuffles.",
+      "explanation": {
+        "foundation": "The SQL Coordinator parses SQL, builds a vectorized physical DAG (Scan \u2192 Filter \u2192 HashJoin \u2192 PartialAgg \u2192 FinalAgg), and dispatches stage tasks to workers.",
+        "core": "For small dimension tables (<100 MB), the Coordinator chooses a **Broadcast Join** (sending the small table once to all 50 workers, zero shuffle on the big fact table!). For large-to-large joins, workers hash-partition output `RecordBatch`es by join key and stream them directly peer-to-peer over **Arrow Flight**.",
+        "deepDive": "Final results stream back to BI clients via parallel Arrow Flight `DoGet()` endpoints (or Arrow Flight SQL), skipping row-by-row JDBC conversion."
+      },
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "Distributed Query DAG",
+        "title": "BI Client \u2192 Coordinator (Prune) \u2192 Workers (NVMe + Flight Shuffle) \u2192 Result",
+        "actors": [
+          {
+            "id": "bi",
+            "label": "BI / Flight SQL"
+          },
+          {
+            "id": "crd",
+            "label": "SQL Coordinator"
+          },
+          {
+            "id": "w1",
+            "label": "Scan Workers (NVMe)"
+          },
+          {
+            "id": "w2",
+            "label": "Join Workers (Flight)"
+          }
+        ],
+        "steps": [
+          {
+            "from": "bi",
+            "to": "crd",
+            "label": "Submit SQL Query"
+          },
+          {
+            "from": "crd",
+            "to": "w1",
+            "label": "Prune S3 + dispatch consistent tasks"
+          },
+          {
+            "from": "w1",
+            "to": "w2",
+            "label": "Arrow Flight zero-copy shuffle"
+          },
+          {
+            "from": "w2",
+            "to": "bi",
+            "label": "Stream RecordBatches (<500 ms)"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-olap-query-engine/sections/stage-3-high-level-architecture/medium.png"
+      },
+      "sections": [
+        {
+          "id": "h-a-coordinator-dag-arrow-flight-shuffle-bi-streaming",
+          "level": 2,
+          "title": "H & A \u00b7 Coordinator DAG, Arrow Flight Shuffle & BI Streaming",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 H & A \u00b7 Coordinator DAG, Arrow Flight Shuffle & BI Streaming\n\nThe accompanying section diagram for **Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3** illustrates the architectural boundary for **H & A \u00b7 Coordinator DAG, Arrow Flight Shuffle & BI Streaming**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "For small dimension tables (<100 MB), the Coordinator chooses a **Broadcast Join** (sending the small table once to all 50 workers, zero shuffle on the big fact table!). For large-to-large joins, workers hash-partition output `RecordBatch`es by join key and stream them directly peer-to-peer over **Arrow Flight**."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Final results stream back to BI clients via parallel Arrow Flight `DoGet()` endpoints (or Arrow Flight SQL), skipping row-by-row JDBC conversion."
+                }
+              ]
+            },
+            {
+              "id": "why-this-matters",
+              "level": 3,
+              "title": "Why This Matters",
+              "elements": [
+                {
+                  "id": "why-this-matters-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Traces distributed SQL execution from AST planning through multi-stage Arrow Flight shuffles."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 H & A \u00b7 Coordinator DAG, Arrow Flight Shuffle & BI Streaming\n\nThe accompanying section diagram for **Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3** illustrates the architectural boundary for **H & A \u00b7 Coordinator DAG, Arrow Flight Shuffle & BI Streaming**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    },
+    {
+      "id": "stage-4-detailed-design-skew-spill",
+      "stageNumber": 4,
+      "title": "D \u00b7 Detailed Design: Skewed-Join Splitting & Dynamic NVMe Spill",
+      "whyThisMatters": "Prevents single-key data skew (`NULL` or bot IDs) from OOM-crashing workers.",
+      "explanation": {
+        "foundation": "In real analytics, 1% of keys (like `tenant_id = 'anonymous'` or `NULL`) often account for 70% of rows. A standard hash shuffle sends all 70% to ONE worker, blowing past its 48 GB RAM limit.",
+        "core": "Two defenses eliminate OOMs: (1) **Adaptive Skewed-Join Splitting**: if runtime stats detect one partition receiving >5x average bytes, split that hot key across `K` sub-workers (salting the probe side and replicating the hot build key `K` times); (2) **Dynamic Spill-to-NVMe**: every operator registers with a per-query `MemoryPool`. If pool usage crosses 75%, the hash join/aggregation spills its largest in-memory hash partitions to local NVMe as Arrow IPC files and merges them via external sort/hash!",
+        "deepDive": "Also enforce **Per-Query Memory Caps** and **Workload Isolation Queues** (interactive <500 ms dashboards vs. heavy ad-hoc ETL) so one runaway `SELECT *` cannot starve 99 concurrent dashboard users."
+      },
+      "codeExample": {
+        "language": "python",
+        "title": "Memory-Pool Spill Guard & Coalesced S3 Range Planner",
+        "code": "def coalesce_s3_ranges(ranges, max_gap_bytes=1024 * 1024, max_span=16 * 1024 * 1024):\n    # Merge nearby Parquet column chunks into fewer S3 GETs\n    if not ranges:\n        return []\n    sorted_r = sorted(ranges)\n    merged = [list(sorted_r[0])]\n    for start, end in sorted_r[1:]:\n        prev_s, prev_e = merged[-1]\n        if start - prev_e <= max_gap_bytes and end - prev_s <= max_span:\n            merged[-1][1] = max(prev_e, end)\n        else:\n            merged.append([start, end])\n    return [(s, e) for s, e in merged]\n"
+      },
+      "decisionFramework": {
+        "problem": "How to hit <500 ms p95 over 500 TB S3 Parquet while surviving skewed joins and 100 concurrent users.",
+        "naiveSolution": "Scan S3 directly on every query and hold all hash join tables purely in RAM.",
+        "whyItFails": "S3 LIST/footer I/O blows past 500 ms immediately, and skewed keys OOM 64 GB workers.",
+        "alternatives": "Direct S3 + In-Memory-Only vs. Iceberg Prune + Consistent NVMe Cache + Dynamic Spill.",
+        "decision": "Prune via cached Iceberg manifests, route tasks via Bounded-Load Consistent Hashing to 2 TB NVMe caches, shuffle over Arrow Flight, and spill to NVMe at 75% RAM.",
+        "tradeOffs": "Spilling to NVMe slows down extreme skewed queries from <500 ms to a few seconds in exchange for zero OOM crashes."
+      },
+      "decisionExercise": {
+        "prompt": "During a `JOIN` between `events` (10B rows) and `users` (50M rows), 49 workers finish in 200 ms while Worker 17 OOM-crashes because 40% of `events` have `user_id = NULL`. How do you fix this?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Push `user_id IS NOT NULL` down before the join (inner joins drop NULLs anyway) AND enable adaptive skewed-key splitting + NVMe spill for non-NULL hot keys.",
+            "correct": true,
+            "feedback": "Correct! Inner joins never match NULLs, and non-NULL hot keys are handled cleanly by skew splitting + NVMe spill."
+          },
+          {
+            "id": "b",
+            "text": "Disable Arrow Flight and serialize all 10B rows as JSON.",
+            "correct": false,
+            "feedback": "JSON serialization makes memory and CPU usage much worse."
+          },
+          {
+            "id": "c",
+            "text": "Disable Iceberg min/max pruning.",
+            "correct": false,
+            "feedback": "Disabling pruning increases scanned data volume."
+          }
+        ]
+      },
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "Memory & Spill Guard",
+        "title": "In-Memory Vectorized (<75% RAM) \u2192 Spill Partition to NVMe \u2192 External Merge",
+        "states": [
+          {
+            "id": "ram",
+            "label": "In-Memory Hash (<75%)",
+            "tone": "good"
+          },
+          {
+            "id": "spl",
+            "label": "Spill Largest Partitions",
+            "tone": "warn"
+          },
+          {
+            "id": "mrg",
+            "label": "External NVMe Merge",
+            "tone": "info"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "ram",
+            "to": "spl",
+            "label": "pool > 75% RAM"
+          },
+          {
+            "from": "spl",
+            "to": "mrg",
+            "label": "stream partitions back"
+          },
+          {
+            "from": "mrg",
+            "to": "ram",
+            "label": "query complete"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-olap-query-engine/sections/stage-4-detailed-design-skew-spill/medium.png"
+      },
+      "sections": [
+        {
+          "id": "d-detailed-design-skewed-join-splitting-dynamic-nvme-spill",
+          "level": 2,
+          "title": "D \u00b7 Detailed Design: Skewed-Join Splitting & Dynamic NVMe Spill",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 D \u00b7 Detailed Design: Skewed-Join Splitting & Dynamic NVMe Spill\n\nThe accompanying section diagram for **Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3** illustrates the architectural boundary for **D \u00b7 Detailed Design: Skewed-Join Splitting & Dynamic NVMe Spill**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Two defenses eliminate OOMs: (1) **Adaptive Skewed-Join Splitting**: if runtime stats detect one partition receiving >5x average bytes, split that hot key across `K` sub-workers (salting the probe side and replicating the hot build key `K` times); (2) **Dynamic Spill-to-NVMe**: every operator registers with a per-query `MemoryPool`. If pool usage crosses 75%, the hash join/aggregation spills its largest in-memory hash partitions to local NVMe as Arrow IPC files and merges them via external sort/hash!"
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Also enforce **Per-Query Memory Caps** and **Workload Isolation Queues** (interactive <500 ms dashboards vs. heavy ad-hoc ETL) so one runaway `SELECT *` cannot starve 99 concurrent dashboard users."
+                }
+              ]
+            },
+            {
+              "id": "why-this-matters",
+              "level": 3,
+              "title": "Why This Matters",
+              "elements": [
+                {
+                  "id": "why-this-matters-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Prevents single-key data skew (`NULL` or bot IDs) from OOM-crashing workers."
+                }
+              ]
+            },
+            {
+              "id": "code-example",
+              "level": 3,
+              "title": "Code Example",
+              "elements": [
+                {
+                  "id": "code-example-el-01",
+                  "type": "code",
+                  "language": "python",
+                  "markdownContent": "```python\ndef coalesce_s3_ranges(ranges, max_gap_bytes=1024 * 1024, max_span=16 * 1024 * 1024):\n    # Merge nearby Parquet column chunks into fewer S3 GETs\n    if not ranges:\n        return []\n    sorted_r = sorted(ranges)\n    merged = [list(sorted_r[0])]\n    for start, end in sorted_r[1:]:\n        prev_s, prev_e = merged[-1]\n        if start - prev_e <= max_gap_bytes and end - prev_s <= max_span:\n            merged[-1][1] = max(prev_e, end)\n        else:\n            merged.append([start, end])\n    return [(s, e) for s, e in merged]\n```"
+                }
+              ]
+            },
+            {
+              "id": "decision-framework",
+              "level": 3,
+              "title": "Decision Framework",
+              "elements": [
+                {
+                  "id": "decision-framework-el-01",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- **Problem:** How to hit <500 ms p95 over 500 TB S3 Parquet while surviving skewed joins and 100 concurrent users.\n- **Naive Solution:** Scan S3 directly on every query and hold all hash join tables purely in RAM.\n- **Why It Fails:** S3 LIST/footer I/O blows past 500 ms immediately, and skewed keys OOM 64 GB workers.\n- **Decision:** Prune via cached Iceberg manifests, route tasks via Bounded-Load Consistent Hashing to 2 TB NVMe caches, shuffle over Arrow Flight, and spill to NVMe at 75% RAM.\n- **Trade-Offs:** Spilling to NVMe slows down extreme skewed queries from <500 ms to a few seconds in exchange for zero OOM crashes."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 D \u00b7 Detailed Design: Skewed-Join Splitting & Dynamic NVMe Spill\n\nThe accompanying section diagram for **Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3** illustrates the architectural boundary for **D \u00b7 Detailed Design: Skewed-Join Splitting & Dynamic NVMe Spill**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    },
+    {
+      "id": "stage-5-evaluation-assumptions-glossary",
+      "stageNumber": 5,
+      "title": "E & D \u00b7 Evaluation, Assumptions, Limitations & Glossary",
+      "whyThisMatters": "Documents working-set cache assumptions, cold-scan limits, and OLAP terminology.",
+      "explanation": {
+        "foundation": "The <500 ms p95 SLA applies to selective dashboard queries where Iceberg pruning narrows scans to <=1\u20132 GB and the hot working set fits in the 100 TB NVMe cache.",
+        "core": "Assumptions & Limitations: Full-table unpruned scans across all 500 TB (e.g., `SELECT COUNT(DISTINCT raw_url) FROM all_5_years`) are fundamentally bound by S3/NVMe aggregate bandwidth (~150 GB/s across 50 workers = ~3,300 seconds cold, or minutes warm) and should route to a separate heavy-batch resource group with pre-computed HyperLogLog/rollups.",
+        "deepDive": "Glossary: Row-Group Pruning (skipping 100+ MB Parquet chunks via min/max column stats); Coalesced Range GET (merging adjacent S3 byte-range reads); Bounded-Load Consistent Hashing (affinity routing that spills hot partitions at 1.25x load); Spill-to-NVMe (evicting hash-table partitions to local SSD to avoid OOM)."
+      },
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "End-to-End OLAP Engine",
+        "title": "Coordinator (Iceberg Prune) \u2192 50 Workers (NVMe + SIMD) \u2192 Arrow Flight \u2192 BI",
+        "nodes": [
+          {
+            "id": "crd",
+            "label": "Coordinator + Iceberg",
+            "tier": "ingress"
+          },
+          {
+            "id": "nvme",
+            "label": "50x NVMe Cache (100 TB)",
+            "tier": "storage"
+          },
+          {
+            "id": "exec",
+            "label": "SIMD Vectorized + Spill",
+            "tier": "compute"
+          },
+          {
+            "id": "flt",
+            "label": "Arrow Flight Shuffle/Out",
+            "tier": "control"
+          }
+        ],
+        "edges": [
+          {
+            "from": "crd",
+            "to": "nvme",
+            "label": "bounded consistent hash"
+          },
+          {
+            "from": "nvme",
+            "to": "exec",
+            "label": "2048-row vectors"
+          },
+          {
+            "from": "exec",
+            "to": "flt",
+            "label": "zero-copy shuffle & BI"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-olap-query-engine/sections/stage-5-evaluation-assumptions-glossary/medium.png"
+      },
+      "sections": [
+        {
+          "id": "e-d-evaluation-assumptions-limitations-glossary",
+          "level": 2,
+          "title": "E & D \u00b7 Evaluation, Assumptions, Limitations & Glossary",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "foundation",
+              "level": 3,
+              "title": "Foundation",
+              "elements": [
+                {
+                  "id": "foundation-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "### Diagram Walkthrough in Words \u2014 E & D \u00b7 Evaluation, Assumptions, Limitations & Glossary\n\nThe accompanying section diagram for **Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3** illustrates the architectural boundary for **E & D \u00b7 Evaluation, Assumptions, Limitations & Glossary**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-mechanics",
+              "level": 3,
+              "title": "Core Mechanics",
+              "elements": [
+                {
+                  "id": "core-mechanics-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Assumptions & Limitations: Full-table unpruned scans across all 500 TB (e.g., `SELECT COUNT(DISTINCT raw_url) FROM all_5_years`) are fundamentally bound by S3/NVMe aggregate bandwidth (~150 GB/s across 50 workers = ~3,300 seconds cold, or minutes warm) and should route to a separate heavy-batch resource group with pre-computed HyperLogLog/rollups."
+                }
+              ]
+            },
+            {
+              "id": "deep-dive",
+              "level": 3,
+              "title": "Deep Dive",
+              "elements": [
+                {
+                  "id": "deep-dive-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Glossary: Row-Group Pruning (skipping 100+ MB Parquet chunks via min/max column stats); Coalesced Range GET (merging adjacent S3 byte-range reads); Bounded-Load Consistent Hashing (affinity routing that spills hot partitions at 1.25x load); Spill-to-NVMe (evicting hash-table partitions to local SSD to avoid OOM)."
+                }
+              ]
+            },
+            {
+              "id": "why-this-matters",
+              "level": 3,
+              "title": "Why This Matters",
+              "elements": [
+                {
+                  "id": "why-this-matters-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Documents working-set cache assumptions, cold-scan limits, and OLAP terminology."
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "markdownContent": "### Diagram Walkthrough in Words \u2014 E & D \u00b7 Evaluation, Assumptions, Limitations & Glossary\n\nThe accompanying section diagram for **Design a Sub-Second Distributed OLAP Query Engine on Parquet & S3** illustrates the architectural boundary for **E & D \u00b7 Evaluation, Assumptions, Limitations & Glossary**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+    }
+  ],
+  "simulation": {
+    "title": "Distributed OLAP Engine \u2014 Prune, NVMe Hit, Flight & Skew Spill",
+    "nodes": [
+      {
+        "id": "crd",
+        "label": "SQL Coordinator",
+        "role": "Iceberg Prune + Affinity"
+      },
+      {
+        "id": "nvme",
+        "label": "Worker NVMe",
+        "role": "100 TB Local Cache"
+      },
+      {
+        "id": "exec",
+        "label": "SIMD + Spill",
+        "role": "Vectorized Hash Join"
+      },
+      {
+        "id": "flt",
+        "label": "Arrow Flight",
+        "role": "Zero-Copy Shuffle"
+      }
+    ],
+    "edges": [
+      {
+        "from": "crd",
+        "to": "nvme",
+        "label": "pruned row-groups"
+      },
+      {
+        "from": "nvme",
+        "to": "exec",
+        "label": "2,048-row batches"
+      },
+      {
+        "from": "exec",
+        "to": "flt",
+        "label": "Flight RecordBatch"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Iceberg Manifest Prunes 98% of Files",
+        "actionLabel": "Filter via partition + min/max",
+        "status": "healthy",
+        "activeNodeIds": [
+          "crd"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "total_tb": 500,
+          "pruned_mb": 240,
+          "prune_ms": 11
+        },
+        "explanation": "Coordinator prunes 500 TB down to 240 MB of relevant column chunks in 11 ms."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Consistent-Hashed NVMe Cache Hit",
+        "actionLabel": "Read local NVMe at 3 GB/s",
+        "status": "healthy",
+        "activeNodeIds": [
+          "crd",
+          "nvme",
+          "exec"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "nvme_hit_pct": 94,
+          "s3_gets": 1,
+          "scan_ms": 28
+        },
+        "explanation": "Bounded consistent hashing lands tasks on workers holding hot Parquet footers/columns on local NVMe."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Skewed Join Triggers Dynamic NVMe Spill",
+        "actionLabel": "Spill hot partition at 75% RAM",
+        "status": "warning",
+        "activeNodeIds": [
+          "exec"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "ram_pct": 76,
+          "spilled_gb": 12,
+          "oom_crashes": 0
+        },
+        "explanation": "Hot-key skew pushes worker RAM past 75%; MemoryPool spills largest hash partitions cleanly to NVMe."
+      },
+      {
+        "stepNumber": 4,
+        "title": "Arrow Flight Streams Result in <500 ms",
+        "actionLabel": "Zero-copy DoGet() to BI",
+        "status": "healthy",
+        "activeNodeIds": [
+          "exec",
+          "flt"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "total_ms": 340,
+          "serde_overhead": "2%",
+          "errors": 0
+        },
+        "explanation": "Parallel Arrow Flight streams final RecordBatches to BI clients in 340 ms."
+      }
+    ]
+  },
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "kc-1",
+        "question": "Why does reading an Iceberg/Delta metadata manifest beat calling S3 `LIST` + reading Parquet footers at query time?",
+        "options": [
+          {
+            "id": "a",
+            "text": "S3 `LIST` and thousands of footer `GET`s take 3\u20135+ seconds before scanning starts, whereas cached Iceberg manifests prune 98%+ of files in <15 ms.",
+            "correct": true,
+            "feedback": "Correct! Metadata pruning in RAM eliminates S3 discovery latency."
+          },
+          {
+            "id": "b",
+            "text": "S3 does not support reading Parquet footers.",
+            "correct": false,
+            "feedback": "S3 supports byte-range GETs for footers; it's just too slow to do across thousands of files per query."
+          },
+          {
+            "id": "c",
+            "text": "Iceberg compresses SQL strings into Arrow Flight.",
+            "correct": false,
+            "feedback": "Iceberg is a table metadata format, not a network transport."
+          },
+          {
+            "id": "d",
+            "text": "To disable min/max column statistics.",
+            "correct": false,
+            "feedback": "Iceberg specifically leverages min/max column stats for pruning."
+          }
+        ],
+        "explanation": "Cached table manifests turn multi-second S3 metadata discovery into a sub-15 ms memory lookup."
+      },
+      {
+        "id": "kc-2",
+        "question": "Why does the Coordinator assign `(s3_uri, row_group_id)` tasks using Bounded-Load Consistent Hashing instead of random scheduling?",
+        "options": [
+          {
+            "id": "a",
+            "text": "So repeated queries on the same Parquet row groups hit the same worker's 2 TB NVMe cache (>90% hit rate) without duplicating hot data on all 50 workers.",
+            "correct": true,
+            "feedback": "Correct! Consistent hashing gives stateless workers sticky NVMe cache affinity, while bounded load prevents hotspot overload."
+          },
+          {
+            "id": "b",
+            "text": "Because S3 forbids two workers from reading the same bucket.",
+            "correct": false,
+            "feedback": "S3 allows concurrent reads from any worker."
+          },
+          {
+            "id": "c",
+            "text": "To force all joins to use Broadcast Join.",
+            "correct": false,
+            "feedback": "Join strategy is chosen by table size, not task affinity."
+          },
+          {
+            "id": "d",
+            "text": "To disable NVMe spill-to-disk.",
+            "correct": false,
+            "feedback": "Consistent hashing and spill-to-disk are independent."
+          }
+        ],
+        "explanation": "Consistent-hashed affinity maximizes effective NVMe cache capacity across the cluster."
+      },
+      {
+        "id": "kc-3",
+        "question": "What happens when a single hot join key sends 40% of shuffle rows to one worker without skew handling or NVMe spill?",
+        "options": [
+          {
+            "id": "a",
+            "text": "That single worker exhausts its 48 GB execution RAM and crashes with OOM while the other 49 workers sit idle.",
+            "correct": true,
+            "feedback": "Correct! Adaptive skew splitting and 75%-RAM NVMe spill guards prevent single-worker OOMs."
+          },
+          {
+            "id": "b",
+            "text": "Arrow Flight automatically drops 40% of the rows.",
+            "correct": false,
+            "feedback": "Arrow Flight never drops rows."
+          },
+          {
+            "id": "c",
+            "text": "Parquet footers automatically re-partition the S3 bucket.",
+            "correct": false,
+            "feedback": "S3 Parquet files are immutable."
+          },
+          {
+            "id": "d",
+            "text": "CPU SIMD registers expand RAM to 1 TB.",
+            "correct": false,
+            "feedback": "SIMD accelerates compute, not memory capacity."
+          }
+        ],
+        "explanation": "Skewed keys defeat uniform hash partitioning unless mitigated by skew splitting and spill-to-NVMe."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Query 500 TB of S3 Parquet in under 500 ms by skipping irrelevant files with metadata, caching hot data on worker NVMe drives, and spilling huge joins to disk.",
+      "keyTakeaway": "When building a fast cloud data lake query engine, cache metadata to skip files early, pin hot files to worker NVMe caches, and spill big joins to disk so workers never OOM.",
+      "byteSummary": "Instead of scanning S3 blindly on every query, an Iceberg catalog prunes 98% of files, workers cache hot columns on local NVMe, Arrow Flight shuffles batches fast, and NVMe spill prevents OOMs."
+    },
+    "intermediate": {
+      "summary": "Combine Iceberg min/max pruning, Bounded-Load Consistent Hashing onto 100 TB of worker NVMe cache, coalesced S3 range GETs, Arrow Flight shuffles, and 75%-RAM NVMe spill.",
+      "keyTakeaway": "When designing a sub-second S3 OLAP engine, pair Iceberg metadata pruning with consistent-hashed NVMe caches, Arrow Flight shuffles, and NVMe spill guards.",
+      "byteSummary": "Iceberg manifests cut discovery from 5s to 11 ms, consistent hashing hits 94% NVMe cache locality, Arrow Flight shuffles without serde, and skew splitting + NVMe spill prevent OOMs."
+    },
+    "advanced": {
+      "summary": "In-memory Iceberg manifest pruning, Bounded-Load Consistent-Hashed NVMe affinity, 1 MB-gap coalesced S3 GETs, zero-copy Arrow Flight, and adaptive skew-split + spill.",
+      "keyTakeaway": "When operating 100+ concurrent BI queries on 500 TB S3 Parquet, isolate interactive vs. batch queues, coalesce S3 byte ranges, and combine skew splitting with 75%-RAM NVMe spill.",
+      "byteSummary": "Coalesced S3 range GETs, bounded-load consistent NVMe affinity, workload-isolated MemoryPools, adaptive skewed-key splitting, and zero-copy Arrow Flight deliver <500 ms p95 with zero OOMs."
+    }
+  }
+}

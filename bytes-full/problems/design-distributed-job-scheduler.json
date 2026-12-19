@@ -1,0 +1,1518 @@
+{
+  "id": "design-distributed-job-scheduler",
+  "slug": "design-distributed-job-scheduler",
+  "title": "Design a Distributed Job Scheduler & Task Execution Platform",
+  "problemType": "system-design",
+  "difficulty": "hard",
+  "domain": "Distributed Systems & Storage",
+  "tagline": "Decouple slow, flaky, and scheduled background work from HTTP request paths using a control/execution plane split, atomic due-job claims, fenced worker leases, full-jitter retries, and idempotent state transitions.",
+  "purpose": "Walk step-by-step through a production-grade distributed job scheduler and task execution platform\u2014from Little's Law capacity sizing and SQL schemas to timing wheels, fencing tokens, DST-safe cron, and DLQ replay.",
+  "prompt": "Design a distributed job scheduler and task execution platform that executes immediate, delayed, scheduled/cron, recurring, and priority background jobs reliably at scale without starving low-priority workloads or causing duplicate external side effects.",
+  "pedagogicalFramework": "RESHADED",
+  "prerequisites": [
+    {
+      "title": "Idempotency & At-Least-Once Execution",
+      "summary": "Lease expirations, broker redeliveries, and worker crashes guarantee that jobs will occasionally run more than once; handlers and state writes must be safe under replay. (See idempotency-deduplication.)"
+    },
+    {
+      "title": "Distributed Leases & Fencing Tokens",
+      "summary": "Time-bounded leases expire during GC pauses or network partitions; monotonic fencing tokens checked by the storage layer stop a paused worker from overwriting newer results. (See distributed-locking.)"
+    },
+    {
+      "title": "Transactional Outbox Pattern",
+      "summary": "Committing a database state transition and publishing to a message broker are two separate systems; an outbox table bridges the crash window between them. (See transactional-outbox.)"
+    }
+  ],
+  "spark": {
+    "summary": "Running a 40-second PDF report, video transcode, or payment reconciliation inside a synchronous HTTP handler pins server threads, trips load-balancer timeouts, and turns client retries into duplicate charges. A production job platform decouples fast 202 Accepted submission from execution\u2014splitting a durable Control Plane from horizontally scalable, isolated Worker Pools.",
+    "keyTakeaway": "When executing slow, flaky, or scheduled work at scale, separate a durable Control Plane (idempotent 202 submission, atomic due-job claims, and policy metadata) from an isolated Execution Plane (weighted queues, fenced worker leases, and single-layer jittered retries) so slow or failing jobs never block clients or corrupt state.",
+    "byteSummary": "Synchronous APIs collapse when work takes seconds to minutes: open connections tie up worker threads, proxies return 504s, and client retries execute non-idempotent work twice.\n\nThe solution is a two-plane architecture. The Control Plane owns what runs, when it becomes eligible, and where it is routed\u2014backed by PostgreSQL (`FOR UPDATE SKIP LOCKED`), a leader-elected scheduler with monotonic epochs, and a Redis Worker Registry. The Execution Plane owns doing the work\u2014isolated priority and capability queues feeding cgroup-sandboxed worker pools that renew time-bounded leases and commit results guarded by fencing tokens.\n\nBecause at-least-once delivery is unavoidable across crashes and GC pauses, correctness rests on three invariants: single-clock due-time evaluation (`DB now()`), single-layer exponential backoff with full jitter into a terminal DLQ, and business-intent idempotency keys enforced inside one database transaction."
+  },
+  "learningJourney": [
+    {
+      "id": "01-requirements-and-plane-separation",
+      "eyebrow": "RESHADED \u00b7 R \u2014 REQUIREMENTS, WORKLOAD TAXONOMY & PLANE SEPARATION",
+      "title": "Why Background Jobs Exist & Splitting the Control and Execution Planes",
+      "level": "foundation",
+      "purpose": "Understand why synchronous HTTP breaks under slow or flaky work, define the platform's functional and non-functional boundaries, and isolate control-plane scheduling from execution-plane throughput.",
+      "explanation": {
+        "foundation": "Running a 40-second report inside a synchronous `GET /report` endpoint breaks under load:\n\n- **Timeouts & thread pinning:** Load balancers return `504` at ~30s while API threads and DB connections stay held.\n- **Duplicate work on retry:** Clients automatically retry timed-out requests, launching identical heavy jobs concurrently.\n- **Async fix:** `POST /jobs` persists a durable record and returns `202 Accepted` + `job_id` in milliseconds; clients poll `GET /jobs/{id}` or receive a webhook.",
+        "core": "A general-purpose platform must support six distinct scheduling modes across wildly different resource profiles:\n\n- **Scheduling modes:** Immediate, relative delayed (`now + 30m`), absolute timestamp (explicit TZ), recurring cron, priority-ordered, and bounded retries with DLQ.\n- **Workload diversity:** 50ms I/O emails, 15s CPU reports, 2-hour GPU video transcodes, and flaky external payment APIs that require strict idempotency.",
+        "deepDive": "Split the **Control Plane** (*what / when / where*) from the **Execution Plane** (*doing the work*):\n\n- **Independent scaling:** Control Plane scales with submission RPS and metadata writes; Execution Plane scales with queue backlog and job duration.\n- **Blast-radius isolation:** During a short control-plane outage, already-leased jobs keep running on workers while new promotions buffer.\n- **HA invariant:** A highly available scheduler means **exactly one** instance claims each due job\u2014never all instances."
+      },
+      "markdownContent": "### Sync vs. Async Execution Semantics\n\n| Dimension | Synchronous HTTP (`GET /report`) | Asynchronous Job Platform (`POST /jobs`) |\n| :--- | :--- | :--- |\n| **Client Latency** | Blocked for full duration (`~40s`) | Returns `202 Accepted` + `job_id` in `< 20 ms` |\n| **Failure Mode** | LB/HTTP `504` timeout; server threads pinned | Durable job record survives crashes; bounded retries |\n| **Client Retry** | Re-runs full work concurrently (duplicate side effects) | `Idempotency-Key` returns existing `job_id` |\n| **Capacity Control** | Dictated by incoming traffic spikes | Controlled by isolated worker pool concurrency |\n\n### Control Plane vs. Execution Plane Responsibilities\n\n| Plane | Core Responsibilities | Primary Scaling Driver | Short Outage Behavior |\n| :--- | :--- | :--- | :--- |\n| **Control Plane** | Job registration & dedup, scheduling/cron evaluation, priority/retry/timeout policies, worker registry & health, leader election & due-job claims | Job submission RPS & metadata DB writes | In-flight jobs keep running; new promotions pause; completion writes buffer until recovery |\n| **Execution Plane** | Queue consumption, isolated worker pools (`CPU`, `I/O`, `GPU`, `Memory`, `High-Priority`), heartbeats, cgroup execution, artifact uploads, retry re-enqueue | Queue depth & average job duration | Workers drain local slots; unrenewed leases expire and get reclaimed once workers return |\n\n### Diagram Walkthrough in Words \u2014 Why Background Jobs Exist & Splitting the Control and Execution Planes\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Why Background Jobs Exist & Splitting the Control and Execution Planes**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "SYNCHRONOUS WALL VS. DECOUPLED JOB PLATFORM",
+        "title": "Decoupling Request Acceptance From Slow, Flaky Execution",
+        "before": {
+          "label": "Synchronous HTTP Handler",
+          "metrics": [
+            "40s report pins API & DB threads",
+            "30s LB timeout triggers 504 + blind retry",
+            "Burst traffic directly OOMs web tier"
+          ]
+        },
+        "after": {
+          "label": "Control / Execution Split",
+          "metrics": [
+            "POST /jobs returns 202 + job_id in <20ms",
+            "Idempotency-Key deduplicates retries",
+            "Worker pools absorb bursts independently"
+          ]
+        },
+        "imageUrl": "/diagrams/design-distributed-job-scheduler/sections/01-requirements-and-plane-separation/medium.png"
+      },
+      "sections": [
+        {
+          "id": "why-background-jobs-exist-splitting-the-control-and-execution-planes",
+          "level": 2,
+          "title": "Why Background Jobs Exist & Splitting the Control and Execution Planes",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "sync-vs-async-execution-semantics",
+              "level": 3,
+              "title": "Sync vs. Async Execution Semantics",
+              "elements": [
+                {
+                  "id": "sync-vs-async-execution-semantics-el-01",
+                  "type": "table",
+                  "markdownContent": "### Sync vs. Async Execution Semantics\n\n| Dimension | Synchronous HTTP (`GET /report`) | Asynchronous Job Platform (`POST /jobs`) |\n| :--- | :--- | :--- |\n| **Client Latency** | Blocked for full duration (`~40s`) | Returns `202 Accepted` + `job_id` in `< 20 ms` |\n| **Failure Mode** | LB/HTTP `504` timeout; server threads pinned | Durable job record survives crashes; bounded retries |\n| **Client Retry** | Re-runs full work concurrently (duplicate side effects) | `Idempotency-Key` returns existing `job_id` |\n| **Capacity Control** | Dictated by incoming traffic spikes | Controlled by isolated worker pool concurrency |\n\n### Control Plane vs. Execution Plane Responsibilities\n\n| Plane | Core Responsibilities | Primary Scaling Driver | Short Outage Behavior |\n| :--- | :--- | :--- | :--- |\n| **Control Plane** | Job registration & dedup, scheduling/cron evaluation, priority/retry/timeout policies, worker registry & health, leader election & due-job claims | Job submission RPS & metadata DB writes | In-flight jobs keep running; new promotions pause; completion writes buffer until recovery |\n| **Execution Plane** | Queue consumption, isolated worker pools (`CPU`, `I/O`, `GPU`, `Memory`, `High-Priority`), heartbeats, cgroup execution, artifact uploads, retry re-enqueue | Queue depth & average job duration | Workers drain local slots; unrenewed leases expire and get reclaimed once workers return |\n\n### Diagram Walkthrough in Words \u2014 Why Background Jobs Exist & Splitting the Control and Execution Planes\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Why Background Jobs Exist & Splitting the Control and Execution Planes**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "control-plane-vs-execution-plane-responsibilities",
+              "level": 3,
+              "title": "Control Plane vs. Execution Plane Responsibilities",
+              "elements": [
+                {
+                  "id": "control-plane-vs-execution-plane-responsibilities-el-01",
+                  "type": "table",
+                  "markdownContent": "| Plane | Core Responsibilities | Primary Scaling Driver | Short Outage Behavior |\n| :--- | :--- | :--- | :--- |\n| **Control Plane** | Job registration & dedup, scheduling/cron evaluation, priority/retry/timeout policies, worker registry & health, leader election & due-job claims | Job submission RPS & metadata DB writes | In-flight jobs keep running; new promotions pause; completion writes buffer until recovery |\n| **Execution Plane** | Queue consumption, isolated worker pools (`CPU`, `I/O`, `GPU`, `Memory`, `High-Priority`), heartbeats, cgroup execution, artifact uploads, retry re-enqueue | Queue depth & average job duration | Workers drain local slots; unrenewed leases expire and get reclaimed once workers return |"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "02-estimations-and-capacity-math",
+      "eyebrow": "RESHADED \u00b7 E \u2014 ESTIMATIONS & LITTLE'S LAW CAPACITY MATH",
+      "title": "Back-of-the-Envelope Estimations & Little's Law Worker Sizing",
+      "level": "foundation",
+      "purpose": "Anchor storage, heartbeat traffic, scheduler scan rates, and worker pool concurrency in physical numbers before choosing databases or brokers.",
+      "explanation": {
+        "foundation": "Queue depth alone never tells you how many workers to run: 1,000 emails (10 ms each) drain in seconds, while 1,000 transcodes (2 min each) take hours.\n\n- **Little's Law:** Concurrent active slots equal arrival rate times average duration (`L = \u03bb \u00d7 W`).\n- **Headroom:** Divide by target utilization (`0.70\u20130.80`) to absorb traffic spikes and GC pauses.",
+        "core": "Sizing for **10,000 peak jobs/sec** (~864M/day, 20% scheduled/delayed, ~1 KB metadata row):\n\n- **Metadata DB:** `~864 GB/day` (`~6 TB` 7-day hot set) in time-partitioned PostgreSQL\u2014keep large payloads/artifacts in Object Storage.\n- **Heartbeats:** 5,000 worker nodes heartbeating every `5 s` = just `1,000 req/s`, served in-memory by Redis (`TTL ~15 s`).",
+        "deepDive": "The first Control Plane bottleneck is the **due-job scanner**, not the submission API:\n\n- **Steady load:** Promoting `2,000 due jobs/sec` in 500-row batches is only `4 SKIP LOCKED` queries/sec on one primary.\n- **Top-of-the-hour burst (`0 * * * *`):** 500K cron jobs firing at `09:00:00` will saturate one leader\u2014triggering hash-sharded schedulers (`hash(job_id) % N`) or a Hierarchical Time Wheel."
+      },
+      "markdownContent": "### Worked Little's Law Pool Sizing (Illustrative)\n\nFormula: `required_slots = (arrival_rate * avg_duration) / target_utilization`\n\n| Worker Pool | Arrival Rate (`lambda`) | Avg Duration (`W`) | Target Utilization | Required Concurrent Slots |\n| :--- | :--- | :--- | :--- | :--- |\n| **Notifications (I/O)** | `500 jobs/s` | `0.2 s` | `0.70` | `(500 * 0.2) / 0.70 = 143` async slots |\n| **PDF Reports (CPU)** | `20 jobs/s` | `15 s` | `0.75` | `(20 * 15) / 0.75 = 400` CPU slots |\n| **Video Transcode (GPU)** | `0.5 jobs/s` | `120 s` | `0.80` | `(0.5 * 120) / 0.80 = 75` GPU slots |\n\n### System-Wide Resource Budget (10K Peak Jobs/Sec)\n\n| Metric | Calculation | Design Implication |\n| :--- | :--- | :--- |\n| **Daily Metadata Volume** | `10,000/s * 86,400s * 1 KB \u2248 864 GB/day` | Time-partitioned PostgreSQL; archive terminal jobs after 7 days (`~6 TB` hot set) |\n| **Large Payloads / Artifacts** | Stored by reference in Object Storage | Keeps DB rows `< 1 KB` so `INDEX (status, run_at)` stays cache-resident |\n| **Worker Heartbeat QPS** | `5,000 worker nodes / 5 s = 1,000 req/s` | Served in-memory by Redis (`TTL ~15 s`) without touching PostgreSQL |\n| **Due-Job Promotion Rate** | `2,000 due/s / 500 batch = 4 claims/s` | Single leader works for steady load; shard by `hash(job_id) % N` for top-of-hour cron bursts |\n\n### Diagram Walkthrough in Words \u2014 Back-of-the-Envelope Estimations & Little's Law Worker Sizing\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Back-of-the-Envelope Estimations & Little's Law Worker Sizing**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation.",
+      "sectionDiagram": {
+        "kind": "pipeline",
+        "eyebrow": "CAPACITY & THROUGHPUT BUDGET",
+        "title": "Where Load Lands Across Submission, Scheduling, Heartbeats & Execution",
+        "nodes": [
+          {
+            "id": "sub",
+            "label": "10K/s Submit",
+            "role": "202 + 1 KB row"
+          },
+          {
+            "id": "scan",
+            "label": "2K/s Due Claims",
+            "role": "4x 500-row batches/s"
+          },
+          {
+            "id": "hb",
+            "label": "1K/s Heartbeats",
+            "role": "Redis TTL 15s"
+          },
+          {
+            "id": "exec",
+            "label": "50K Active Slots",
+            "role": "Little's Law L=\u03bbW"
+          }
+        ],
+        "edges": [
+          {
+            "label": "persist"
+          },
+          {
+            "label": "promote"
+          },
+          {
+            "label": "lease"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-job-scheduler/sections/02-estimations-and-capacity-math/medium.png"
+      },
+      "sections": [
+        {
+          "id": "back-of-the-envelope-estimations-little-s-law-worker-sizing",
+          "level": 2,
+          "title": "Back-of-the-Envelope Estimations & Little's Law Worker Sizing",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "worked-little-s-law-pool-sizing-illustrative",
+              "level": 3,
+              "title": "Worked Little's Law Pool Sizing (Illustrative)",
+              "elements": [
+                {
+                  "id": "worked-little-s-law-pool-sizing-illustrative-el-01",
+                  "type": "paragraph",
+                  "markdownContent": "Formula: `required_slots = (arrival_rate * avg_duration) / target_utilization`"
+                },
+                {
+                  "id": "worked-little-s-law-pool-sizing-illustrative-el-02",
+                  "type": "table",
+                  "markdownContent": "### Worked Little's Law Pool Sizing (Illustrative)\n\nFormula: `required_slots = (arrival_rate * avg_duration) / target_utilization`\n\n| Worker Pool | Arrival Rate (`lambda`) | Avg Duration (`W`) | Target Utilization | Required Concurrent Slots |\n| :--- | :--- | :--- | :--- | :--- |\n| **Notifications (I/O)** | `500 jobs/s` | `0.2 s` | `0.70` | `(500 * 0.2) / 0.70 = 143` async slots |\n| **PDF Reports (CPU)** | `20 jobs/s` | `15 s` | `0.75` | `(20 * 15) / 0.75 = 400` CPU slots |\n| **Video Transcode (GPU)** | `0.5 jobs/s` | `120 s` | `0.80` | `(0.5 * 120) / 0.80 = 75` GPU slots |\n\n### System-Wide Resource Budget (10K Peak Jobs/Sec)\n\n| Metric | Calculation | Design Implication |\n| :--- | :--- | :--- |\n| **Daily Metadata Volume** | `10,000/s * 86,400s * 1 KB \u2248 864 GB/day` | Time-partitioned PostgreSQL; archive terminal jobs after 7 days (`~6 TB` hot set) |\n| **Large Payloads / Artifacts** | Stored by reference in Object Storage | Keeps DB rows `< 1 KB` so `INDEX (status, run_at)` stays cache-resident |\n| **Worker Heartbeat QPS** | `5,000 worker nodes / 5 s = 1,000 req/s` | Served in-memory by Redis (`TTL ~15 s`) without touching PostgreSQL |\n| **Due-Job Promotion Rate** | `2,000 due/s / 500 batch = 4 claims/s` | Single leader works for steady load; shard by `hash(job_id) % N` for top-of-hour cron bursts |\n\n### Diagram Walkthrough in Words \u2014 Back-of-the-Envelope Estimations & Little's Law Worker Sizing\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Back-of-the-Envelope Estimations & Little's Law Worker Sizing**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "system-wide-resource-budget-10k-peak-jobs-sec",
+              "level": 3,
+              "title": "System-Wide Resource Budget (10K Peak Jobs/Sec)",
+              "elements": [
+                {
+                  "id": "system-wide-resource-budget-10k-peak-jobs-sec-el-01",
+                  "type": "table",
+                  "markdownContent": "| Metric | Calculation | Design Implication |\n| :--- | :--- | :--- |\n| **Daily Metadata Volume** | `10,000/s * 86,400s * 1 KB \u2248 864 GB/day` | Time-partitioned PostgreSQL; archive terminal jobs after 7 days (`~6 TB` hot set) |\n| **Large Payloads / Artifacts** | Stored by reference in Object Storage | Keeps DB rows `< 1 KB` so `INDEX (status, run_at)` stays cache-resident |\n| **Worker Heartbeat QPS** | `5,000 worker nodes / 5 s = 1,000 req/s` | Served in-memory by Redis (`TTL ~15 s`) without touching PostgreSQL |\n| **Due-Job Promotion Rate** | `2,000 due/s / 500 batch = 4 claims/s` | Single leader works for steady load; shard by `hash(job_id) % N` for top-of-hour cron bursts |"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "03-storage-schema-apis-and-state-machines",
+      "eyebrow": "RESHADED \u00b7 S & A \u2014 POLYGLOT STORAGE, SCHEMAS, APIS & STATE MACHINES",
+      "title": "Storage Architecture, API Contracts & Job/Worker State Machines",
+      "level": "intermediate",
+      "purpose": "Assign each data store a strict role, define the SQL tables and HTTP/internal APIs, and separate the 10-state job lifecycle from the 6-state worker registry.",
+      "explanation": {
+        "foundation": "No single database handles transactional guards, millisecond heartbeats, durable queues, and multi-MB files cleanly. Split storage across four stores:\n\n- **PostgreSQL:** Source of truth for `jobs`, `recurrence_definitions`, `executions`, and `outbox`.\n- **Redis:** Ephemeral worker heartbeats, cooperative cancel flags, and optional `ZSET` delay cache.\n- **Broker & Object Storage:** Kafka/RabbitMQ for ready queues + DLQ; Object Storage for large payloads and output files.",
+        "core": "Keep external and internal contracts minimal and explicit:\n\n- **External API:** `POST /jobs` (deduped via `UNIQUE (tenant_id, idempotency_key)`), `GET /jobs/{id}`, and `DELETE /jobs/{id}`.\n- **Policy scope:** `timeout_seconds` applies **per attempt**; `max_retries` bounds total attempts across crashes.\n- **Worker contract:** Workers register capabilities (`pool`, `concurrency`, `version`), heartbeat every `~5 s`, and renew leases every `~10 s`.",
+        "deepDive": "Keep the **10-state Job Machine** strictly separate from the **6-state Worker Registry**:\n\n- **Job states:** Immediate success skips straight through `CREATED \u2192 QUEUED \u2192 RUNNING \u2192 SUCCEEDED`; terminal states are immutable except manual DLQ replay.\n- **Worker states:** `STARTING \u2192 IDLE \u2194 BUSY \u2192 DRAINING \u2192 STOPPED` (or `LOST` on missed heartbeats).\n- **Slow vs. dead:** When a worker becomes `LOST`, its job stays `RUNNING` until `lease_until` expires because the platform cannot distinguish a paused worker from a dead one."
+      },
+      "markdownContent": "### Illustrative Job Submission Payload (`POST /jobs`)\n\n```json\n{\n  \"job_id\": \"job_1024\",\n  \"job_type\": \"generate_report\",\n  \"payload\": { \"user_id\": \"user_42\" },\n  \"priority\": \"high\",\n  \"scheduled_at\": null,\n  \"max_retries\": 3,\n  \"timeout_seconds\": 300\n}\n```\n\n- `job_id` is assigned by the Job Submission Service; a client `Idempotency-Key` maps to it via a unique constraint.\n- `scheduled_at: null` routes to an immediate ready queue; a future timestamp inserts the row as `SCHEDULED`.\n- `timeout_seconds` bounds a single attempt; `max_retries` and an overall deadline bound total retries.\n\n### Core PostgreSQL Tables & Indexes\n\n```sql\nCREATE TABLE jobs (\n    job_id          TEXT PRIMARY KEY,\n    tenant_id       TEXT NOT NULL,\n    idempotency_key TEXT,\n    job_type        TEXT NOT NULL,\n    priority        SMALLINT NOT NULL,          -- 1=high, 2=normal, 3=low\n    status          TEXT NOT NULL,              -- CREATED, SCHEDULED, QUEUED, RUNNING, ...\n    run_at          TIMESTAMPTZ NOT NULL,\n    attempt         INT NOT NULL DEFAULT 0,\n    max_retries     INT NOT NULL DEFAULT 3,\n    timeout_seconds INT NOT NULL DEFAULT 300,\n    claimed_epoch   BIGINT,\n    lease_owner     TEXT,\n    lease_token     BIGINT NOT NULL DEFAULT 0,\n    lease_until     TIMESTAMPTZ,\n    payload_ref     TEXT NOT NULL,\n    UNIQUE (tenant_id, idempotency_key)\n);\n\nCREATE INDEX idx_jobs_due ON jobs (status, run_at) WHERE status IN ('SCHEDULED', 'RETRY_PENDING');\nCREATE INDEX idx_jobs_expired_leases ON jobs (lease_until) WHERE status = 'RUNNING';\n```\n\n### API Surface & Polyglot Storage Roles\n\n| Interface / Store | Purpose | Key Invariant |\n| :--- | :--- | :--- |\n| **`POST /jobs`** | Validate schema/size, rate-limit per tenant, dedupe by `Idempotency-Key`, return `202` | `UNIQUE (tenant_id, idempotency_key)` prevents duplicate job creation |\n| **`GET /jobs/{id}`** | Return status, attempt count, and `result_url` | Read-only; safe for client polling alongside webhooks |\n| **`DELETE /jobs/{id}`** | Cancel queued/scheduled jobs immediately; set cancel flag for running jobs | Running cancellation is cooperative at checkpoints, not instantaneous |\n| **PostgreSQL / Redis / Broker / Object Store** | Metadata truth / heartbeats & flags / durable queues / large artifacts | Never store multi-MB blobs in PostgreSQL rows |\n\n### Diagram Walkthrough in Words \u2014 Storage Architecture, API Contracts & Job/Worker State Machines\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Storage Architecture, API Contracts & Job/Worker State Machines**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation.",
+      "sectionDiagram": {
+        "kind": "state-machine",
+        "eyebrow": "COMPLETE JOB LIFECYCLE STATE MACHINE",
+        "title": "All 10 Job States From Submission Through Retries, Cancellation & Dead-Lettering",
+        "states": [
+          {
+            "id": "created",
+            "label": "CREATED",
+            "sublabel": "Validated & persisted",
+            "tone": "neutral"
+          },
+          {
+            "id": "scheduled",
+            "label": "SCHEDULED",
+            "sublabel": "Future run_at",
+            "tone": "amber"
+          },
+          {
+            "id": "queued",
+            "label": "QUEUED",
+            "sublabel": "Eligible in ready queue",
+            "tone": "blue"
+          },
+          {
+            "id": "running",
+            "label": "RUNNING",
+            "sublabel": "Leased by worker",
+            "tone": "green"
+          },
+          {
+            "id": "retry_pending",
+            "label": "RETRY_PENDING",
+            "sublabel": "Backoff + jitter timer",
+            "tone": "amber"
+          },
+          {
+            "id": "succeeded",
+            "label": "SUCCEEDED",
+            "sublabel": "Terminal ok",
+            "tone": "green"
+          },
+          {
+            "id": "failed",
+            "label": "FAILED",
+            "sublabel": "Attempt error",
+            "tone": "red"
+          },
+          {
+            "id": "timed_out",
+            "label": "TIMED_OUT",
+            "sublabel": "Watchdog killed",
+            "tone": "red"
+          },
+          {
+            "id": "dead_lettered",
+            "label": "DEAD_LETTERED",
+            "sublabel": "Exhausted / manual replay",
+            "tone": "red"
+          },
+          {
+            "id": "cancelled",
+            "label": "CANCELLED",
+            "sublabel": "Terminal cancel",
+            "tone": "neutral"
+          }
+        ],
+        "transitions": [
+          {
+            "from": "created",
+            "to": "scheduled",
+            "label": "future run_at"
+          },
+          {
+            "from": "created",
+            "to": "queued",
+            "label": "now"
+          },
+          {
+            "from": "scheduled",
+            "to": "queued",
+            "label": "due"
+          },
+          {
+            "from": "queued",
+            "to": "running",
+            "label": "leased"
+          },
+          {
+            "from": "running",
+            "to": "succeeded",
+            "label": "ok"
+          },
+          {
+            "from": "running",
+            "to": "failed",
+            "label": "error"
+          },
+          {
+            "from": "running",
+            "to": "timed_out",
+            "label": "timeout"
+          },
+          {
+            "from": "running",
+            "to": "queued",
+            "label": "lease expired"
+          },
+          {
+            "from": "failed",
+            "to": "retry_pending",
+            "label": "retryable"
+          },
+          {
+            "from": "timed_out",
+            "to": "retry_pending",
+            "label": "retryable"
+          },
+          {
+            "from": "retry_pending",
+            "to": "queued",
+            "label": "backoff elapsed"
+          },
+          {
+            "from": "failed",
+            "to": "dead_lettered",
+            "label": "exhausted"
+          },
+          {
+            "from": "timed_out",
+            "to": "dead_lettered",
+            "label": "exhausted"
+          },
+          {
+            "from": "dead_lettered",
+            "to": "retry_pending",
+            "label": "manual replay"
+          },
+          {
+            "from": "queued",
+            "to": "cancelled",
+            "label": "cancel"
+          },
+          {
+            "from": "running",
+            "to": "cancelled",
+            "label": "cooperative stop"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-job-scheduler/sections/03-storage-schema-apis-and-state-machines/medium.png"
+      },
+      "sections": [
+        {
+          "id": "storage-architecture-api-contracts-job-worker-state-machines",
+          "level": 2,
+          "title": "Storage Architecture, API Contracts & Job/Worker State Machines",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "illustrative-job-submission-payload-post-jobs",
+              "level": 3,
+              "title": "Illustrative Job Submission Payload (`POST /jobs`)",
+              "elements": [
+                {
+                  "id": "illustrative-job-submission-payload-post-jobs-el-01",
+                  "type": "code",
+                  "language": "json",
+                  "markdownContent": "```json\n{\n  \"job_id\": \"job_1024\",\n  \"job_type\": \"generate_report\",\n  \"payload\": { \"user_id\": \"user_42\" },\n  \"priority\": \"high\",\n  \"scheduled_at\": null,\n  \"max_retries\": 3,\n  \"timeout_seconds\": 300\n}\n```"
+                },
+                {
+                  "id": "illustrative-job-submission-payload-post-jobs-el-02",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "### Illustrative Job Submission Payload (`POST /jobs`)\n\n```json\n{\n  \"job_id\": \"job_1024\",\n  \"job_type\": \"generate_report\",\n  \"payload\": { \"user_id\": \"user_42\" },\n  \"priority\": \"high\",\n  \"scheduled_at\": null,\n  \"max_retries\": 3,\n  \"timeout_seconds\": 300\n}\n```\n\n- `job_id` is assigned by the Job Submission Service; a client `Idempotency-Key` maps to it via a unique constraint.\n- `scheduled_at: null` routes to an immediate ready queue; a future timestamp inserts the row as `SCHEDULED`.\n- `timeout_seconds` bounds a single attempt; `max_retries` and an overall deadline bound total retries.\n\n### Core PostgreSQL Tables & Indexes\n\n```sql\nCREATE TABLE jobs (\n    job_id          TEXT PRIMARY KEY,\n    tenant_id       TEXT NOT NULL,\n    idempotency_key TEXT,\n    job_type        TEXT NOT NULL,\n    priority        SMALLINT NOT NULL,          -- 1=high, 2=normal, 3=low\n    status          TEXT NOT NULL,              -- CREATED, SCHEDULED, QUEUED, RUNNING, ...\n    run_at          TIMESTAMPTZ NOT NULL,\n    attempt         INT NOT NULL DEFAULT 0,\n    max_retries     INT NOT NULL DEFAULT 3,\n    timeout_seconds INT NOT NULL DEFAULT 300,\n    claimed_epoch   BIGINT,\n    lease_owner     TEXT,\n    lease_token     BIGINT NOT NULL DEFAULT 0,\n    lease_until     TIMESTAMPTZ,\n    payload_ref     TEXT NOT NULL,\n    UNIQUE (tenant_id, idempotency_key)\n);\n\nCREATE INDEX idx_jobs_due ON jobs (status, run_at) WHERE status IN ('SCHEDULED', 'RETRY_PENDING');\nCREATE INDEX idx_jobs_expired_leases ON jobs (lease_until) WHERE status = 'RUNNING';\n```\n\n### API Surface & Polyglot Storage Roles\n\n| Interface / Store | Purpose | Key Invariant |\n| :--- | :--- | :--- |\n| **`POST /jobs`** | Validate schema/size, rate-limit per tenant, dedupe by `Idempotency-Key`, return `202` | `UNIQUE (tenant_id, idempotency_key)` prevents duplicate job creation |\n| **`GET /jobs/{id}`** | Return status, attempt count, and `result_url` | Read-only; safe for client polling alongside webhooks |\n| **`DELETE /jobs/{id}`** | Cancel queued/scheduled jobs immediately; set cancel flag for running jobs | Running cancellation is cooperative at checkpoints, not instantaneous |\n| **PostgreSQL / Redis / Broker / Object Store** | Metadata truth / heartbeats & flags / durable queues / large artifacts | Never store multi-MB blobs in PostgreSQL rows |\n\n### Diagram Walkthrough in Words \u2014 Storage Architecture, API Contracts & Job/Worker State Machines\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Storage Architecture, API Contracts & Job/Worker State Machines**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "core-postgresql-tables-indexes",
+              "level": 3,
+              "title": "Core PostgreSQL Tables & Indexes",
+              "elements": [
+                {
+                  "id": "core-postgresql-tables-indexes-el-01",
+                  "type": "code",
+                  "language": "sql",
+                  "markdownContent": "```sql\nCREATE TABLE jobs (\n    job_id          TEXT PRIMARY KEY,\n    tenant_id       TEXT NOT NULL,\n    idempotency_key TEXT,\n    job_type        TEXT NOT NULL,\n    priority        SMALLINT NOT NULL,          -- 1=high, 2=normal, 3=low\n    status          TEXT NOT NULL,              -- CREATED, SCHEDULED, QUEUED, RUNNING, ...\n    run_at          TIMESTAMPTZ NOT NULL,\n    attempt         INT NOT NULL DEFAULT 0,\n    max_retries     INT NOT NULL DEFAULT 3,\n    timeout_seconds INT NOT NULL DEFAULT 300,\n    claimed_epoch   BIGINT,\n    lease_owner     TEXT,\n    lease_token     BIGINT NOT NULL DEFAULT 0,\n    lease_until     TIMESTAMPTZ,\n    payload_ref     TEXT NOT NULL,\n    UNIQUE (tenant_id, idempotency_key)\n);\n\nCREATE INDEX idx_jobs_due ON jobs (status, run_at) WHERE status IN ('SCHEDULED', 'RETRY_PENDING');\nCREATE INDEX idx_jobs_expired_leases ON jobs (lease_until) WHERE status = 'RUNNING';\n```"
+                }
+              ]
+            },
+            {
+              "id": "api-surface-polyglot-storage-roles",
+              "level": 3,
+              "title": "API Surface & Polyglot Storage Roles",
+              "elements": [
+                {
+                  "id": "api-surface-polyglot-storage-roles-el-01",
+                  "type": "table",
+                  "markdownContent": "| Interface / Store | Purpose | Key Invariant |\n| :--- | :--- | :--- |\n| **`POST /jobs`** | Validate schema/size, rate-limit per tenant, dedupe by `Idempotency-Key`, return `202` | `UNIQUE (tenant_id, idempotency_key)` prevents duplicate job creation |\n| **`GET /jobs/{id}`** | Return status, attempt count, and `result_url` | Read-only; safe for client polling alongside webhooks |\n| **`DELETE /jobs/{id}`** | Cancel queued/scheduled jobs immediately; set cancel flag for running jobs | Running cancellation is cooperative at checkpoints, not instantaneous |\n| **PostgreSQL / Redis / Broker / Object Store** | Metadata truth / heartbeats & flags / durable queues / large artifacts | Never store multi-MB blobs in PostgreSQL rows |"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "04-high-level-architecture-and-queue-routing",
+      "eyebrow": "RESHADED \u00b7 H \u2014 5-LAYER TOPOLOGY, 13 SERVICES, QUEUE ROUTING & FAIRNESS",
+      "title": "High-Level Architecture, Queue Eligibility & Weighted Fairness",
+      "level": "intermediate",
+      "purpose": "Trace a job end-to-end across all 5 layers and 13 services, clarify queue eligibility semantics, and prevent low-priority starvation and noisy-neighbor floods.",
+      "explanation": {
+        "foundation": "Jobs traverse five decoupled layers\u2014from the API Gateway (mTLS/OAuth2, RBAC, per-tenant rate limits) through 13 Core Scheduling Services into Brokers and Worker Pools.\n\n- **Core split:** *Scheduling* decides **when** a job becomes eligible; *execution* decides **who** runs it and **how**.",
+        "core": "New jobs, promoted due jobs, and retries all enter the **Queue Dispatcher**, which routes by `(job_type, priority, resource_needs, tenant)`:\n\n- **Eligibility \u2260 execution:** A job eligible at `09:00:00` actually starts at `09:00:00 + queue_wait + worker_pickup`.\n- **Promotion flow:** Delayed, scheduled, and recurring queues never feed workers directly\u2014they promote into priority ready queues when due.",
+        "deepDive": "Strict priority starves low-priority analytics and cleanup jobs under sustained payment traffic. Prevent starvation with three controls:\n\n- **Weighted fair dequeue:** Drain slots in a `6 : 3 : 1` ratio (`High : Normal : Low`, FIFO within each queue).\n- **Priority aging:** Bump jobs whose wait time crosses an SLA threshold.\n- **Workload & tenant isolation:** Separate queues/pools per workload plus per-tenant concurrency quotas."
+      },
+      "markdownContent": "### 10-Step Happy-Path Lifecycle\n\n1. **Submit:** Client sends `POST /jobs` with payload and `Idempotency-Key`.\n2. **Validate & Dedupe:** Job Submission Service checks schema/quotas and assigns `job_id` (or returns the existing one).\n3. **Persist & Policy:** Job Metadata Service writes the job record and attaches retry/timeout policy in PostgreSQL.\n4. **Hold Until Due:** If delayed or scheduled, Scheduler Service / Delay Queue Manager holds the job until `run_at <= now()`.\n5. **Route:** Queue Dispatcher maps the routing key (`priority`, `resource_needs`, `tenant`) to a target ready queue.\n6. **Lease:** A worker in the matching pool claims the job with a time-bounded lease and monotonic `lease_token`.\n7. **Execute:** Worker runs the task inside an isolated sandbox with a timeout watchdog and periodic heartbeats.\n8. **Upload Artifact:** Worker writes large output files (e.g., `reports/job_1024.pdf`) to Object Storage first.\n9. **Commit Result:** One DB transaction inserts the result row, sets `status = 'SUCCEEDED' WHERE lease_token = :tok`, and appends an outbox event.\n10. **Notify:** Outbox relay triggers Notification Service (webhook/email), or the client polls `GET /jobs/{id}`.\n\n### Queue Eligibility Semantics\n\n| Queue Class | Eligible When... | Typical Workload |\n| :--- | :--- | :--- |\n| **Immediate** | As soon as a worker slot is free | Welcome email, webhook delivery |\n| **Delayed** | `now + delay` (relative offset) | \"Remind user in 30 minutes\", retry backoff |\n| **Scheduled** | Fixed absolute timestamp (explicit TZ) | Publish campaign at `2026-12-05 09:00 UTC` |\n| **Recurring** | Each cron occurrence spawns a **new** job instance | Nightly DB cleanup, hourly billing rollups |\n| **Priority** | Weighted order (`6:3:1`) among already-eligible jobs | Payments (`H`) ahead of reports (`N`) and analytics (`L`) |\n| **Dead Letter (DLQ)** | Never automatically \u2014 terminal parking for operators | Jobs exhausting `max_retries` or failing validation |\n\n### Diagram Walkthrough in Words \u2014 High-Level Architecture, Queue Eligibility & Weighted Fairness\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **High-Level Architecture, Queue Eligibility & Weighted Fairness**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation.",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "END-TO-END 5-LAYER TOPOLOGY & WEIGHTED ROUTING",
+        "title": "From Submission API Through Leader Scheduling & 6:3:1 Priority Queues to Worker Pools",
+        "graphNodes": [
+          {
+            "id": "gw",
+            "label": "API Gateway & Submit",
+            "role": "AuthN/Z + Idempotency",
+            "col": 0,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "sched",
+            "label": "Scheduler & Cron Mgr",
+            "role": "Epoch leader + ZSET",
+            "col": 1,
+            "row": 0,
+            "tone": "tint"
+          },
+          {
+            "id": "router",
+            "label": "Queue Dispatcher",
+            "role": "6:3:1 fairness + quotas",
+            "col": 2,
+            "row": 0,
+            "tone": "amber"
+          },
+          {
+            "id": "db",
+            "label": "PostgreSQL + Outbox",
+            "role": "Source of truth",
+            "col": 1,
+            "row": 1,
+            "tone": "neutral"
+          },
+          {
+            "id": "workers",
+            "label": "Isolated Worker Pools",
+            "role": "CPU / I-O / GPU / High",
+            "col": 2,
+            "row": 1,
+            "tone": "green"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "gw",
+            "to": "db",
+            "label": "persist job"
+          },
+          {
+            "from": "gw",
+            "to": "router",
+            "label": "immediate"
+          },
+          {
+            "from": "sched",
+            "to": "db",
+            "label": "SKIP LOCKED claim"
+          },
+          {
+            "from": "sched",
+            "to": "router",
+            "label": "promote due"
+          },
+          {
+            "from": "router",
+            "to": "workers",
+            "label": "deliver by pool"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-job-scheduler/sections/04-high-level-architecture-and-queue-routing/medium.png"
+      },
+      "sections": [
+        {
+          "id": "high-level-architecture-queue-eligibility-weighted-fairness",
+          "level": 2,
+          "title": "High-Level Architecture, Queue Eligibility & Weighted Fairness",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "10-step-happy-path-lifecycle",
+              "level": 3,
+              "title": "10-Step Happy-Path Lifecycle",
+              "elements": [
+                {
+                  "id": "10-step-happy-path-lifecycle-el-01",
+                  "type": "list",
+                  "ordered": true,
+                  "markdownContent": "### 10-Step Happy-Path Lifecycle\n\n1. **Submit:** Client sends `POST /jobs` with payload and `Idempotency-Key`.\n2. **Validate & Dedupe:** Job Submission Service checks schema/quotas and assigns `job_id` (or returns the existing one).\n3. **Persist & Policy:** Job Metadata Service writes the job record and attaches retry/timeout policy in PostgreSQL.\n4. **Hold Until Due:** If delayed or scheduled, Scheduler Service / Delay Queue Manager holds the job until `run_at <= now()`.\n5. **Route:** Queue Dispatcher maps the routing key (`priority`, `resource_needs`, `tenant`) to a target ready queue.\n6. **Lease:** A worker in the matching pool claims the job with a time-bounded lease and monotonic `lease_token`.\n7. **Execute:** Worker runs the task inside an isolated sandbox with a timeout watchdog and periodic heartbeats.\n8. **Upload Artifact:** Worker writes large output files (e.g., `reports/job_1024.pdf`) to Object Storage first.\n9. **Commit Result:** One DB transaction inserts the result row, sets `status = 'SUCCEEDED' WHERE lease_token = :tok`, and appends an outbox event.\n10. **Notify:** Outbox relay triggers Notification Service (webhook/email), or the client polls `GET /jobs/{id}`.\n\n### Queue Eligibility Semantics\n\n| Queue Class | Eligible When... | Typical Workload |\n| :--- | :--- | :--- |\n| **Immediate** | As soon as a worker slot is free | Welcome email, webhook delivery |\n| **Delayed** | `now + delay` (relative offset) | \"Remind user in 30 minutes\", retry backoff |\n| **Scheduled** | Fixed absolute timestamp (explicit TZ) | Publish campaign at `2026-12-05 09:00 UTC` |\n| **Recurring** | Each cron occurrence spawns a **new** job instance | Nightly DB cleanup, hourly billing rollups |\n| **Priority** | Weighted order (`6:3:1`) among already-eligible jobs | Payments (`H`) ahead of reports (`N`) and analytics (`L`) |\n| **Dead Letter (DLQ)** | Never automatically \u2014 terminal parking for operators | Jobs exhausting `max_retries` or failing validation |\n\n### Diagram Walkthrough in Words \u2014 High-Level Architecture, Queue Eligibility & Weighted Fairness\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **High-Level Architecture, Queue Eligibility & Weighted Fairness**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "queue-eligibility-semantics",
+              "level": 3,
+              "title": "Queue Eligibility Semantics",
+              "elements": [
+                {
+                  "id": "queue-eligibility-semantics-el-01",
+                  "type": "table",
+                  "markdownContent": "| Queue Class | Eligible When... | Typical Workload |\n| :--- | :--- | :--- |\n| **Immediate** | As soon as a worker slot is free | Welcome email, webhook delivery |\n| **Delayed** | `now + delay` (relative offset) | \"Remind user in 30 minutes\", retry backoff |\n| **Scheduled** | Fixed absolute timestamp (explicit TZ) | Publish campaign at `2026-12-05 09:00 UTC` |\n| **Recurring** | Each cron occurrence spawns a **new** job instance | Nightly DB cleanup, hourly billing rollups |\n| **Priority** | Weighted order (`6:3:1`) among already-eligible jobs | Payments (`H`) ahead of reports (`N`) and analytics (`L`) |\n| **Dead Letter (DLQ)** | Never automatically \u2014 terminal parking for operators | Jobs exhausting `max_retries` or failing validation |"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "05-due-job-scheduling-and-cron-dst",
+      "eyebrow": "RESHADED \u00b7 D \u2014 ATOMIC DUE-JOB CLAIMS, TIMING WHEELS & CRON / DST",
+      "title": "Due-Job Discovery, Atomic Claims & DST-Safe Recurring Cron",
+      "level": "advanced",
+      "purpose": "Compare database polling, hierarchical timing wheels, and min-heap/Redis ZSET schedulers, eliminate split-brain double-claims and clock skew, and handle cron DST/misfire edge cases.",
+      "explanation": {
+        "foundation": "A coordination service (`etcd`, `ZooKeeper`, or a DB lease with `~10 s` TTL) elects one **Scheduler Leader** with a monotonic `epoch` while standbys watch the lease.\n\n- **Leader loop:** Scans `status = 'SCHEDULED' AND run_at <= now()` every `~1 s` and promotes due rows to `QUEUED`.\n- **Failover:** If the leader crashes, a standby wins `epoch + 1` and scans durable DB rows\u2014jobs fire slightly late, never lost.",
+        "core": "Leader election alone cannot stop two overlapping leaders during a GC pause or network partition:\n\n- **Atomic guard:** Claim rows in PostgreSQL with `FOR UPDATE SKIP LOCKED` + `claimed_epoch` (or atomic Redis `ZSET` Lua move).\n- **Single clock rule:** Always compare `run_at` against the **database `now()`**, never app-server wall clocks (NTP drifts).\n- **Horizontal scale-out:** Shard due jobs by `hash(job_id) % N` when one leader saturates.",
+        "deepDive": "Handle two notorious production traps explicitly:\n\n- **Crash after `COMMIT` before publish:** Use a transactional outbox or reconciler to re-publish stranded `QUEUED` rows (requiring idempotent workers).\n- **Cron `definition != execution`:** Store 1 `recurrence_definition` row with explicit IANA `timezone` (`America/New_York`), and insert 1 `job_instance` per fire time guarded by `UNIQUE (definition_id, fire_time)`.\n- **DST & misfires:** Define explicit policies for spring-forward (`02:30` missing), fall-back (`01:30` twice), and outage catch-up (`coalesce` / `bounded` / `skip`)."
+      },
+      "markdownContent": "### Atomic Due-Job Claim (PostgreSQL)\n\n```sql\nUPDATE jobs\nSET status = 'QUEUED',\n    claimed_epoch = :leader_epoch\nWHERE job_id IN (\n    SELECT job_id\n    FROM jobs\n    WHERE status = 'SCHEDULED'\n      AND run_at <= now()\n    ORDER BY run_at\n    LIMIT 500\n    FOR UPDATE SKIP LOCKED\n)\nRETURNING job_id;\n```\n\n- `INDEX (status, run_at)` prevents full table scans; row locks + status guard ensure no two pollers claim the same row.\n- **Precision invariant:** `poll_interval + queue_wait` means `run_at` guarantees *\"not before\"*, never *\"exactly at\"*.\n\n### Finding Due Jobs: Three Implementations\n\n| Implementation | Strengths | Weaknesses |\n| :--- | :--- | :--- |\n| **Database Scheduler** (`INDEX(status, run_at)` + `SKIP LOCKED`) | Durable, queryable, transactional claim; trivial to inspect and cancel | Polling load + B-tree hot spot near `now()`; precision bounded by poll interval |\n| **Hierarchical Time Wheel** (`tick = 1 s`, bucket of timers + overflow wheels) | `O(1)` insert and expire; handles millions of active timers in RAM | In-memory; requires durable backing log/DB to rebuild after crash; tick granularity |\n| **Priority Queue / Min-Heap / Redis `ZSET`** | `O(1)` peek next due; `O(log n)` insert/pop; sleeps until root is due | Single-node heap needs lazy delete for cancel; `ZSET` needs atomic Lua move |\n\n### Cron Recurrence vs. Execution Schema\n\n```sql\nCREATE TABLE recurrence_definitions (\n    definition_id  TEXT PRIMARY KEY,\n    cron_expr      TEXT NOT NULL,               -- e.g. '0 9 * * MON-FRI'\n    timezone       TEXT NOT NULL,               -- explicit IANA TZ: 'America/New_York'\n    misfire_policy TEXT NOT NULL,               -- 'COALESCE' | 'BOUNDED_CATCHUP' | 'SKIP'\n    last_fired_at  TIMESTAMPTZ,\n    job_template   JSONB NOT NULL\n);\n\n-- Enforces idempotent instance generation across leader failovers & catch-up loops:\nALTER TABLE jobs ADD COLUMN definition_id TEXT;\nALTER TABLE jobs ADD COLUMN fire_time TIMESTAMPTZ;\nCREATE UNIQUE INDEX idx_jobs_cron_once ON jobs (definition_id, fire_time)\n    WHERE definition_id IS NOT NULL;\n```\n\n### Diagram Walkthrough in Words \u2014 Due-Job Discovery, Atomic Claims & DST-Safe Recurring Cron\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Due-Job Discovery, Atomic Claims & DST-Safe Recurring Cron**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation.",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "LEADER ELECTION, ATOMIC CLAIMS & CRON INSTANCE UNIQUENESS",
+        "title": "Preventing Double-Claims & Split-Brain Across Scheduler Failovers",
+        "graphNodes": [
+          {
+            "id": "coord",
+            "label": "etcd / ZK Lease",
+            "role": "TTL ~10s, epoch++",
+            "col": 0,
+            "row": 0,
+            "tone": "tint"
+          },
+          {
+            "id": "leader",
+            "label": "Scheduler Leader",
+            "role": "epoch 7 scanner",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "standby",
+            "label": "Standby #1 / #2",
+            "role": "watches lease",
+            "col": 2,
+            "row": 0,
+            "tone": "neutral"
+          },
+          {
+            "id": "db",
+            "label": "Scheduling DB",
+            "role": "SKIP LOCKED + UNIQUE",
+            "col": 1,
+            "row": 1,
+            "tone": "amber"
+          },
+          {
+            "id": "outbox",
+            "label": "Outbox / Reconciler",
+            "role": "closes commit gap",
+            "col": 2,
+            "row": 1,
+            "tone": "green"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "coord",
+            "to": "leader",
+            "label": "grant epoch 7"
+          },
+          {
+            "from": "standby",
+            "to": "coord",
+            "label": "watch TTL"
+          },
+          {
+            "from": "leader",
+            "to": "db",
+            "label": "atomic claim"
+          },
+          {
+            "from": "db",
+            "to": "outbox",
+            "label": "re-publish stranded"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-job-scheduler/sections/05-due-job-scheduling-and-cron-dst/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "How to discover and promote due delayed/scheduled jobs without losing timers on crash or firing duplicates during leader failover.",
+        "naiveSolution": "Run a cron loop on every app server comparing run_at against local system time and pushing directly to the broker.",
+        "whyItFails": "NTP clock skew causes early/missed triggers, multiple app servers claim the same due row simultaneously, and a crash mid-loop drops or duplicates jobs.",
+        "alternatives": "PostgreSQL FOR UPDATE SKIP LOCKED + leader epoch vs. Redis ZSET atomic Lua vs. in-memory Hierarchical Time Wheel backed by durable WAL/DB.",
+        "decision": "Start with PostgreSQL SKIP LOCKED + DB now() + transactional outbox (or Redis ZSET Lua); shard by hash(job_id) % N or add a Hierarchical Time Wheel only when due-job volume saturates DB polling.",
+        "tradeOffs": "DB polling trades sub-second precision and index write heat for strong durability, ad-hoc queryability, and simple cancellation."
+      },
+      "decisionExercise": {
+        "prompt": "Scheduler Leader (epoch 7) commits `UPDATE jobs SET status = 'QUEUED'` for 500 due rows, then its host loses power before publishing them to Kafka. How does the platform recover without losing those 500 jobs?",
+        "options": [
+          {
+            "id": "opt-outbox",
+            "text": "A transactional outbox relay or reconciler detects rows stuck in QUEUED without a broker publish and re-publishes them (relying on worker idempotency)",
+            "correct": true,
+            "feedback": "Correct: because DB commit and broker publish cannot share one atomic transaction, an outbox or reconciler bridges the crash window."
+          },
+          {
+            "id": "opt-standby-rescan",
+            "text": "Standby #1 wins epoch 8 and automatically picks them up in its `WHERE status = 'SCHEDULED'` query",
+            "correct": false,
+            "feedback": "Those rows were already committed as QUEUED, so a query filtering for SCHEDULED will skip them forever."
+          },
+          {
+            "id": "opt-ntp",
+            "text": "Tightening NTP synchronization across scheduler nodes prevents the post-commit crash window",
+            "correct": false,
+            "feedback": "Clock synchronization cannot make two separate distributed writes (DB commit + broker publish) atomic."
+          }
+        ]
+      },
+      "sections": [
+        {
+          "id": "due-job-discovery-atomic-claims-dst-safe-recurring-cron",
+          "level": 2,
+          "title": "Due-Job Discovery, Atomic Claims & DST-Safe Recurring Cron",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "atomic-due-job-claim-postgresql",
+              "level": 3,
+              "title": "Atomic Due-Job Claim (PostgreSQL)",
+              "elements": [
+                {
+                  "id": "atomic-due-job-claim-postgresql-el-01",
+                  "type": "code",
+                  "language": "sql",
+                  "markdownContent": "```sql\nUPDATE jobs\nSET status = 'QUEUED',\n    claimed_epoch = :leader_epoch\nWHERE job_id IN (\n    SELECT job_id\n    FROM jobs\n    WHERE status = 'SCHEDULED'\n      AND run_at <= now()\n    ORDER BY run_at\n    LIMIT 500\n    FOR UPDATE SKIP LOCKED\n)\nRETURNING job_id;\n```"
+                },
+                {
+                  "id": "atomic-due-job-claim-postgresql-el-02",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "### Atomic Due-Job Claim (PostgreSQL)\n\n```sql\nUPDATE jobs\nSET status = 'QUEUED',\n    claimed_epoch = :leader_epoch\nWHERE job_id IN (\n    SELECT job_id\n    FROM jobs\n    WHERE status = 'SCHEDULED'\n      AND run_at <= now()\n    ORDER BY run_at\n    LIMIT 500\n    FOR UPDATE SKIP LOCKED\n)\nRETURNING job_id;\n```\n\n- `INDEX (status, run_at)` prevents full table scans; row locks + status guard ensure no two pollers claim the same row.\n- **Precision invariant:** `poll_interval + queue_wait` means `run_at` guarantees *\"not before\"*, never *\"exactly at\"*.\n\n### Finding Due Jobs: Three Implementations\n\n| Implementation | Strengths | Weaknesses |\n| :--- | :--- | :--- |\n| **Database Scheduler** (`INDEX(status, run_at)` + `SKIP LOCKED`) | Durable, queryable, transactional claim; trivial to inspect and cancel | Polling load + B-tree hot spot near `now()`; precision bounded by poll interval |\n| **Hierarchical Time Wheel** (`tick = 1 s`, bucket of timers + overflow wheels) | `O(1)` insert and expire; handles millions of active timers in RAM | In-memory; requires durable backing log/DB to rebuild after crash; tick granularity |\n| **Priority Queue / Min-Heap / Redis `ZSET`** | `O(1)` peek next due; `O(log n)` insert/pop; sleeps until root is due | Single-node heap needs lazy delete for cancel; `ZSET` needs atomic Lua move |\n\n### Cron Recurrence vs. Execution Schema\n\n```sql\nCREATE TABLE recurrence_definitions (\n    definition_id  TEXT PRIMARY KEY,\n    cron_expr      TEXT NOT NULL,               -- e.g. '0 9 * * MON-FRI'\n    timezone       TEXT NOT NULL,               -- explicit IANA TZ: 'America/New_York'\n    misfire_policy TEXT NOT NULL,               -- 'COALESCE' | 'BOUNDED_CATCHUP' | 'SKIP'\n    last_fired_at  TIMESTAMPTZ,\n    job_template   JSONB NOT NULL\n);\n\n-- Enforces idempotent instance generation across leader failovers & catch-up loops:\nALTER TABLE jobs ADD COLUMN definition_id TEXT;\nALTER TABLE jobs ADD COLUMN fire_time TIMESTAMPTZ;\nCREATE UNIQUE INDEX idx_jobs_cron_once ON jobs (definition_id, fire_time)\n    WHERE definition_id IS NOT NULL;\n```\n\n### Diagram Walkthrough in Words \u2014 Due-Job Discovery, Atomic Claims & DST-Safe Recurring Cron\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Due-Job Discovery, Atomic Claims & DST-Safe Recurring Cron**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "finding-due-jobs-three-implementations",
+              "level": 3,
+              "title": "Finding Due Jobs: Three Implementations",
+              "elements": [
+                {
+                  "id": "finding-due-jobs-three-implementations-el-01",
+                  "type": "table",
+                  "markdownContent": "| Implementation | Strengths | Weaknesses |\n| :--- | :--- | :--- |\n| **Database Scheduler** (`INDEX(status, run_at)` + `SKIP LOCKED`) | Durable, queryable, transactional claim; trivial to inspect and cancel | Polling load + B-tree hot spot near `now()`; precision bounded by poll interval |\n| **Hierarchical Time Wheel** (`tick = 1 s`, bucket of timers + overflow wheels) | `O(1)` insert and expire; handles millions of active timers in RAM | In-memory; requires durable backing log/DB to rebuild after crash; tick granularity |\n| **Priority Queue / Min-Heap / Redis `ZSET`** | `O(1)` peek next due; `O(log n)` insert/pop; sleeps until root is due | Single-node heap needs lazy delete for cancel; `ZSET` needs atomic Lua move |"
+                }
+              ]
+            },
+            {
+              "id": "cron-recurrence-vs-execution-schema",
+              "level": 3,
+              "title": "Cron Recurrence vs. Execution Schema",
+              "elements": [
+                {
+                  "id": "cron-recurrence-vs-execution-schema-el-01",
+                  "type": "code",
+                  "language": "sql",
+                  "markdownContent": "```sql\nCREATE TABLE recurrence_definitions (\n    definition_id  TEXT PRIMARY KEY,\n    cron_expr      TEXT NOT NULL,               -- e.g. '0 9 * * MON-FRI'\n    timezone       TEXT NOT NULL,               -- explicit IANA TZ: 'America/New_York'\n    misfire_policy TEXT NOT NULL,               -- 'COALESCE' | 'BOUNDED_CATCHUP' | 'SKIP'\n    last_fired_at  TIMESTAMPTZ,\n    job_template   JSONB NOT NULL\n);\n\n-- Enforces idempotent instance generation across leader failovers & catch-up loops:\nALTER TABLE jobs ADD COLUMN definition_id TEXT;\nALTER TABLE jobs ADD COLUMN fire_time TIMESTAMPTZ;\nCREATE UNIQUE INDEX idx_jobs_cron_once ON jobs (definition_id, fire_time)\n    WHERE definition_id IS NOT NULL;\n```"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "06-worker-pools-fenced-leases-and-timeouts",
+      "eyebrow": "RESHADED \u00b7 D \u2014 WORKER INTERNALS, FENCED LEASES, CANCELLATION & 4 TIMEOUTS",
+      "title": "Worker Pools, Fenced Leases, Cancellation & Timeout Alignment",
+      "level": "advanced",
+      "purpose": "Design isolated worker internals, prevent zombie-worker corruption with monotonic fencing tokens, align all four system timeouts, and implement cooperative cancellation.",
+      "explanation": {
+        "foundation": "A 2-hour video transcode cannot block a 50 ms email because we isolate execution at four boundaries:\n\n- **Dedicated pools:** Separate `High-Priority`, `I/O`, `CPU`, `GPU`, `Memory`, and `General` pools with per-pool concurrency caps.\n- **Small prefetch (`prefetch = 1`):** Long-job workers never hoard tasks they cannot start yet.\n- **Node internals:** Separate fetch loop, heartbeat thread, and timeout watchdog from process/thread/async runtimes inside cgroup limits.",
+        "core": "Worker leasing pairs a time-bounded TTL (`~30 s`, renewed every `~10 s`) with a **monotonic fencing token** (`41 \u2192 42`):\n\n- **GC pause scenario:** Worker A stalls past 30 s \u2192 reaper requeues job \u2192 Worker B claims `lease_token = 42`.\n- **Stale write rejection:** When Worker A wakes up and writes `WHERE lease_token = 41`, PostgreSQL rejects `41 < 42`.",
+        "deepDive": "Keep timeouts, cancellation, and result writes consistent:\n\n- **Timeout alignment:** `lease_expiration` and `queue_visibility_timeout` must exceed `3\u00d7 heartbeat_interval`, or healthy jobs get redelivered.\n- **Cooperative cancellation:** `DELETE /jobs/{id}` sets a cancel flag; running jobs stop at checkpoints before `SIGTERM` \u2192 grace period \u2192 `SIGKILL`.\n- **Artifact-first commits:** Upload large files to Object Storage *before* committing `SUCCEEDED` + outbox event in PostgreSQL."
+      },
+      "markdownContent": "### Four Distinct Timeouts (Must Stay Aligned)\n\n| Timeout | What It Measures | Enforced By | What Happens When It Fires |\n| :--- | :--- | :--- | :--- |\n| **Job Timeout** | Max runtime of one attempt | Worker watchdog | Attempt interrupted \u2192 `TIMED_OUT` \u2192 retry policy decides |\n| **Heartbeat Timeout** | Worker process liveness | Worker Registry (Redis) | Worker marked `LOST` (stop dispatching new jobs) |\n| **Lease Expiration** | Ownership valid without renewal | Coordinator / DB reaper | Job transitions back to `QUEUED` for reclaim |\n| **Queue Visibility Timeout** | Broker hides an unacked message (e.g., SQS) | Message Broker | Message becomes visible again \u2192 redelivered (possible duplicate) |\n\n### Cancellation Behavior Across Job States\n\n| Situation | Platform Behavior |\n| :--- | :--- |\n| **Queued job cancelled** | `status \u2192 CANCELLED`; worker re-checks DB status on dequeue and skips it |\n| **Scheduled job cancelled** | Row updated to `CANCELLED` before `run_at`; scheduler's `WHERE status = 'SCHEDULED'` never matches |\n| **Running job cancelled** | Cancel flag set in DB/Redis; worker stops at next checkpoint \u2192 cleanup hooks \u2192 `CANCELLED` (not instantaneous) |\n| **Worker unresponsive** | Heartbeats stop \u2192 lease expires \u2192 reaper requeues or fails job per retry policy |\n| **Execution timeout** | Watchdog interrupts attempt \u2192 `TIMED_OUT` \u2192 retry policy decides |\n\n### Fenced Job Lease Guard (Java)\n\n```java\nimport java.time.Instant;\nimport java.util.Map;\nimport java.util.concurrent.ConcurrentHashMap;\nimport java.util.concurrent.atomic.AtomicLong;\n\npublic final class FencedJobLeaseManager {\n    public enum JobState {\n        CREATED, SCHEDULED, QUEUED, RUNNING, RETRY_PENDING, SUCCEEDED, FAILED, TIMED_OUT, DEAD_LETTERED, CANCELLED\n    }\n\n    public record LeaseRecord(\n        String jobId, String ownerWorkerId, long fencingToken, long expiresAtEpochMs, JobState state\n    ) {}\n\n    private final AtomicLong tokenGenerator = new AtomicLong(0);\n    private final Map<String, LeaseRecord> records = new ConcurrentHashMap<>();\n\n    public synchronized LeaseRecord acquireLease(String jobId, String workerId, long leaseTtlMs, long nowMs) {\n        LeaseRecord current = records.get(jobId);\n        if (current != null && current.state() == JobState.RUNNING && nowMs < current.expiresAtEpochMs()) {\n            throw new IllegalStateException(\"Active lease still held for job \" + jobId);\n        }\n        long nextToken = tokenGenerator.incrementAndGet();\n        LeaseRecord next = new LeaseRecord(jobId, workerId, nextToken, nowMs + leaseTtlMs, JobState.RUNNING);\n        records.put(jobId, next);\n        return next;\n    }\n\n    public synchronized boolean commitCompletion(String jobId, long fencingToken, long nowMs) {\n        LeaseRecord current = records.get(jobId);\n        if (current == null || current.fencingToken() != fencingToken || nowMs > current.expiresAtEpochMs()) {\n            return false; // Reject stale or expired lease attempt (e.g., token 41 < 42)\n        }\n        records.put(jobId, new LeaseRecord(jobId, current.ownerWorkerId(), fencingToken, nowMs, JobState.SUCCEEDED));\n        return true;\n    }\n\n    public static void main(String[] args) {\n        FencedJobLeaseManager mgr = new FencedJobLeaseManager();\n        long t0 = Instant.now().toEpochMilli();\n        LeaseRecord lease1 = mgr.acquireLease(\"job_1024\", \"worker-a\", 30_000L, t0);\n        // Worker A stalls in GC past 30s lease expiration; Worker B claims token 42\n        LeaseRecord lease2 = mgr.acquireLease(\"job_1024\", \"worker-b\", 30_000L, t0 + 35_000L);\n        boolean staleCommit = mgr.commitCompletion(\"job_1024\", lease1.fencingToken(), t0 + 36_000L);\n        boolean validCommit = mgr.commitCompletion(\"job_1024\", lease2.fencingToken(), t0 + 36_100L);\n        System.out.println(\"staleCommit=\" + staleCommit + \", validCommit=\" + validCommit);\n    }\n}\n```\n\n### Diagram Walkthrough in Words \u2014 Worker Pools, Fenced Leases, Cancellation & Timeout Alignment\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Worker Pools, Fenced Leases, Cancellation & Timeout Alignment**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation.",
+      "sectionDiagram": {
+        "kind": "sequence-timeline",
+        "eyebrow": "LEASE EXPIRATION & FENCING TOKEN GUARD",
+        "title": "Worker A GC Pause, Lease Expiry, Worker B Takeover & Stale Write Rejection",
+        "actors": [
+          {
+            "id": "worker_a",
+            "label": "Worker A"
+          },
+          {
+            "id": "coord",
+            "label": "Coordinator"
+          },
+          {
+            "id": "db",
+            "label": "Metadata DB"
+          },
+          {
+            "id": "worker_b",
+            "label": "Worker B"
+          }
+        ],
+        "events": [
+          {
+            "from": "worker_a",
+            "to": "coord",
+            "label": "Request job (pool = cpu)",
+            "status": "ok"
+          },
+          {
+            "from": "coord",
+            "to": "db",
+            "label": "Atomic claim: owner=A, lease 30s, token 41",
+            "status": "ok"
+          },
+          {
+            "from": "worker_a",
+            "to": "coord",
+            "label": "Renew ~10s, then 40s GC pause",
+            "status": "warn"
+          },
+          {
+            "from": "coord",
+            "to": "db",
+            "label": "lease_until passes \u2192 reaper sets QUEUED (attempt 2)",
+            "status": "warn"
+          },
+          {
+            "from": "worker_b",
+            "to": "coord",
+            "label": "Claim job_1024 \u2192 granted token 42",
+            "status": "ok"
+          },
+          {
+            "from": "worker_a",
+            "to": "db",
+            "label": "Late commit WHERE lease_token = 41 \u2192 REJECTED",
+            "status": "fail"
+          }
+        ],
+        "summary": "Lease expiry does not prove Worker A stopped; monotonic fencing tokens checked by the store block stale writes.",
+        "imageUrl": "/diagrams/design-distributed-job-scheduler/sections/06-worker-pools-fenced-leases-and-timeouts/medium.png"
+      },
+      "sections": [
+        {
+          "id": "worker-pools-fenced-leases-cancellation-timeout-alignment",
+          "level": 2,
+          "title": "Worker Pools, Fenced Leases, Cancellation & Timeout Alignment",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "four-distinct-timeouts-must-stay-aligned",
+              "level": 3,
+              "title": "Four Distinct Timeouts (Must Stay Aligned)",
+              "elements": [
+                {
+                  "id": "four-distinct-timeouts-must-stay-aligned-el-01",
+                  "type": "table",
+                  "markdownContent": "### Four Distinct Timeouts (Must Stay Aligned)\n\n| Timeout | What It Measures | Enforced By | What Happens When It Fires |\n| :--- | :--- | :--- | :--- |\n| **Job Timeout** | Max runtime of one attempt | Worker watchdog | Attempt interrupted \u2192 `TIMED_OUT` \u2192 retry policy decides |\n| **Heartbeat Timeout** | Worker process liveness | Worker Registry (Redis) | Worker marked `LOST` (stop dispatching new jobs) |\n| **Lease Expiration** | Ownership valid without renewal | Coordinator / DB reaper | Job transitions back to `QUEUED` for reclaim |\n| **Queue Visibility Timeout** | Broker hides an unacked message (e.g., SQS) | Message Broker | Message becomes visible again \u2192 redelivered (possible duplicate) |\n\n### Cancellation Behavior Across Job States\n\n| Situation | Platform Behavior |\n| :--- | :--- |\n| **Queued job cancelled** | `status \u2192 CANCELLED`; worker re-checks DB status on dequeue and skips it |\n| **Scheduled job cancelled** | Row updated to `CANCELLED` before `run_at`; scheduler's `WHERE status = 'SCHEDULED'` never matches |\n| **Running job cancelled** | Cancel flag set in DB/Redis; worker stops at next checkpoint \u2192 cleanup hooks \u2192 `CANCELLED` (not instantaneous) |\n| **Worker unresponsive** | Heartbeats stop \u2192 lease expires \u2192 reaper requeues or fails job per retry policy |\n| **Execution timeout** | Watchdog interrupts attempt \u2192 `TIMED_OUT` \u2192 retry policy decides |\n\n### Fenced Job Lease Guard (Java)\n\n```java\nimport java.time.Instant;\nimport java.util.Map;\nimport java.util.concurrent.ConcurrentHashMap;\nimport java.util.concurrent.atomic.AtomicLong;\n\npublic final class FencedJobLeaseManager {\n    public enum JobState {\n        CREATED, SCHEDULED, QUEUED, RUNNING, RETRY_PENDING, SUCCEEDED, FAILED, TIMED_OUT, DEAD_LETTERED, CANCELLED\n    }\n\n    public record LeaseRecord(\n        String jobId, String ownerWorkerId, long fencingToken, long expiresAtEpochMs, JobState state\n    ) {}\n\n    private final AtomicLong tokenGenerator = new AtomicLong(0);\n    private final Map<String, LeaseRecord> records = new ConcurrentHashMap<>();\n\n    public synchronized LeaseRecord acquireLease(String jobId, String workerId, long leaseTtlMs, long nowMs) {\n        LeaseRecord current = records.get(jobId);\n        if (current != null && current.state() == JobState.RUNNING && nowMs < current.expiresAtEpochMs()) {\n            throw new IllegalStateException(\"Active lease still held for job \" + jobId);\n        }\n        long nextToken = tokenGenerator.incrementAndGet();\n        LeaseRecord next = new LeaseRecord(jobId, workerId, nextToken, nowMs + leaseTtlMs, JobState.RUNNING);\n        records.put(jobId, next);\n        return next;\n    }\n\n    public synchronized boolean commitCompletion(String jobId, long fencingToken, long nowMs) {\n        LeaseRecord current = records.get(jobId);\n        if (current == null || current.fencingToken() != fencingToken || nowMs > current.expiresAtEpochMs()) {\n            return false; // Reject stale or expired lease attempt (e.g., token 41 < 42)\n        }\n        records.put(jobId, new LeaseRecord(jobId, current.ownerWorkerId(), fencingToken, nowMs, JobState.SUCCEEDED));\n        return true;\n    }\n\n    public static void main(String[] args) {\n        FencedJobLeaseManager mgr = new FencedJobLeaseManager();\n        long t0 = Instant.now().toEpochMilli();\n        LeaseRecord lease1 = mgr.acquireLease(\"job_1024\", \"worker-a\", 30_000L, t0);\n        // Worker A stalls in GC past 30s lease expiration; Worker B claims token 42\n        LeaseRecord lease2 = mgr.acquireLease(\"job_1024\", \"worker-b\", 30_000L, t0 + 35_000L);\n        boolean staleCommit = mgr.commitCompletion(\"job_1024\", lease1.fencingToken(), t0 + 36_000L);\n        boolean validCommit = mgr.commitCompletion(\"job_1024\", lease2.fencingToken(), t0 + 36_100L);\n        System.out.println(\"staleCommit=\" + staleCommit + \", validCommit=\" + validCommit);\n    }\n}\n```\n\n### Diagram Walkthrough in Words \u2014 Worker Pools, Fenced Leases, Cancellation & Timeout Alignment\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Worker Pools, Fenced Leases, Cancellation & Timeout Alignment**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "cancellation-behavior-across-job-states",
+              "level": 3,
+              "title": "Cancellation Behavior Across Job States",
+              "elements": [
+                {
+                  "id": "cancellation-behavior-across-job-states-el-01",
+                  "type": "table",
+                  "markdownContent": "| Situation | Platform Behavior |\n| :--- | :--- |\n| **Queued job cancelled** | `status \u2192 CANCELLED`; worker re-checks DB status on dequeue and skips it |\n| **Scheduled job cancelled** | Row updated to `CANCELLED` before `run_at`; scheduler's `WHERE status = 'SCHEDULED'` never matches |\n| **Running job cancelled** | Cancel flag set in DB/Redis; worker stops at next checkpoint \u2192 cleanup hooks \u2192 `CANCELLED` (not instantaneous) |\n| **Worker unresponsive** | Heartbeats stop \u2192 lease expires \u2192 reaper requeues or fails job per retry policy |\n| **Execution timeout** | Watchdog interrupts attempt \u2192 `TIMED_OUT` \u2192 retry policy decides |"
+                }
+              ]
+            },
+            {
+              "id": "fenced-job-lease-guard-java",
+              "level": 3,
+              "title": "Fenced Job Lease Guard (Java)",
+              "elements": [
+                {
+                  "id": "fenced-job-lease-guard-java-el-01",
+                  "type": "code",
+                  "language": "java",
+                  "markdownContent": "```java\nimport java.time.Instant;\nimport java.util.Map;\nimport java.util.concurrent.ConcurrentHashMap;\nimport java.util.concurrent.atomic.AtomicLong;\n\npublic final class FencedJobLeaseManager {\n    public enum JobState {\n        CREATED, SCHEDULED, QUEUED, RUNNING, RETRY_PENDING, SUCCEEDED, FAILED, TIMED_OUT, DEAD_LETTERED, CANCELLED\n    }\n\n    public record LeaseRecord(\n        String jobId, String ownerWorkerId, long fencingToken, long expiresAtEpochMs, JobState state\n    ) {}\n\n    private final AtomicLong tokenGenerator = new AtomicLong(0);\n    private final Map<String, LeaseRecord> records = new ConcurrentHashMap<>();\n\n    public synchronized LeaseRecord acquireLease(String jobId, String workerId, long leaseTtlMs, long nowMs) {\n        LeaseRecord current = records.get(jobId);\n        if (current != null && current.state() == JobState.RUNNING && nowMs < current.expiresAtEpochMs()) {\n            throw new IllegalStateException(\"Active lease still held for job \" + jobId);\n        }\n        long nextToken = tokenGenerator.incrementAndGet();\n        LeaseRecord next = new LeaseRecord(jobId, workerId, nextToken, nowMs + leaseTtlMs, JobState.RUNNING);\n        records.put(jobId, next);\n        return next;\n    }\n\n    public synchronized boolean commitCompletion(String jobId, long fencingToken, long nowMs) {\n        LeaseRecord current = records.get(jobId);\n        if (current == null || current.fencingToken() != fencingToken || nowMs > current.expiresAtEpochMs()) {\n            return false; // Reject stale or expired lease attempt (e.g., token 41 < 42)\n        }\n        records.put(jobId, new LeaseRecord(jobId, current.ownerWorkerId(), fencingToken, nowMs, JobState.SUCCEEDED));\n        return true;\n    }\n\n    public static void main(String[] args) {\n        FencedJobLeaseManager mgr = new FencedJobLeaseManager();\n        long t0 = Instant.now().toEpochMilli();\n        LeaseRecord lease1 = mgr.acquireLease(\"job_1024\", \"worker-a\", 30_000L, t0);\n        // Worker A stalls in GC past 30s lease expiration; Worker B claims token 42\n        LeaseRecord lease2 = mgr.acquireLease(\"job_1024\", \"worker-b\", 30_000L, t0 + 35_000L);\n        boolean staleCommit = mgr.commitCompletion(\"job_1024\", lease1.fencingToken(), t0 + 36_000L);\n        boolean validCommit = mgr.commitCompletion(\"job_1024\", lease2.fencingToken(), t0 + 36_100L);\n        System.out.println(\"staleCommit=\" + staleCommit + \", validCommit=\" + validCommit);\n    }\n}\n```"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "07-reliability-dlq-idempotency-and-economics",
+      "eyebrow": "RESHADED \u00b7 E & D \u2014 RETRIES, DLQ, IDEMPOTENCY, OBSERVABILITY & WHEN NOT TO BUILD",
+      "title": "Failure Recovery, Idempotency, Observability & Operational Economics",
+      "level": "advanced",
+      "purpose": "Classify failures, eliminate 16x retry amplification with full jitter, operate a safe DLQ replay workflow, enforce single-transaction idempotency, and evaluate simpler alternatives.",
+      "explanation": {
+        "foundation": "Separate fault diagnosis from retry policy:\n\n- **Transient vs. retryable:** A timed-out payment call is transient yet unsafe to retry without an `Idempotency-Key`; permanent errors (`400`, `404`, `401/403`) go straight to the DLQ.\n- **Durable attempt counter:** Persist `attempt` in the job record (not worker RAM) so it survives crashes.\n- **Full jitter:** `delay(n) = random(0, min(cap, base * 2^(n-1)))` spreads 10K failing jobs instead of stampeding at `2s, 4s, 8s, 16s`.",
+        "core": "Bound retries and separate terminal parking from normal retries:\n\n- **Stop 16x retry amplification:** Retrying `4x` in workers and `4x` in Service A sends 16 calls/job to a struggling API\u2014retry at **one layer only** with a `<= 10%` retry budget.\n- **DLQ \u2260 delayed retry queue:** DLQ is terminal parking with long retention, restricted PII access, and zero automatic consumers (triage by error fingerprint, fix, then replay in small batches).",
+        "deepDive": "At-least-once delivery means duplicates *will* happen across crashes and failovers:\n\n- **Business-intent idempotency:** Key on `payment_reconciliation:user_1024:2026-12-04` (never attempt ID) inside one DB transaction (`ON CONFLICT DO NOTHING`).\n- **Honest boundary:** *Exactly-once* holds only inside one transaction boundary you control\u2014never for external emails or third-party card charges.\n- **Operations & economics:** Autoscale on **oldest queued age** (not CPU alone), drain on `SIGTERM`, and use managed SQS/Cloud Tasks or Postgres `SKIP LOCKED` below ~1,000 jobs/sec."
+      },
+      "markdownContent": "### Failure Classification & Retry Policy Matrix\n\n| Failure | Fault Nature | Retry Policy |\n| :--- | :--- | :--- |\n| **Timeout / connection reset** | Transient | Yes \u2014 only if idempotent or carrying an `Idempotency-Key` |\n| **HTTP `503` / `429`** | Transient | Yes \u2014 exponential backoff with full jitter; honor `Retry-After` |\n| **DB deadlock / serialization error** | Transient | Yes \u2014 re-run the entire transaction |\n| **Validation error / malformed payload** | Permanent | No \u2192 route to DLQ immediately |\n| **Referenced record deleted (`404`)** | Permanent | No \u2192 discard or DLQ per policy |\n| **`401` / `403` (bad credentials)** | Permanent until fixed | No \u2192 DLQ + page on-call |\n\n### Crash Recovery Matrix\n\n| Component Failure | Recovery Mechanism | Consistency Outcome |\n| :--- | :--- | :--- |\n| **Scheduler Leader crashes** | Standby wins lease (`epoch + 1`) and resumes scanning durable DB rows | Due jobs fire slightly late, never lost |\n| **Worker crashes** | Heartbeats stop \u2192 lease expires \u2192 reaper requeues \u2192 new worker claims higher token | Re-executed safely via fencing + idempotency |\n| **Broker restarts** | Durable queues re-deliver unacknowledged messages | Possible duplicates caught by idempotency key |\n| **Metadata DB fails over** | Claims and status transitions are transactional | Uncommitted transactions roll back and retry |\n\n### Idempotent Consumer (Single DB Transaction)\n\n```sql\nBEGIN;\n\nINSERT INTO executions (idem_key, job_id, status)\nVALUES (:key, :job_id, 'DONE')\nON CONFLICT (idem_key) DO NOTHING;\n-- If 0 rows inserted => already executed; stop and return stored result.\n\nUPDATE accounts\nSET balance = balance - :amount\nWHERE id = :account_id;\n\nINSERT INTO outbox (event_type, payload)\nVALUES ('JOB_SUCCEEDED', :event_payload);\n\nCOMMIT;\n```\n\n### DLQ Manual Replay Workflow & Golden-Signal Alerts\n\n1. **Alert** on DLQ growth rate and queue depth.\n2. **Group** failed records by error fingerprint to isolate the root cause.\n3. **Fix & deploy** the worker or downstream bug.\n4. **Replay** in small rate-limited batches using the same idempotency key and a fresh attempt budget.\n5. **Monitor** \u2014 any remaining failures return cleanly to the DLQ.\n- **Golden Signals:** Alert on **Schedule Lag** (`actual_start_at - run_at`), **Oldest Queued Age** (starvation detector), **Lease Expiration / Reap Rate** (GC/OOM/network partition signal), and **DLQ Growth Rate**, propagating `trace_id` from `POST /jobs` into worker logs.\n\n### Diagram Walkthrough in Words \u2014 Failure Recovery, Idempotency, Observability & Operational Economics\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Failure Recovery, Idempotency, Observability & Operational Economics**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "CASCADING RETRIES VS. JITTERED BACKOFF + DLQ + IDEMPOTENCY",
+        "title": "Eliminating 16x Retry Amplification & Duplicate Side Effects",
+        "before": {
+          "label": "Multi-Layer Unpaced Retries",
+          "metrics": [
+            "4 x 4 = 16x retry amplification",
+            "Synchronized retry waves at 2s/4s/8s/16s",
+            "Crash before ack double-charges cards"
+          ]
+        },
+        "after": {
+          "label": "Single-Layer Full Jitter + DLQ + Idempotency",
+          "metrics": [
+            "Retry budget capped (<= 10% of calls)",
+            "Full jitter random(0, delay) spreads load",
+            "ON CONFLICT (idem_key) stops duplicates"
+          ]
+        },
+        "imageUrl": "/diagrams/design-distributed-job-scheduler/sections/07-reliability-dlq-idempotency-and-economics/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "How to recover reliably from downstream slowdowns and mid-flight worker crashes without amplifying outages or double-charging users.",
+        "naiveSolution": "Retry failed jobs immediately at both API and worker layers without jitter, idempotency keys, or a separate DLQ.",
+        "whyItFails": "Multi-layer retries multiply load 16x onto a struggling dependency, synchronized retries trigger thundering herds, and crashes before ack repeat non-idempotent side effects.",
+        "alternatives": "Immediate multi-layer retries + auto-replaying DLQ vs. single-layer full-jitter backoff + retry budget + terminal DLQ + single-transaction idempotency.",
+        "decision": "Retry at one layer only with full-jitter exponential backoff and a <=10% retry budget, park exhausted/permanent errors in a terminal DLQ for manual batch replay, and guard local side effects with ON CONFLICT idempotency keys.",
+        "tradeOffs": "Adds execution-dedup storage and manual DLQ triage tooling in exchange for outage stability and safe replays."
+      },
+      "decisionExercise": {
+        "prompt": "A downstream payments API starts timing out for 500 jobs/min. The worker retries 3 times AND Service A retries 3 times without jitter or an idempotency key. What happens?",
+        "options": [
+          {
+            "id": "opt-storm",
+            "text": "Traffic amplifies 16x (4 x 4 calls/job) in synchronized waves, and crash-after-charge retries double-charge users",
+            "correct": true,
+            "feedback": "Correct: multi-layer retries multiply load onto a struggling dependency while missing idempotency keys allow redeliveries to repeat external side effects."
+          },
+          {
+            "id": "opt-faster",
+            "text": "Downstream latency drops automatically because retries keep TCP connections warm",
+            "correct": false,
+            "feedback": "Extra retry traffic increases queueing and saturation rather than reducing processing time."
+          },
+          {
+            "id": "opt-no-dlq",
+            "text": "Permanent 400 validation errors eventually succeed if retried across both layers",
+            "correct": false,
+            "feedback": "Malformed or unauthorized requests will keep failing and should route directly to a DLQ."
+          }
+        ]
+      },
+      "comparison": [
+        {
+          "choice": "Managed Queue (SQS / Cloud Tasks) or Postgres SKIP LOCKED + Worker Pool",
+          "benefits": [
+            "Minimal operational toil; strong transactional consistency with existing DB",
+            "Ideal below ~1,000 jobs/sec without custom cron fairness or GPU pool isolation"
+          ],
+          "costs": [
+            "DB polling hits index contention under massive top-of-hour cron bursts",
+            "Limited weighted multi-tenant fairness and sub-second timing-wheel precision"
+          ]
+        },
+        {
+          "choice": "Control/Execution Split + Sharded Schedulers / Time Wheels + Multi-Pool Workers",
+          "benefits": [
+            "Sustains 10K+ jobs/sec with 6:3:1 weighted fairness and strict CPU/I-O/GPU isolation",
+            "Scales horizontally via hash(job_id) scheduler shards and lag-based pool autoscaling"
+          ],
+          "costs": [
+            "Higher infra & operational cost (leaders, brokers, registries, outbox relays, DLQ tooling)",
+            "Requires strict fencing-token and idempotent-consumer discipline across teams"
+          ]
+        }
+      ],
+      "sections": [
+        {
+          "id": "failure-recovery-idempotency-observability-operational-economics",
+          "level": 2,
+          "title": "Failure Recovery, Idempotency, Observability & Operational Economics",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "failure-classification-retry-policy-matrix",
+              "level": 3,
+              "title": "Failure Classification & Retry Policy Matrix",
+              "elements": [
+                {
+                  "id": "failure-classification-retry-policy-matrix-el-01",
+                  "type": "table",
+                  "markdownContent": "### Failure Classification & Retry Policy Matrix\n\n| Failure | Fault Nature | Retry Policy |\n| :--- | :--- | :--- |\n| **Timeout / connection reset** | Transient | Yes \u2014 only if idempotent or carrying an `Idempotency-Key` |\n| **HTTP `503` / `429`** | Transient | Yes \u2014 exponential backoff with full jitter; honor `Retry-After` |\n| **DB deadlock / serialization error** | Transient | Yes \u2014 re-run the entire transaction |\n| **Validation error / malformed payload** | Permanent | No \u2192 route to DLQ immediately |\n| **Referenced record deleted (`404`)** | Permanent | No \u2192 discard or DLQ per policy |\n| **`401` / `403` (bad credentials)** | Permanent until fixed | No \u2192 DLQ + page on-call |\n\n### Crash Recovery Matrix\n\n| Component Failure | Recovery Mechanism | Consistency Outcome |\n| :--- | :--- | :--- |\n| **Scheduler Leader crashes** | Standby wins lease (`epoch + 1`) and resumes scanning durable DB rows | Due jobs fire slightly late, never lost |\n| **Worker crashes** | Heartbeats stop \u2192 lease expires \u2192 reaper requeues \u2192 new worker claims higher token | Re-executed safely via fencing + idempotency |\n| **Broker restarts** | Durable queues re-deliver unacknowledged messages | Possible duplicates caught by idempotency key |\n| **Metadata DB fails over** | Claims and status transitions are transactional | Uncommitted transactions roll back and retry |\n\n### Idempotent Consumer (Single DB Transaction)\n\n```sql\nBEGIN;\n\nINSERT INTO executions (idem_key, job_id, status)\nVALUES (:key, :job_id, 'DONE')\nON CONFLICT (idem_key) DO NOTHING;\n-- If 0 rows inserted => already executed; stop and return stored result.\n\nUPDATE accounts\nSET balance = balance - :amount\nWHERE id = :account_id;\n\nINSERT INTO outbox (event_type, payload)\nVALUES ('JOB_SUCCEEDED', :event_payload);\n\nCOMMIT;\n```\n\n### DLQ Manual Replay Workflow & Golden-Signal Alerts\n\n1. **Alert** on DLQ growth rate and queue depth.\n2. **Group** failed records by error fingerprint to isolate the root cause.\n3. **Fix & deploy** the worker or downstream bug.\n4. **Replay** in small rate-limited batches using the same idempotency key and a fresh attempt budget.\n5. **Monitor** \u2014 any remaining failures return cleanly to the DLQ.\n- **Golden Signals:** Alert on **Schedule Lag** (`actual_start_at - run_at`), **Oldest Queued Age** (starvation detector), **Lease Expiration / Reap Rate** (GC/OOM/network partition signal), and **DLQ Growth Rate**, propagating `trace_id` from `POST /jobs` into worker logs.\n\n### Diagram Walkthrough in Words \u2014 Failure Recovery, Idempotency, Observability & Operational Economics\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Failure Recovery, Idempotency, Observability & Operational Economics**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "crash-recovery-matrix",
+              "level": 3,
+              "title": "Crash Recovery Matrix",
+              "elements": [
+                {
+                  "id": "crash-recovery-matrix-el-01",
+                  "type": "table",
+                  "markdownContent": "| Component Failure | Recovery Mechanism | Consistency Outcome |\n| :--- | :--- | :--- |\n| **Scheduler Leader crashes** | Standby wins lease (`epoch + 1`) and resumes scanning durable DB rows | Due jobs fire slightly late, never lost |\n| **Worker crashes** | Heartbeats stop \u2192 lease expires \u2192 reaper requeues \u2192 new worker claims higher token | Re-executed safely via fencing + idempotency |\n| **Broker restarts** | Durable queues re-deliver unacknowledged messages | Possible duplicates caught by idempotency key |\n| **Metadata DB fails over** | Claims and status transitions are transactional | Uncommitted transactions roll back and retry |"
+                }
+              ]
+            },
+            {
+              "id": "idempotent-consumer-single-db-transaction",
+              "level": 3,
+              "title": "Idempotent Consumer (Single DB Transaction)",
+              "elements": [
+                {
+                  "id": "idempotent-consumer-single-db-transaction-el-01",
+                  "type": "code",
+                  "language": "sql",
+                  "markdownContent": "```sql\nBEGIN;\n\nINSERT INTO executions (idem_key, job_id, status)\nVALUES (:key, :job_id, 'DONE')\nON CONFLICT (idem_key) DO NOTHING;\n-- If 0 rows inserted => already executed; stop and return stored result.\n\nUPDATE accounts\nSET balance = balance - :amount\nWHERE id = :account_id;\n\nINSERT INTO outbox (event_type, payload)\nVALUES ('JOB_SUCCEEDED', :event_payload);\n\nCOMMIT;\n```"
+                }
+              ]
+            },
+            {
+              "id": "dlq-manual-replay-workflow-golden-signal-alerts",
+              "level": 3,
+              "title": "DLQ Manual Replay Workflow & Golden-Signal Alerts",
+              "elements": [
+                {
+                  "id": "dlq-manual-replay-workflow-golden-signal-alerts-el-01",
+                  "type": "list",
+                  "ordered": true,
+                  "markdownContent": "1. **Alert** on DLQ growth rate and queue depth.\n2. **Group** failed records by error fingerprint to isolate the root cause.\n3. **Fix & deploy** the worker or downstream bug.\n4. **Replay** in small rate-limited batches using the same idempotency key and a fresh attempt budget.\n5. **Monitor** \u2014 any remaining failures return cleanly to the DLQ.\n- **Golden Signals:** Alert on **Schedule Lag** (`actual_start_at - run_at`), **Oldest Queued Age** (starvation detector), **Lease Expiration / Reap Rate** (GC/OOM/network partition signal), and **DLQ Growth Rate**, propagating `trace_id` from `POST /jobs` into worker logs."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "08-job-dags-multiregion-failover-and-cron-herds",
+      "eyebrow": "RESHADED \u00b7 D \u2014 JOB DAGS, MULTI-REGION FAILOVER & CRON HERDS",
+      "title": "Job DAGs, Multi-Region Failover & Cron Thundering Herds",
+      "level": "advanced",
+      "purpose": "Handle parent-child DAG fan-in, multi-region failover without double-firing, top-of-the-hour cron bursts, and single-store trade-offs.",
+      "explanation": {
+        "foundation": "Support parent-child **DAG dependencies** (`A + B \u2192 C`) cleanly without race conditions:\n\n- **Submit-time check:** Validate acyclicity with Kahn's topological sort and store edges in `job_dependencies(parent_id, child_id)`.\n- **Atomic fan-in:** Initialize Child C with `remaining_deps = count(parents)` in `WAITING_DEPS`; the single parent that decrements `remaining_deps` from `1 \u2192 0` promotes C to `QUEUED`.",
+        "core": "Smooth top-of-the-hour cron spikes (`0 * * * *`) and know why single-store shortcuts break:\n\n- **Hash-jittered cron (`H * * * *`):** Offsets each schedule deterministically across the hour (`hash(definition_id) % 3600`), paired with 5-minute lookahead buckets and admission control.\n- **Why not Kafka-only or Redis-only?** Kafka lacks arbitrary delay indexing and `O(1)` job cancellation; Redis `ZSET` alone lacks durable ACID joins and safe crash rebuilds.",
+        "deepDive": "Prevent cross-region double-firing during a regional outage (`us-east-1` down):\n\n- **Tenant home-region pinning:** Each shard promotes due jobs in one authoritative home region and replicates asynchronously to a standby.\n- **Global `region_epoch` fence:** Regional evacuation bumps a global consensus epoch before activating standby, rejecting zombie writes when the old region reconnects."
+      },
+      "markdownContent": "### Atomic DAG Fan-In Promotion (PostgreSQL)\n\n```sql\n-- Inside the same transaction that marks :parent_job_id as SUCCEEDED:\nUPDATE jobs\nSET remaining_deps = remaining_deps - 1,\n    status = CASE WHEN remaining_deps - 1 = 0 THEN 'QUEUED' ELSE status END\nWHERE job_id IN (\n    SELECT child_job_id\n    FROM job_dependencies\n    WHERE parent_job_id = :parent_job_id\n)\n  AND status = 'WAITING_DEPS'\nRETURNING job_id, status;\n```\n\n- **Zero race conditions on fan-in:** Row-level locks guarantee only the final completing parent flips `remaining_deps` from `1 \u2192 0` and promotes the child.\n- **Failure propagation policy:** Configure per-DAG `FAIL_FAST` (parent `DEAD_LETTERED` cascades `CANCELLED` to descendants) vs. `ALLOW_PARTIAL` (child runs with partial-input metadata).\n\n### Why Not Kafka-Only or Redis-Only? (Interviewer Rebuttals)\n\n| Single-Store Pitch | Why It Breaks in Production | Where It Actually Fits |\n| :--- | :--- | :--- |\n| **Kafka-Only Scheduler** | No arbitrary per-message delay index (`run_at` 17 days out); cannot cancel or inspect a single queued job in `O(1)`; rebalancing stalls long-running tasks | High-throughput ready-queue transport *after* jobs become eligible |\n| **Redis-Only (`ZSET`)** | RAM-bound for millions of long-horizon jobs; async replication loses recent writes on failover; poor ad-hoc audit/queryability for DLQ triage | Fast ephemeral coordination (heartbeats, cancel flags, short-horizon delay cache) |\n\n### Multi-Region & Cron Thundering Herd Mitigations\n\n- **Hash-Jittered Cron (`H * * * *`):** Replaces synchronized `0 * * * *` bursts by assigning each `definition_id` a deterministic offset `hash(definition_id) % 3600` seconds, flattening peak DB and worker load by `> 10x`.\n- **Tenant Home-Region Pinning:** Each shard runs active in one region and replicates state to a standby; failover bumps a global `region_epoch` fencing token so a partitioned primary cannot double-fire upon recovery.\n\n### Diagram Walkthrough in Words \u2014 Job DAGs, Multi-Region Failover & Cron Thundering Herds\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Job DAGs, Multi-Region Failover & Cron Thundering Herds**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation.",
+      "sectionDiagram": {
+        "kind": "architecture-graph",
+        "eyebrow": "DAG FAN-IN & MULTI-REGION EPOCH FENCING",
+        "title": "Atomic remaining_deps Promotion & Cross-Region Failover Guard",
+        "graphNodes": [
+          {
+            "id": "p1",
+            "label": "Parent A (Tax)",
+            "role": "SUCCEEDED",
+            "col": 0,
+            "row": 0,
+            "tone": "green"
+          },
+          {
+            "id": "p2",
+            "label": "Parent B (Fraud)",
+            "role": "SUCCEEDED",
+            "col": 0,
+            "row": 1,
+            "tone": "green"
+          },
+          {
+            "id": "dag",
+            "label": "Atomic Fan-In",
+            "role": "remaining_deps \u2192 0",
+            "col": 1,
+            "row": 0,
+            "tone": "primary"
+          },
+          {
+            "id": "child",
+            "label": "Child C (Invoice)",
+            "role": "promoted to QUEUED",
+            "col": 2,
+            "row": 0,
+            "tone": "amber"
+          },
+          {
+            "id": "reg",
+            "label": "Global Region Epoch",
+            "role": "fences zombie region",
+            "col": 1,
+            "row": 1,
+            "tone": "tint"
+          }
+        ],
+        "graphEdges": [
+          {
+            "from": "p1",
+            "to": "dag",
+            "label": "deps 2 \u2192 1"
+          },
+          {
+            "from": "p2",
+            "to": "dag",
+            "label": "deps 1 \u2192 0"
+          },
+          {
+            "from": "dag",
+            "to": "child",
+            "label": "enqueue C"
+          },
+          {
+            "from": "reg",
+            "to": "dag",
+            "label": "verify region_epoch"
+          }
+        ],
+        "imageUrl": "/diagrams/design-distributed-job-scheduler/sections/08-job-dags-multiregion-failover-and-cron-herds/medium.png"
+      },
+      "sections": [
+        {
+          "id": "job-dags-multi-region-failover-cron-thundering-herds",
+          "level": 2,
+          "title": "Job DAGs, Multi-Region Failover & Cron Thundering Herds",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "atomic-dag-fan-in-promotion-postgresql",
+              "level": 3,
+              "title": "Atomic DAG Fan-In Promotion (PostgreSQL)",
+              "elements": [
+                {
+                  "id": "atomic-dag-fan-in-promotion-postgresql-el-01",
+                  "type": "code",
+                  "language": "sql",
+                  "markdownContent": "```sql\n-- Inside the same transaction that marks :parent_job_id as SUCCEEDED:\nUPDATE jobs\nSET remaining_deps = remaining_deps - 1,\n    status = CASE WHEN remaining_deps - 1 = 0 THEN 'QUEUED' ELSE status END\nWHERE job_id IN (\n    SELECT child_job_id\n    FROM job_dependencies\n    WHERE parent_job_id = :parent_job_id\n)\n  AND status = 'WAITING_DEPS'\nRETURNING job_id, status;\n```"
+                },
+                {
+                  "id": "atomic-dag-fan-in-promotion-postgresql-el-02",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "### Atomic DAG Fan-In Promotion (PostgreSQL)\n\n```sql\n-- Inside the same transaction that marks :parent_job_id as SUCCEEDED:\nUPDATE jobs\nSET remaining_deps = remaining_deps - 1,\n    status = CASE WHEN remaining_deps - 1 = 0 THEN 'QUEUED' ELSE status END\nWHERE job_id IN (\n    SELECT child_job_id\n    FROM job_dependencies\n    WHERE parent_job_id = :parent_job_id\n)\n  AND status = 'WAITING_DEPS'\nRETURNING job_id, status;\n```\n\n- **Zero race conditions on fan-in:** Row-level locks guarantee only the final completing parent flips `remaining_deps` from `1 \u2192 0` and promotes the child.\n- **Failure propagation policy:** Configure per-DAG `FAIL_FAST` (parent `DEAD_LETTERED` cascades `CANCELLED` to descendants) vs. `ALLOW_PARTIAL` (child runs with partial-input metadata).\n\n### Why Not Kafka-Only or Redis-Only? (Interviewer Rebuttals)\n\n| Single-Store Pitch | Why It Breaks in Production | Where It Actually Fits |\n| :--- | :--- | :--- |\n| **Kafka-Only Scheduler** | No arbitrary per-message delay index (`run_at` 17 days out); cannot cancel or inspect a single queued job in `O(1)`; rebalancing stalls long-running tasks | High-throughput ready-queue transport *after* jobs become eligible |\n| **Redis-Only (`ZSET`)** | RAM-bound for millions of long-horizon jobs; async replication loses recent writes on failover; poor ad-hoc audit/queryability for DLQ triage | Fast ephemeral coordination (heartbeats, cancel flags, short-horizon delay cache) |\n\n### Multi-Region & Cron Thundering Herd Mitigations\n\n- **Hash-Jittered Cron (`H * * * *`):** Replaces synchronized `0 * * * *` bursts by assigning each `definition_id` a deterministic offset `hash(definition_id) % 3600` seconds, flattening peak DB and worker load by `> 10x`.\n- **Tenant Home-Region Pinning:** Each shard runs active in one region and replicates state to a standby; failover bumps a global `region_epoch` fencing token so a partitioned primary cannot double-fire upon recovery.\n\n### Diagram Walkthrough in Words \u2014 Job DAGs, Multi-Region Failover & Cron Thundering Herds\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Job DAGs, Multi-Region Failover & Cron Thundering Herds**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "why-not-kafka-only-or-redis-only-interviewer-rebuttals",
+              "level": 3,
+              "title": "Why Not Kafka-Only or Redis-Only? (Interviewer Rebuttals)",
+              "elements": [
+                {
+                  "id": "why-not-kafka-only-or-redis-only-interviewer-rebuttals-el-01",
+                  "type": "table",
+                  "markdownContent": "| Single-Store Pitch | Why It Breaks in Production | Where It Actually Fits |\n| :--- | :--- | :--- |\n| **Kafka-Only Scheduler** | No arbitrary per-message delay index (`run_at` 17 days out); cannot cancel or inspect a single queued job in `O(1)`; rebalancing stalls long-running tasks | High-throughput ready-queue transport *after* jobs become eligible |\n| **Redis-Only (`ZSET`)** | RAM-bound for millions of long-horizon jobs; async replication loses recent writes on failover; poor ad-hoc audit/queryability for DLQ triage | Fast ephemeral coordination (heartbeats, cancel flags, short-horizon delay cache) |"
+                }
+              ]
+            },
+            {
+              "id": "multi-region-cron-thundering-herd-mitigations",
+              "level": 3,
+              "title": "Multi-Region & Cron Thundering Herd Mitigations",
+              "elements": [
+                {
+                  "id": "multi-region-cron-thundering-herd-mitigations-el-01",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- **Hash-Jittered Cron (`H * * * *`):** Replaces synchronized `0 * * * *` bursts by assigning each `definition_id` a deterministic offset `hash(definition_id) % 3600` seconds, flattening peak DB and worker load by `> 10x`.\n- **Tenant Home-Region Pinning:** Each shard runs active in one region and replicates state to a standby; failover bumps a global `region_epoch` fencing token so a partitioned primary cannot double-fire upon recovery."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "09-cellular-isolation-deploy-circuit-breakers-and-spot-economics",
+      "eyebrow": "RESHADED \u00b7 D \u2014 CELLULAR SHUFFLE SHARDING, DEPLOY CIRCUIT BREAKERS, DST & SPOT FLEETS",
+      "title": "Cellular Isolation, Deploy Circuit Breakers, Deterministic Simulation & Spot Economics",
+      "level": "advanced",
+      "purpose": "Bound blast radius with cellular shuffle sharding, stop poison-pill deployments from draining queues into the DLQ, prove correctness with deterministic simulation, and cut compute costs with Spot checkpoint-resume.",
+      "explanation": {
+        "foundation": "At massive multi-tenant scale, correlated failures\u2014not single-node crashes\u2014cause major outages:\n\n- **Cellular architecture:** Partition the full stack (DB, schedulers, brokers, workers) into independent cells of ~2,000 tenants behind a stateless Cell Router.\n- **Shuffle sharding:** Assign each tenant `k = 2` of `N = 16` worker sub-pools (`C(16, 2) = 120` combinations), shrinking full-collision blast radius to `< 1%`.",
+        "core": "Stop **poison-pill worker deployments** from draining a healthy queue into the DLQ in seconds:\n\n- **Canary worker pools:** Roll out new builds to 1% of workers first.\n- **Per-version circuit breaker:** Automatically pause dispatch to any `code_version` exceeding `20%` infra-error rate over 30 seconds without burning job retry budgets.",
+        "deepDive": "Combine provable correctness with 60\u201375% lower compute spend on long jobs:\n\n- **Deterministic Simulation Testing (DST):** Run a seeded event loop injecting GC pauses, NTP drift, packet drops, and crash-after-COMMIT to verify `(claimed_epoch, lease_token, idem_key)` invariants.\n- **Spot checkpoint-resume:** On a 120-second cloud preemption notice, checkpoint to Object Storage, release the lease without incrementing `attempt`, and resume on an on-demand fallback pool."
+      },
+      "markdownContent": "### Shuffle Sharding Blast-Radius Math\n\n| Isolation Model | Blast Radius of 1 Abusive Tenant | Infrastructure Cost |\n| :--- | :--- | :--- |\n| **Shared Global Pool** | `100%` of tenants impacted | Lowest (`1x`) |\n| **Dedicated Pool per Tenant** | `0%` cross-tenant impact | Prohibitive (`O(T)` idle headroom) |\n| **Cellular + Shuffle Sharding (`k=2` of `N=16`)** | `1 / C(16,2) = 0.83%` full-collision overlap | Near-shared cost with `>99%` isolation |\n\n### Poison-Pill Deployment Circuit Breaker\n\n```python\n# Coordinator guard: pause dequeue for a bad worker build before it drains the queue into DLQ\nclass WorkerVersionCircuitBreaker:\n    def __init__(self, error_threshold: float = 0.20, min_samples: int = 50):\n        self.error_threshold = error_threshold\n        self.min_samples = min_samples\n        self.stats: dict[str, list[int]] = {}  # version -> [ok, infra_err]\n\n    def record(self, code_version: str, infra_error: bool) -> None:\n        ok, err = self.stats.get(code_version, [0, 0])\n        if infra_error:\n            err += 1\n        else:\n            ok += 1\n        self.stats[code_version] = [ok, err]\n\n    def allow_dispatch(self, code_version: str) -> bool:\n        ok, err = self.stats.get(code_version, [0, 0])\n        total = ok + err\n        if total < self.min_samples:\n            return True\n        return (err / total) <= self.error_threshold\n```\n\n### Verification & Spot Economics Checklist\n\n- **Deterministic Simulation Testing (DST):** Seeded single-threaded simulator injecting packet drops, 30s GC pauses, NTP drift, and crash-after-COMMIT while checking TLA+-style safety invariants (`no_two_commits_with_lower_token`, `cron_fires_at_most_once_per_fire_time`).\n- **Spot/Preemptible Checkpoint-Resume:** Listen to the 120-second cloud preemption signal \u2192 checkpoint progress to Object Storage \u2192 release lease without incrementing `attempt` \u2192 resume on fallback pool, cutting long-job compute spend by `60\u201375%`.\n\n### Diagram Walkthrough in Words \u2014 Cellular Isolation, Deploy Circuit Breakers, Deterministic Simulation & Spot Economics\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Cellular Isolation, Deploy Circuit Breakers, Deterministic Simulation & Spot Economics**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation.",
+      "sectionDiagram": {
+        "kind": "behavior-transition",
+        "eyebrow": "BLAST RADIUS & FLEET SELF-PROTECTION",
+        "title": "Global Shared Fleet vs. Cellular Shuffle Sharding + Deploy Circuit Breakers",
+        "before": {
+          "label": "Global Shared Scheduler & Workers",
+          "metrics": [
+            "Bad deploy drains queue to DLQ in seconds",
+            "1 noisy tenant degrades 100% of fleet",
+            "100% on-demand compute for 2-hour jobs"
+          ]
+        },
+        "after": {
+          "label": "Cellular Shuffle-Sharded & Spot-Aware",
+          "metrics": [
+            "<1% full-collision blast radius (C(16,2))",
+            "Version breaker halts poison deploys",
+            "Spot checkpoint-resume cuts cost 60-75%"
+          ]
+        },
+        "imageUrl": "/diagrams/design-distributed-job-scheduler/sections/09-cellular-isolation-deploy-circuit-breakers-and-spot-economics/medium.png"
+      },
+      "decisionFramework": {
+        "problem": "How to prevent a bad worker deployment from draining a healthy queue into the DLQ within seconds at 100K+ jobs/min.",
+        "naiveSolution": "Let workers keep pulling jobs and rely on max_retries = 3 and the DLQ to absorb failures.",
+        "whyItFails": "A fast-failing NullPointerException or missing env var crashes in milliseconds, burning all 3 retries and dumping hundreds of thousands of healthy jobs into the DLQ before humans can react.",
+        "alternatives": "Manual rollback + bulk DLQ replay vs. canary worker pools + per-code-version dequeue circuit breakers + non-burning infra-crash requeues.",
+        "decision": "Track error rates per worker code_version in the Execution Coordinator; halt dispatch to any version exceeding the infra-error threshold and route healthy traffic to the stable version.",
+        "tradeOffs": "Requires distinguishing infrastructure/deploy crashes from business-logic payload errors and tagging every worker heartbeat with code_version."
+      },
+      "decisionExercise": {
+        "prompt": "A bad worker release (v4.19) missing a TLS root cert rolls out to 10% of the fleet and fails every job in 15 ms. What prevents it from poisoning the DLQ with 100,000 healthy jobs?",
+        "options": [
+          {
+            "id": "opt-vcb",
+            "text": "A per-code-version circuit breaker in the Coordinator detects v4.19's >20% infra-error rate within seconds, halts dispatch to v4.19 workers, and avoids burning attempt budgets",
+            "correct": true,
+            "feedback": "Correct: isolating failures by worker code_version stops a poison deploy before it drains the ready queue into the DLQ."
+          },
+          {
+            "id": "opt-more-retries",
+            "text": "Increasing max_retries from 3 to 10 on all jobs",
+            "correct": false,
+            "feedback": "Fast-failing 15 ms crashes will still burn 10 retries rapidly or amplify load without stopping the bad build from pulling jobs."
+          },
+          {
+            "id": "opt-auto-dlq",
+            "text": "Enabling an automatic background consumer that replays the DLQ every 5 seconds",
+            "correct": false,
+            "feedback": "Auto-replaying the DLQ into a broken worker build creates an infinite retry loop."
+          }
+        ]
+      },
+      "sections": [
+        {
+          "id": "cellular-isolation-deploy-circuit-breakers-deterministic-simulation-spot-economics",
+          "level": 2,
+          "title": "Cellular Isolation, Deploy Circuit Breakers, Deterministic Simulation & Spot Economics",
+          "elements": [],
+          "subsections": [
+            {
+              "id": "shuffle-sharding-blast-radius-math",
+              "level": 3,
+              "title": "Shuffle Sharding Blast-Radius Math",
+              "elements": [
+                {
+                  "id": "shuffle-sharding-blast-radius-math-el-01",
+                  "type": "table",
+                  "markdownContent": "### Shuffle Sharding Blast-Radius Math\n\n| Isolation Model | Blast Radius of 1 Abusive Tenant | Infrastructure Cost |\n| :--- | :--- | :--- |\n| **Shared Global Pool** | `100%` of tenants impacted | Lowest (`1x`) |\n| **Dedicated Pool per Tenant** | `0%` cross-tenant impact | Prohibitive (`O(T)` idle headroom) |\n| **Cellular + Shuffle Sharding (`k=2` of `N=16`)** | `1 / C(16,2) = 0.83%` full-collision overlap | Near-shared cost with `>99%` isolation |\n\n### Poison-Pill Deployment Circuit Breaker\n\n```python\n# Coordinator guard: pause dequeue for a bad worker build before it drains the queue into DLQ\nclass WorkerVersionCircuitBreaker:\n    def __init__(self, error_threshold: float = 0.20, min_samples: int = 50):\n        self.error_threshold = error_threshold\n        self.min_samples = min_samples\n        self.stats: dict[str, list[int]] = {}  # version -> [ok, infra_err]\n\n    def record(self, code_version: str, infra_error: bool) -> None:\n        ok, err = self.stats.get(code_version, [0, 0])\n        if infra_error:\n            err += 1\n        else:\n            ok += 1\n        self.stats[code_version] = [ok, err]\n\n    def allow_dispatch(self, code_version: str) -> bool:\n        ok, err = self.stats.get(code_version, [0, 0])\n        total = ok + err\n        if total < self.min_samples:\n            return True\n        return (err / total) <= self.error_threshold\n```\n\n### Verification & Spot Economics Checklist\n\n- **Deterministic Simulation Testing (DST):** Seeded single-threaded simulator injecting packet drops, 30s GC pauses, NTP drift, and crash-after-COMMIT while checking TLA+-style safety invariants (`no_two_commits_with_lower_token`, `cron_fires_at_most_once_per_fire_time`).\n- **Spot/Preemptible Checkpoint-Resume:** Listen to the 120-second cloud preemption signal \u2192 checkpoint progress to Object Storage \u2192 release lease without incrementing `attempt` \u2192 resume on fallback pool, cutting long-job compute spend by `60\u201375%`.\n\n### Diagram Walkthrough in Words \u2014 Cellular Isolation, Deploy Circuit Breakers, Deterministic Simulation & Spot Economics\n\nThe accompanying section diagram for **Design a Distributed Job Scheduler & Task Execution Platform** illustrates the architectural boundary for **Cellular Isolation, Deploy Circuit Breakers, Deterministic Simulation & Spot Economics**, tracing how requests enter with bounded admission controls, execute through the core processing or state-transition engine, and commit or respond with deterministic latency and failure isolation."
+                }
+              ]
+            },
+            {
+              "id": "poison-pill-deployment-circuit-breaker",
+              "level": 3,
+              "title": "Poison-Pill Deployment Circuit Breaker",
+              "elements": [
+                {
+                  "id": "poison-pill-deployment-circuit-breaker-el-01",
+                  "type": "code",
+                  "language": "python",
+                  "markdownContent": "```python\n# Coordinator guard: pause dequeue for a bad worker build before it drains the queue into DLQ\nclass WorkerVersionCircuitBreaker:\n    def __init__(self, error_threshold: float = 0.20, min_samples: int = 50):\n        self.error_threshold = error_threshold\n        self.min_samples = min_samples\n        self.stats: dict[str, list[int]] = {}  # version -> [ok, infra_err]\n\n    def record(self, code_version: str, infra_error: bool) -> None:\n        ok, err = self.stats.get(code_version, [0, 0])\n        if infra_error:\n            err += 1\n        else:\n            ok += 1\n        self.stats[code_version] = [ok, err]\n\n    def allow_dispatch(self, code_version: str) -> bool:\n        ok, err = self.stats.get(code_version, [0, 0])\n        total = ok + err\n        if total < self.min_samples:\n            return True\n        return (err / total) <= self.error_threshold\n```"
+                }
+              ]
+            },
+            {
+              "id": "verification-spot-economics-checklist",
+              "level": 3,
+              "title": "Verification & Spot Economics Checklist",
+              "elements": [
+                {
+                  "id": "verification-spot-economics-checklist-el-01",
+                  "type": "list",
+                  "ordered": false,
+                  "markdownContent": "- **Deterministic Simulation Testing (DST):** Seeded single-threaded simulator injecting packet drops, 30s GC pauses, NTP drift, and crash-after-COMMIT while checking TLA+-style safety invariants (`no_two_commits_with_lower_token`, `cron_fires_at_most_once_per_fire_time`).\n- **Spot/Preemptible Checkpoint-Resume:** Listen to the 120-second cloud preemption signal \u2192 checkpoint progress to Object Storage \u2192 release lease without incrementing `attempt` \u2192 resume on fallback pool, cutting long-job compute spend by `60\u201375%`."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "kc-djs-1",
+        "question": "Why should a distributed job platform separate the Control Plane from the Execution Plane?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Control-plane scheduling scales with job metadata writes while execution scales with queue backlog, and separating them lets in-flight jobs survive brief control-plane outages",
+            "correct": true,
+            "feedback": "Correct: distinct scaling drivers and isolated failure domains keep worker pools from starving metadata coordination and vice versa."
+          },
+          {
+            "id": "b",
+            "text": "To eliminate the need for durable storage or idempotency keys in workers",
+            "correct": false,
+            "feedback": "Durable state and idempotency remain mandatory across crashes, lease expirations, and redeliveries."
+          }
+        ],
+        "explanation": "Control plane and execution plane have distinct scaling drivers and failure domains."
+      },
+      {
+        "id": "kc-djs-2",
+        "question": "Worker A's 30-second lease expires during a 40-second GC pause and Worker B claims the job with fencing token 42. Why is a lease TTL alone insufficient?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Worker A can resume and commit stale results unless the storage layer checks WHERE lease_token = 41 and rejects 41 < 42",
+            "correct": true,
+            "feedback": "Correct: lease expiry does not prove the old worker stopped; monotonic fencing tokens checked at commit time reject stale writes."
+          },
+          {
+            "id": "b",
+            "text": "Fencing tokens automatically prevent JVM stop-the-world GC pauses",
+            "correct": false,
+            "feedback": "Fencing tokens do not prevent pauses\u2014they guarantee linearizable safety at the storage boundary when pauses happen."
+          }
+        ],
+        "explanation": "Time-bounded leases must be paired with monotonic fencing tokens verified by the storage layer."
+      },
+      {
+        "id": "kc-djs-3",
+        "question": "Why does comparing `run_at <= now()` against application server clocks cause missed or duplicate cron triggers?",
+        "options": [
+          {
+            "id": "a",
+            "text": "NTP keeps host clocks close but never identical; anchoring to the DB clock (`now()`) plus `UNIQUE (definition_id, fire_time)` prevents drift and double-firing",
+            "correct": true,
+            "feedback": "Correct: one authoritative clock plus a unique instance key eliminates multi-node clock skew and failover duplicates."
+          },
+          {
+            "id": "b",
+            "text": "PostgreSQL `now()` automatically handles Daylight Saving Time transitions without storing an IANA timezone",
+            "correct": false,
+            "feedback": "Cron definitions still require an explicit IANA timezone (e.g., `America/New_York`) and explicit DST spring-forward/fall-back rules."
+          }
+        ],
+        "explanation": "Distributed schedulers must anchor due-time comparisons to one clock and enforce idempotent instance generation."
+      },
+      {
+        "id": "kc-djs-4",
+        "question": "Why does queue depth alone fail to tell you how many worker slots to provision?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Required concurrency depends on `(arrival_rate * avg_duration) / target_utilization` (Little's Law), not backlog count alone",
+            "correct": true,
+            "feedback": "Correct: 1,000 jobs taking 10 ms need far fewer concurrent slots than 1,000 jobs taking 10 minutes."
+          },
+          {
+            "id": "b",
+            "text": "Job duration does not affect how long a worker slot stays occupied",
+            "correct": false,
+            "feedback": "Longer durations occupy worker slots proportionally longer for the same arrival rate."
+          }
+        ],
+        "explanation": "Little's Law links arrival rate, average execution duration, and target utilization to concurrent worker slots."
+      },
+      {
+        "id": "kc-djs-5",
+        "question": "Why must `lease_expiration` and `queue_visibility_timeout` strictly exceed several `heartbeat` intervals?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Otherwise a single delayed heartbeat or long-running job triggers premature redelivery while the original worker is still healthy and running",
+            "correct": true,
+            "feedback": "Correct: aligning lease/visibility timeouts to at least 3x the heartbeat interval avoids false-positive reclaims and duplicate work."
+          },
+          {
+            "id": "b",
+            "text": "Because Redis TTLs cannot be set lower than 30 seconds",
+            "correct": false,
+            "feedback": "Redis supports millisecond TTLs; the constraint comes from avoiding false-positive lease expiry under network jitter."
+          }
+        ],
+        "explanation": "Timeout alignment prevents healthy long-running jobs from being reclaimed mid-execution."
+      },
+      {
+        "id": "kc-djs-6",
+        "question": "In a job DAG where Child C depends on both Parent A and Parent B, how do you prevent a race condition where both parents finish simultaneously and enqueue Child C twice?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Store `remaining_deps` on Child C and atomically decrement it in PostgreSQL (`remaining_deps - 1`); only the transaction that transitions `1 \u2192 0` promotes Child C to `QUEUED`",
+            "correct": true,
+            "feedback": "Correct: row-level atomic decrement guarantees exactly one parent triggers the promotion."
+          },
+          {
+            "id": "b",
+            "text": "Have each parent read the other parent's status in application memory before pushing Child C to Kafka",
+            "correct": false,
+            "feedback": "Check-then-act across two concurrent workers suffers a classic TOCTOU race and either drops or double-enqueues Child C."
+          }
+        ],
+        "explanation": "Atomic database decrement of remaining_deps makes DAG fan-in promotion linearizable."
+      },
+      {
+        "id": "kc-djs-7",
+        "question": "Why does shuffle sharding (e.g., assigning each tenant 2 of 16 worker sub-pools) dramatically reduce noisy-neighbor blast radius compared to a shared pool?",
+        "options": [
+          {
+            "id": "a",
+            "text": "There are C(16,2) = 120 unique pairs, so even if one abusive tenant saturates both of its sub-pools, <1% of other tenants share that exact pair and >99% keep a healthy sub-pool",
+            "correct": true,
+            "feedback": "Correct: combinatorial isolation bounds full-collision overlap mathematically without paying for dedicated per-tenant hardware."
+          },
+          {
+            "id": "b",
+            "text": "Shuffle sharding increases each worker's CPU clock speed by 16x",
+            "correct": false,
+            "feedback": "Shuffle sharding is a blast-radius isolation technique, not a hardware speedup."
+          }
+        ],
+        "explanation": "Shuffle sharding achieves near-dedicated fault isolation at shared-infrastructure cost."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Move slow, flaky, or periodic work off synchronous HTTP handlers by returning `202 Accepted` with a `job_id`, storing job state in a database, and letting background workers pull from queues, retry transient errors with backoff, and park broken jobs in a Dead Letter Queue.",
+      "keyTakeaway": "When a task takes seconds or calls flaky APIs, accept it asynchronously with `202 Accepted` and run it on background workers with bounded retries and a DLQ so web servers stay responsive.",
+      "byteSummary": "Synchronous endpoints stall when a report takes 40 seconds. Return `202 Accepted` with a `job_id`, store the job in PostgreSQL, push it to a queue, and let background workers execute it with bounded retries and a DLQ for permanent errors."
+    },
+    "intermediate": {
+      "summary": "Split the Control Plane from the Execution Plane, size CPU/I-O/GPU worker pools with Little's Law, route jobs across isolated queues with `6:3:1` weighted fairness, promote delayed/scheduled jobs via `FOR UPDATE SKIP LOCKED` or Redis `ZSET` Lua, and protect execution with leases, cooperative cancellation, and 4 aligned timeouts.",
+      "keyTakeaway": "When scaling background jobs across mixed workloads, split the Control and Execution planes, isolate capability-matched worker pools with `6:3:1` fair dequeue, and align heartbeats, leases, and visibility timeouts so heavy jobs never starve fast ones.",
+      "byteSummary": "Separate Control Plane (metadata DB, leader-elected due-job scanner, worker registry) from Execution Plane (isolated queues + CPU/I-O/GPU worker pools). Size slots via Little's Law, prevent starvation with `6:3:1` weighted dequeue, and keep leases/visibility timeouts > 3x heartbeat intervals."
+    },
+    "advanced": {
+      "summary": "Enforce monotonic fencing tokens (`WHERE lease_token = 42`), post-COMMIT outbox relays, DB-clock cron/DST uniqueness, atomic DAG fan-in (`remaining_deps`), global `region_epoch` multi-region failover, hash-jittered cron (`H * * * *`), cellular shuffle sharding (`C(16,2)`), per-version deploy circuit breakers, deterministic simulation testing, and Spot checkpoint-resume.",
+      "keyTakeaway": "When executing slow, flaky, or scheduled work at scale, separate a durable Control Plane (idempotent 202 submission, atomic due-job claims, and policy metadata) from an isolated Execution Plane (weighted queues, fenced worker leases, and single-layer jittered retries) so slow or failing jobs never block clients or corrupt state.",
+      "byteSummary": "Enforce end-to-end distributed safety: monotonic leader epochs + `FOR UPDATE SKIP LOCKED` + outbox relays for due jobs, `UNIQUE (definition_id, fire_time)` with explicit IANA timezones for DST-safe cron, monotonic fencing tokens on worker commits, single-layer full-jitter retries with <=10% budgets, and single-transaction `ON CONFLICT` idempotency."
+    }
+  },
+  "simulation": {
+    "title": "End-to-End Distributed Job Execution Lifecycle",
+    "nodes": [
+      {
+        "id": "api",
+        "label": "Job Submission API",
+        "role": "202 Accepted + Idempotency-Key"
+      },
+      {
+        "id": "sched",
+        "label": "Control Plane & Scheduler",
+        "role": "SKIP LOCKED + epoch fencing"
+      },
+      {
+        "id": "queue",
+        "label": "Priority, Delay & DLQ Brokers",
+        "role": "6:3:1 fair dequeue + retry"
+      },
+      {
+        "id": "worker",
+        "label": "Isolated Worker Pool",
+        "role": "fenced lease + idempotent SQL"
+      },
+      {
+        "id": "notify",
+        "label": "Object Store & Notify",
+        "role": "artifact-first + webhook"
+      }
+    ],
+    "edges": [
+      {
+        "from": "api",
+        "to": "sched",
+        "label": "persist job & policy"
+      },
+      {
+        "from": "sched",
+        "to": "queue",
+        "label": "atomic claim \u2192 enqueue"
+      },
+      {
+        "from": "queue",
+        "to": "worker",
+        "label": "lease + fence #42"
+      },
+      {
+        "from": "worker",
+        "to": "notify",
+        "label": "artifact + fenced commit"
+      }
+    ],
+    "steps": [
+      {
+        "stepNumber": 1,
+        "title": "Submit job asynchronously",
+        "actionLabel": "POST /jobs \u2192 202",
+        "status": "healthy",
+        "activeNodeIds": [
+          "api",
+          "sched"
+        ],
+        "activeEdgeIndex": 0,
+        "stateSnapshot": {
+          "status": "CREATED \u2192 SCHEDULED",
+          "latency": "12 ms",
+          "dedup": "Idempotency-Key"
+        },
+        "explanation": "API Gateway authenticates and rate-limits; Submission Service deduplicates on `UNIQUE (tenant_id, idempotency_key)`, persists the 1 KB job row in PostgreSQL, and returns `202 Accepted`."
+      },
+      {
+        "stepNumber": 2,
+        "title": "Atomically claim & route due work",
+        "actionLabel": "SKIP LOCKED",
+        "status": "healthy",
+        "activeNodeIds": [
+          "sched",
+          "queue"
+        ],
+        "activeEdgeIndex": 1,
+        "stateSnapshot": {
+          "status": "QUEUED",
+          "leader_epoch": 7,
+          "routing": "high-priority (6:3:1)"
+        },
+        "explanation": "Scheduler Leader claims up to 500 due rows with `FOR UPDATE SKIP LOCKED` against `DB now()` and routes them via weighted fairness into isolated workload queues."
+      },
+      {
+        "stepNumber": 3,
+        "title": "Lease job with fencing token",
+        "actionLabel": "lease + fence #41",
+        "status": "healthy",
+        "activeNodeIds": [
+          "queue",
+          "worker"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "status": "RUNNING",
+          "lease_token": 41,
+          "lease_ttl": "30 s"
+        },
+        "explanation": "A capability-matched worker (`prefetch = 1`) claims the job with `lease_token = 41`, starts heartbeating every 5 s, and executes inside a cgroup-bounded sandbox."
+      },
+      {
+        "stepNumber": 4,
+        "title": "GC pause triggers fenced failover",
+        "actionLabel": "reclaim \u2192 fence #42",
+        "status": "warning",
+        "activeNodeIds": [
+          "sched",
+          "worker"
+        ],
+        "activeEdgeIndex": 2,
+        "stateSnapshot": {
+          "status": "RUNNING (attempt 2)",
+          "lease_token": 42,
+          "stale_token_41": "REJECTED"
+        },
+        "explanation": "Worker A pauses past the 30 s lease TTL; the reaper requeues the job and Worker B claims `lease_token = 42`. Worker A's late commit (`41 < 42`) is rejected by PostgreSQL."
+      },
+      {
+        "stepNumber": 5,
+        "title": "Artifact-first commit & webhook notify",
+        "actionLabel": "commit + outbox",
+        "status": "healthy",
+        "activeNodeIds": [
+          "worker",
+          "notify"
+        ],
+        "activeEdgeIndex": 3,
+        "stateSnapshot": {
+          "status": "SUCCEEDED",
+          "artifact": "reports/job_1024.pdf",
+          "idempotency": "ON CONFLICT"
+        },
+        "explanation": "Worker B uploads the PDF to Object Storage first, then commits `executions` (`ON CONFLICT DO NOTHING`) + `SUCCEEDED` (`WHERE lease_token = 42`) + outbox event in one transaction."
+      }
+    ]
+  }
+}
