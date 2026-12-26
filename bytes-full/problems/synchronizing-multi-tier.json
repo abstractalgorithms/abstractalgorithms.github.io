@@ -1,0 +1,986 @@
+{
+  "id": "synchronizing-multi-tier",
+  "slug": "synchronizing-multi-tier",
+  "title": "Synchronizing Multi-Tier L1 & L2 Caches",
+  "problemType": "architecture",
+  "postType": "architecture",
+  "journeyFormat": "ARCH-BLUEPRINT",
+  "pedagogicalFramework": "ARCH-BLUEPRINT",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "medium",
+  "prompt": "Your product-pricing microservice runs 40 pods, each with an L1 in-process Caffeine cache (TTL = 5 min, 100k entries, 82% hit rate) backed by an L2 Redis Cluster (TTL = 30 min, 16% hit rate) and PostgreSQL (2% miss). When a merchant updates a product price in PostgreSQL, the service deletes the key from L2 Redis (`DEL`). However, the other 39 pods continue serving the old price from L1 for up to 5 minutes—causing checkout price mismatches. Worse, an in-flight read on Pod 12 that read the old price before commit can write that stale value into L1 *after* invalidation. Design a synchronized L1/L2 invalidation and version-fencing architecture.",
+  "spark": {
+    "summary": "Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1.",
+    "keyTakeaway": "When a single bottleneck threatens end-to-end availability, synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races.",
+    "keyTakeawayByDepth": {
+      "beginner": "Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1.",
+      "intermediate": "When a single bottleneck threatens end-to-end availability, synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races.",
+      "advanced": "When a single bottleneck threatens end-to-end availability, synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races."
+    },
+    "byteSummary": "**Core Mechanics:** Running 40 pods with in-process L1 Caffeine caches (`TTL = 5 min`, `82%` hit rate) in front of L2 Redis Cluster (`TTL = 30 min`, `16%` hit rate) and PostgreSQL 16 (`2%` miss) delivers sub-millisecond reads.\n\n**Visual & Structural Flow:** Depicts L2 Redis DEL Leaves Peer Pods Stale for 5 Minutes (Pod 1 (Writer) → Postgres 16 → Redis L2 → Pods 2..40 (L1)); Version-Fenced Caffeine L1 + Redis L2 + Pub/Sub Bus (40x Pod L1 (Caffeine) → Redis Pub/Sub Bus → Redis L2 (Lua CAS) → PostgreSQL 16 (price_version)).\n\n**Trade-Offs & Production:** Redis Pub/Sub is fire-and-forget—if Pod 12 briefly disconnects or reconnects, it misses invalidation messages. Achieve `<= 200 ms` invalidation p99 and bounded `<= 30 s` worst-case staleness: **Redis Pub/Sub Invalidation (`PUBLISH cache:inv <key>:<ver>`)**: Broadcasts price updates to all.\n\n**Failure Modes & Application:** Two-tier L1+L2 caching powers ultra-low-latency read paths: **E-Commerce Pricing & Promotions**: Keeps 80%+ hits in-process at `< 0.1 ms` while propagating price edits in `< 200 ms`.",
+    "byteSummaryByDepth": {
+      "beginner": "Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1.",
+      "intermediate": "**Core Mechanics:** Running 40 pods with in-process L1 Caffeine caches (`TTL = 5 min`, `82%` hit rate) in front of L2 Redis Cluster (`TTL = 30 min`, `16%` hit rate) and PostgreSQL 16 (`2%` miss) delivers sub-millisecond reads.",
+      "advanced": "**Core Mechanics:** Running 40 pods with in-process L1 Caffeine caches (`TTL = 5 min`, `82%` hit rate) in front of L2 Redis Cluster (`TTL = 30 min`, `16%` hit rate) and PostgreSQL 16 (`2%` miss) delivers sub-millisecond reads.\n\n**Visual & Structural Flow:** Depicts L2 Redis DEL Leaves Peer Pods Stale for 5 Minutes (Pod 1 (Writer) → Postgres 16 → Redis L2 → Pods 2..40 (L1)); Version-Fenced Caffeine L1 + Redis L2 + Pub/Sub Bus (40x Pod L1 (Caffeine) → Redis Pub/Sub Bus → Redis L2 (Lua CAS) → PostgreSQL 16 (price_version)).\n\n**Trade-Offs & Production:** Redis Pub/Sub is fire-and-forget—if Pod 12 briefly disconnects or reconnects, it misses invalidation messages. Achieve `<= 200 ms` invalidation p99 and bounded `<= 30 s` worst-case staleness: **Redis Pub/Sub Invalidation (`PUBLISH cache:inv <key>:<ver>`)**: Broadcasts price updates to all.\n\n**Failure Modes & Application:** Two-tier L1+L2 caching powers ultra-low-latency read paths: **E-Commerce Pricing & Promotions**: Keeps 80%+ hits in-process at `< 0.1 ms` while propagating price edits in `< 200 ms`."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "01-why-this-problem-matters",
+      "key": "01",
+      "eyebrow": "STAGE 01 · WHY IT MATTERS",
+      "title": "Why L2 Redis DEL leaves 39 other pods serving stale L1 Caffeine data",
+      "level": "L4 · FUNDAMENTALS",
+      "blocks": [
+        {
+          "id": "01-why-this-problem-matters-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Running 40 pods with in-process L1 Caffeine caches (`TTL = 5 min`, `82%` hit rate) in front of L2 Redis Cluster (`TTL = 30 min`, `16%` hit rate) and PostgreSQL 16 (`2%` miss) delivers sub-millisecond reads. However, when a merchant updates a price and the handling pod calls `redis.del(key)`, the other **39 pods** keep serving the old price from their local JVM memory for up to `5 minutes`."
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-2-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "When a single bottleneck threatens end-to-end availability, synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races."
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-3-diagram",
+          "type": "structured-diagram",
+          "title": "Why L2 Redis DEL leaves 39 other pods serving stale L1 Caffeine data",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "title": "Why L2 Redis DEL leaves 39 other pods serving stale L1 Caffeine data",
+              "graphNodes": [
+                {
+                  "id": "in",
+                  "label": "Ingress",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "core",
+                  "label": "Core Engine",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                }
+              ],
+              "imageUrl": "/diagrams/synchronizing-multi-tier/sections/01-why-this-problem-matters/medium.png",
+              "graphEdges": []
+            }
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1."
+          }
+        }
+      ]
+    },
+    {
+      "id": "02-what-is-the-impact",
+      "key": "02",
+      "eyebrow": "STAGE 02 · IMPACT",
+      "title": "5-minute checkout price mismatches and stale L1/L2 re-pins",
+      "level": "L5 · APPLIED DESIGN",
+      "blocks": [
+        {
+          "id": "02-what-is-the-impact-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "The problem: see what breaks without 5-minute checkout price mismatches and stale L1/L2 re-pins under real concurrency or scale."
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-2-diagram",
+          "type": "structured-diagram",
+          "title": "L2 Redis DEL Leaves Peer Pods Stale for 5 Minutes",
+          "payload": {
+            "spec": {
+              "kind": "sequence-timeline",
+              "eyebrow": "L1/L2 Cache Desynchronization",
+              "title": "L2 Redis DEL Leaves Peer Pods Stale for 5 Minutes",
+              "actors": [
+                {
+                  "id": "p1",
+                  "label": "Pod 1 (Writer)"
+                },
+                {
+                  "id": "pg",
+                  "label": "Postgres 16"
+                },
+                {
+                  "id": "l2",
+                  "label": "Redis L2"
+                },
+                {
+                  "id": "p2",
+                  "label": "Pods 2..40 (L1)"
+                }
+              ],
+              "events": [
+                {
+                  "from": "p1",
+                  "to": "pg",
+                  "label": "UPDATE price=v2 (ver=9)",
+                  "status": "ok"
+                },
+                {
+                  "from": "p1",
+                  "to": "l2",
+                  "label": "Naive: DEL key only",
+                  "status": "warn"
+                },
+                {
+                  "from": "p2",
+                  "to": "p2",
+                  "label": "Pods 2..40 serve v1 for 5 min!",
+                  "status": "fail"
+                },
+                {
+                  "from": "p1",
+                  "to": "l2",
+                  "label": "Fix: PUBLISH inv key:9 (<5ms)",
+                  "status": "ok"
+                },
+                {
+                  "from": "l2",
+                  "to": "p2",
+                  "label": "All 40 L1s evict in <=200ms",
+                  "status": "ok"
+                }
+              ],
+              "summary": "Broadcasting invalidations over Redis Pub/Sub evicts all 40 L1 caches in <5-200ms, while version tokens block stale fills.",
+              "imageUrl": "/diagrams/synchronizing-multi-tier/sections/02-what-is-the-impact/medium.png"
+            }
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "1. **39-Pod L1 Drift**: Deleting Redis does not touch in-process Caffeine maps on peer pods.\n2. **Out-of-Order Stale Fill**: A concurrent DB read on Pod 7 fetching `v1` can populate L1/L2 *after* Pod 1 committed `v2` and broadcast invalidation."
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Synchronizing Multi-Tier L1 & L2 Caches, watch how 5-minute checkout price mismatches and stale l1/l2 re-pins interacts with tail latency, retry amplification, and partial failures. Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1."
+          }
+        }
+      ]
+    },
+    {
+      "id": "03-naive-solution",
+      "key": "03",
+      "eyebrow": "STAGE 03 · NAIVE SOLUTION",
+      "title": "Why fire-and-forget Pub/Sub alone fails during network blips",
+      "level": "L5 · APPLIED DESIGN",
+      "blocks": [
+        {
+          "id": "03-naive-solution-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "The problem: see what breaks without Why fire-and-forget Pub/Sub alone fails during network blips under real concurrency or scale."
+          }
+        },
+        {
+          "id": "03-naive-solution-2-diagram",
+          "type": "structured-diagram",
+          "title": "Why fire-and-forget Pub/Sub alone fails during network blips",
+          "payload": {
+            "spec": {
+              "kind": "state-machine",
+              "eyebrow": "Lifecycle & Failure Recovery",
+              "title": "Why fire-and-forget Pub/Sub alone fails during network blips",
+              "states": [
+                {
+                  "id": "hit",
+                  "label": "Cache Hit",
+                  "tone": "good"
+                },
+                {
+                  "id": "miss",
+                  "label": "Cache Miss",
+                  "tone": "info"
+                },
+                {
+                  "id": "stampede",
+                  "label": "Hot-Key Stampede",
+                  "tone": "warn"
+                },
+                {
+                  "id": "warm",
+                  "label": "Coalesced Fill",
+                  "tone": "good"
+                }
+              ],
+              "transitions": [
+                {
+                  "from": "hit",
+                  "to": "miss",
+                  "label": "TTL expired"
+                },
+                {
+                  "from": "miss",
+                  "to": "stampede",
+                  "label": "concurrent misses"
+                },
+                {
+                  "from": "stampede",
+                  "to": "warm",
+                  "label": "singleflight lock"
+                },
+                {
+                  "from": "warm",
+                  "to": "hit",
+                  "label": "value cached"
+                }
+              ],
+              "imageUrl": "/diagrams/synchronizing-multi-tier/sections/03-naive-solution/medium.png"
+            }
+          }
+        },
+        {
+          "id": "03-naive-solution-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Redis Pub/Sub is fire-and-forget—if Pod 12 briefly disconnects or reconnects, it misses invalidation messages. Relying solely on Pub/Sub with a 5-minute L1 TTL still leaves Pod 12 stale for 5 minutes; and forgetting `l1Cache.invalidateAll()` on Pub/Sub reconnect preserves missed updates."
+          }
+        },
+        {
+          "id": "03-naive-solution-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1."
+          }
+        }
+      ]
+    },
+    {
+      "id": "04-enterprise-solution",
+      "key": "04",
+      "eyebrow": "STAGE 04 · ENTERPRISE SOLUTION",
+      "title": "Enterprise solution: Redis Pub/Sub Broadcast + Version Fencing + 30s L1 TTL",
+      "level": "L6 · SCALE & TRADE-OFFS",
+      "blocks": [
+        {
+          "id": "04-enterprise-solution-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Operational control: configure bounds, failure handling, and safe production defaults."
+          }
+        },
+        {
+          "id": "04-enterprise-solution-2-diagram",
+          "type": "structured-diagram",
+          "title": "Version-Fenced Caffeine L1 + Redis L2 + Pub/Sub Bus",
+          "payload": {
+            "spec": {
+              "kind": "behavior-transition",
+              "eyebrow": "Synchronized L1 + L2 Architecture",
+              "title": "Version-Fenced Caffeine L1 + Redis L2 + Pub/Sub Bus",
+              "before": {
+                "label": "40x Pod L1 (Caffeine)",
+                "metrics": [
+                  "30s+jitter TTL; 82% hit",
+                  "30s+jitter TTL; 82% hit"
+                ],
+                "steps": [
+                  "Achieve `<= 200 ms` invalidation p99 and bounded `<= 30 s` worst-case staleness:.",
+                  "Traverse 40x Pod L1 (Caffeine) without isolation or pre-filtering"
+                ]
+              },
+              "after": {
+                "label": "PostgreSQL 16 (price_version)",
+                "metrics": [
+                  "Monotonic version source",
+                  "<=200ms Fanout"
+                ],
+                "steps": [
+                  "Route through Redis Pub/Sub Bus (Evicts all 40 L1s (<200ms))",
+                  "Route through Redis L2 (Lua CAS) (Version-fenced shared cache)",
+                  "Route through PostgreSQL 16 (price_version) (Monotonic version source)"
+                ]
+              },
+              "cards": [
+                {
+                  "label": "<=200ms Fanout",
+                  "detail": "Redis Pub/Sub notifies all 40 pods simultaneously without polling overhead."
+                },
+                {
+                  "label": "Reconnect Invalidation",
+                  "detail": "Flush L1 on Pub/Sub reconnect and bound L1 TTL to 30s as a self-healing safety net."
+                },
+                {
+                  "label": "Version Fencing",
+                  "detail": "Both L1 and L2 reject stale DB reads with version < latest committed version."
+                }
+              ],
+              "summary": "Pub/Sub fanout, 30s L1 TTLs, reconnect flushes, and monotonic version fencing eliminate multi-tier cache drift.",
+              "imageUrl": "/diagrams/synchronizing-multi-tier/sections/04-enterprise-solution/medium.png"
+            }
+          }
+        },
+        {
+          "id": "04-enterprise-solution-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- **Redis Pub/Sub Invalidation (`PUBLISH cache:inv <key>:<ver>`)**: Broadcasts price updates to all 40 pods in `< 5 ms`; each subscriber evicts/updates Caffeine if `cached.ver < ver`.\n- **30s + Jitter L1 TTL + Reconnect Flush**: Cap L1 TTL at `30 s` (with jitter to avoid stampedes) and call `l1Cache.invalidateAll()` whenever the Pub/Sub client reconnects.\n- **Monotonic `price_version` Fencing**: Store `price_version` in Postgres; both L2 Redis (via Lua CAS) and L1 Caffeine reject any fill whose version is `<=` the known latest version."
+          }
+        },
+        {
+          "id": "04-enterprise-solution-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Synchronizing Multi-Tier L1 & L2 Caches, watch how enterprise solution: redis pub/sub broadcast + version fencing + 30s l1 ttl interacts with tail latency, retry amplification, and partial failures. Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1."
+          }
+        }
+      ]
+    },
+    {
+      "id": "05-system-design-applications",
+      "key": "05",
+      "eyebrow": "STAGE 05 · SYSTEM DESIGN APPLICATIONS",
+      "title": "Where synchronized L1/L2 caching is used at scale",
+      "level": "L7 · STAFF / PRINCIPAL",
+      "blocks": [
+        {
+          "id": "05-system-design-applications-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win."
+          }
+        },
+        {
+          "id": "05-system-design-applications-2-diagram",
+          "type": "structured-diagram",
+          "title": "Where synchronized L1/L2 caching is used at scale",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "title": "Where synchronized L1/L2 caching is used at scale",
+              "graphNodes": [
+                {
+                  "id": "in",
+                  "label": "Ingress",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "core",
+                  "label": "Core Engine",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                }
+              ],
+              "imageUrl": "/diagrams/synchronizing-multi-tier/sections/05-system-design-applications/medium.png",
+              "graphEdges": []
+            }
+          }
+        },
+        {
+          "id": "05-system-design-applications-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- **E-Commerce Pricing & Promotions**: Keeps 80%+ hits in-process at `< 0.1 ms` while propagating price edits in `< 200 ms`.\n- **Feature Flags & Routing Tables**: Uses Pub/Sub or SSE/gRPC streams to push rule changes fleet-wide.\n- **Auth Token Revocation Lists**: Broadcasts revoked `jti` IDs to all API gateway pods immediately."
+          }
+        },
+        {
+          "id": "05-system-design-applications-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Synchronizing Multi-Tier L1 & L2 Caches, watch how where synchronized l1/l2 caching is used at scale interacts with tail latency, retry amplification, and partial failures. Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1."
+          }
+        }
+      ]
+    },
+    {
+      "id": "stage-nfr-entity-api-alternatives-synchronizing-multi-tier",
+      "key": "06",
+      "eyebrow": "RESHADED SPECIFICATION · NFRS, ENTITY SCHEMA, APIS & ALTERNATIVE DESIGNS",
+      "title": "Non-Functional SLOs, Data Entities, API Contracts & Architectural Alternatives",
+      "level": "deepDive",
+      "blocks": [
+        {
+          "id": "stage-nfr-entity-api-alternatives-synchronizing-multi-tier-1",
+          "type": "markdown",
+          "payload": {
+            "content": "Specify quantitative NFRs, storage entities/partition keys, idempotent API contracts, and alternative architectures with trade-offs."
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-synchronizing-multi-tier-2",
+          "type": "structured-diagram",
+          "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+          "payload": {
+            "spec": {
+              "kind": "sequence-timeline",
+              "eyebrow": "API CONTRACT & IDEMPOTENT DATA PATH",
+              "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+              "actors": [
+                {
+                  "id": "Client",
+                  "label": "Client"
+                },
+                {
+                  "id": "API Gateway",
+                  "label": "API Gateway"
+                },
+                {
+                  "id": "Primary Shard",
+                  "label": "Primary Shard"
+                },
+                {
+                  "id": "Async Log",
+                  "label": "Async Log"
+                }
+              ],
+              "events": [
+                {
+                  "from": "Client",
+                  "to": "API Gateway",
+                  "label": "1. POST /mutations (Idempotency-Key, expectedVersion)"
+                },
+                {
+                  "from": "API Gateway",
+                  "to": "Primary Shard",
+                  "label": "2. Atomic CAS write + outbox record"
+                },
+                {
+                  "from": "Primary Shard",
+                  "to": "Async Log",
+                  "label": "3. Publish domain event asynchronously"
+                },
+                {
+                  "from": "API Gateway",
+                  "to": "Client",
+                  "label": "4. Return 200 OK with ETag & stateVersion"
+                }
+              ],
+              "summary": "Explicit NFRs, entity keys, idempotent APIs, and alternative comparisons complete the RESHADED specification.",
+              "imageUrl": "/diagrams/synchronizing-multi-tier/sections/stage-nfr-entity-api-alternatives-synchronizing-multi-tier/medium.png"
+            }
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-synchronizing-multi-tier-3",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- `primary_entities` (`entity_id` PK / partition key, `tenant_id`, `state_version BIGINT`, `payload_json`, `updated_at_ms`, `expires_at_ms`): partitioned by `(tenant_id, entity_id)` so hot-path lookups and optimistic CAS updates stay local to a single shard.\n- `idempotency_ledger` (`idempotency_key` PK, `request_hash`, `status`, `response_blob`, `ttl_expires_at`): prevents duplicate side effects on client retries."
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-synchronizing-multi-tier-4",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "When a single bottleneck threatens end-to-end availability, synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races.",
+            "highlights": [
+              "**Core Mechanics:** Running 40 pods with in-process L1 Caffeine caches (`TTL = 5 min`, `82%` hit rate) in front of L2 Redis Cluster (`TTL = 30 min`, `16%` hit rate) and PostgreSQL 16 (`2%` miss) delivers sub-millisecond reads."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeCheck": {
+      "question": "Why should a multi-tier L1/L2 cache pair Redis Pub/Sub invalidation with a short L1 TTL (e.g., 30s) and `invalidateAll()` on reconnect?",
+      "options": [
+        {
+          "id": "a",
+          "text": "Redis Pub/Sub is fire-and-forget with no persistence, so a pod that briefly disconnects misses invalidation messages unless bounded by TTL and reconnect flush",
+          "correct": true,
+          "feedback": "Correct: Pub/Sub handles fast <200ms invalidation while short TTLs and reconnect flushes bound worst-case drift."
+        },
+        {
+          "id": "b",
+          "text": "Caffeine caches cannot be evicted programmatically by key",
+          "correct": false,
+          "feedback": "Caffeine supports O(1) `invalidate(key)` and `invalidateAll()`."
+        },
+        {
+          "id": "c",
+          "text": "Redis Pub/Sub automatically rewrites PostgreSQL rows",
+          "correct": false,
+          "feedback": "Pub/Sub only broadcasts ephemeral messages to connected subscribers."
+        }
+      ]
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-synchronizing-multi-tier-1",
+        "question": "Why should a multi-tier L1/L2 cache pair Redis Pub/Sub invalidation with a short L1 TTL (e.g., 30s) and `invalidateAll()` on reconnect?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Redis Pub/Sub is fire-and-forget with no persistence, so a pod that briefly disconnects misses invalidation messages unless bounded by TTL and reconnect flush",
+            "correct": true,
+            "feedback": "Correct: Pub/Sub handles fast <200ms invalidation while short TTLs and reconnect flushes bound worst-case drift."
+          },
+          {
+            "id": "b",
+            "text": "Caffeine caches cannot be evicted programmatically by key",
+            "correct": false,
+            "feedback": "Caffeine supports O(1) `invalidate(key)` and `invalidateAll()`."
+          },
+          {
+            "id": "c",
+            "text": "Redis Pub/Sub automatically rewrites PostgreSQL rows",
+            "correct": false,
+            "feedback": "Pub/Sub only broadcasts ephemeral messages to connected subscribers."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Synchronizing Multi-Tier L1 & L2 Caches."
+      },
+      {
+        "id": "kc-synchronizing-multi-tier-2",
+        "question": "Regarding 'Why L2 Redis DEL leaves 39 other pods serving stale L1 Caffeine data', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "b",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          },
+          {
+            "id": "c",
+            "text": "Running 40 pods with in-process L1 Caffeine caches (TTL = 5 min, 82% hit rate) in front of L2 Redis Cluster (TTL = 30 min, 16% hit rate) and PostgreSQL 16 (2% miss) delivers…",
+            "correct": true,
+            "feedback": "Correct: Running 40 pods with in-process L1 Caffeine caches (TTL = 5 min, 82% hit rate) in front of L2 Redis Cluster (TTL = 30 min, 16% hit rate) and PostgreSQL 16 (2% miss) delivers…"
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Synchronizing Multi-Tier L1 & L2 Caches."
+      },
+      {
+        "id": "kc-synchronizing-multi-tier-3",
+        "question": "Regarding '5-minute checkout price mismatches and stale L1/L2 re-pins', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          },
+          {
+            "id": "b",
+            "text": "Two failure modes break checkout validation (<= 500 ms lag SLA): 1.",
+            "correct": true,
+            "feedback": "Correct: Two failure modes break checkout validation (<= 500 ms lag SLA): 1."
+          },
+          {
+            "id": "c",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Synchronizing Multi-Tier L1 & L2 Caches."
+      },
+      {
+        "id": "kc-synchronizing-multi-tier-4",
+        "question": "In a Principal/Staff interview discussing Synchronizing Multi-Tier L1 & L2 Caches under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "**The Core Idea (Beginner):** Running 40 pods with in-process L1 Caffeine caches (`TTL = 5 min`, `82%` hit rate) in front of L2 Redis Cluster (`TTL = 30 min`, `16%` hit rate) and PostgreSQL 16 (`2%` miss) delivers sub-millisecond reads.\n\n**How It Flows:** Think of Synchronizing Multi-Tier L1 & L2 Caches as a clear step-by-step chain: Pod 1 (Writer) → Postgres 16 → Redis L2 → Pods 2..40 (L1) → 40x Pod L1 (Caffeine).\n\n**Why Beginners Should Care:** Synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races.",
+      "spark": {
+        "summary": "Running 40 pods with in-process L1 Caffeine caches (`TTL = 5 min`, `82%` hit rate) in front of L2 Redis Cluster (`TTL = 30 min`, `16%` hit rate) and PostgreSQL 16 (`2%` miss) delivers sub-millisecond reads.",
+        "keyTakeaway": "Synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why L2 Redis DEL leaves 39 other pods serving stale L1 Caffeine data",
+          "eyebrow": "Beginner Path · Step 01",
+          "purpose": "The mechanism: understand how Why L2 Redis DEL leaves 39 other pods serving stale L1 Caffeine data works from first principles.",
+          "explanation": "Running 40 pods with in-process L1 Caffeine caches (`TTL = 5 min`, `82%` hit rate) in front of L2 Redis Cluster (`TTL = 30 min`, `16%` hit rate) and PostgreSQL 16 (`2%` miss) delivers sub-millisecond reads. However, when a merchant updates a price and the handling pod calls `redis.del(key)`, the other **39 pods** keep serving the old price from their local JVM memory for up to `5 minutes`.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "5-minute checkout price mismatches and stale L1/L2 re-pins",
+          "eyebrow": "Beginner Path · Step 02",
+          "purpose": "The problem: see what breaks without 5-minute checkout price mismatches and stale L1/L2 re-pins under real concurrency or scale.",
+          "explanation": "Two failure modes break checkout validation (`<= 500 ms` lag SLA): 1. **39-Pod L1 Drift**: Deleting Redis does not touch in-process Caffeine maps on peer pods. 2.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "L1/L2 Cache Desynchronization",
+            "title": "L2 Redis DEL Leaves Peer Pods Stale for 5 Minutes",
+            "actors": [
+              {
+                "id": "p1",
+                "label": "Pod 1 (Writer)"
+              },
+              {
+                "id": "pg",
+                "label": "Postgres 16"
+              },
+              {
+                "id": "l2",
+                "label": "Redis L2"
+              },
+              {
+                "id": "p2",
+                "label": "Pods 2..40 (L1)"
+              }
+            ],
+            "events": [
+              {
+                "from": "p1",
+                "to": "pg",
+                "label": "UPDATE price=v2 (ver=9)",
+                "status": "ok"
+              },
+              {
+                "from": "p1",
+                "to": "l2",
+                "label": "Naive: DEL key only",
+                "status": "warn"
+              },
+              {
+                "from": "p2",
+                "to": "p2",
+                "label": "Pods 2..40 serve v1 for 5 min!",
+                "status": "fail"
+              },
+              {
+                "from": "p1",
+                "to": "l2",
+                "label": "Fix: PUBLISH inv key:9 (<5ms)",
+                "status": "ok"
+              },
+              {
+                "from": "l2",
+                "to": "p2",
+                "label": "All 40 L1s evict in <=200ms",
+                "status": "ok"
+              }
+            ],
+            "summary": "Broadcasting invalidations over Redis Pub/Sub evicts all 40 L1 caches in <5-200ms, while version tokens block stale fills."
+          },
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Why fire-and-forget Pub/Sub alone fails during network blips",
+          "eyebrow": "Beginner Path · Step 03",
+          "purpose": "The problem: see what breaks without Why fire-and-forget Pub/Sub alone fails during network blips under real concurrency or scale.",
+          "explanation": "Redis Pub/Sub is fire-and-forget—if Pod 12 briefly disconnects or reconnects, it misses invalidation messages. Relying solely on Pub/Sub with a 5-minute L1 TTL still leaves Pod 12 stale for 5 minutes; and forgetting `l1Cache.invalidateAll()` on Pub/Sub reconnect preserves missed updates.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: Redis Pub/Sub Broadcast + Version Fencing + 30s L1 TTL",
+          "eyebrow": "Beginner Path · Step 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Achieve `<= 200 ms` invalidation p99 and bounded `<= 30 s` worst-case staleness: **Redis Pub/Sub Invalidation (`PUBLISH cache:inv <key>:<ver>`)**: Broadcasts price updates to all 40 pods in `< 5 ms`; each subscriber evicts/updates Caffeine if `cached.ver < ver`.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "cache-tier",
+            "eyebrow": "Synchronized L1 + L2 Architecture",
+            "title": "Version-Fenced Caffeine L1 + Redis L2 + Pub/Sub Bus",
+            "nodes": [
+              {
+                "label": "40x Pod L1 (Caffeine)",
+                "role": "30s+jitter TTL; 82% hit"
+              },
+              {
+                "label": "Redis Pub/Sub Bus",
+                "role": "Evicts all 40 L1s (<200ms)"
+              },
+              {
+                "label": "Redis L2 (Lua CAS)",
+                "role": "Version-fenced shared cache"
+              },
+              {
+                "label": "PostgreSQL 16 (price_version)",
+                "role": "Monotonic version source"
+              }
+            ],
+            "cards": [
+              {
+                "label": "<=200ms Fanout",
+                "detail": "Redis Pub/Sub notifies all 40 pods simultaneously without polling overhead."
+              },
+              {
+                "label": "Reconnect Invalidation",
+                "detail": "Flush L1 on Pub/Sub reconnect and bound L1 TTL to 30s as a self-healing safety net."
+              },
+              {
+                "label": "Version Fencing",
+                "detail": "Both L1 and L2 reject stale DB reads with version < latest committed version."
+              }
+            ],
+            "summary": "Pub/Sub fanout, 30s L1 TTLs, reconnect flushes, and monotonic version fencing eliminate multi-tier cache drift."
+          },
+          "level": "L3 · FOUNDATIONS"
+        }
+      ],
+      "finalSummary": "Synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races.",
+      "summary": "Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races."
+    },
+    "intermediate": {
+      "byteSummary": "**Core Mechanics:** Running 40 pods with in-process L1 Caffeine caches (`TTL = 5 min`, `82%` hit rate) in front of L2 Redis Cluster (`TTL = 30 min`, `16%` hit rate) and PostgreSQL 16 (`2%` miss) delivers sub-millisecond reads.\n\n**Visual & Structural Flow:** Depicts L2 Redis DEL Leaves Peer Pods Stale for 5 Minutes (Pod 1 (Writer) → Postgres 16 → Redis L2 → Pods 2..40 (L1)); Version-Fenced Caffeine L1 + Redis L2 + Pub/Sub Bus (40x Pod L1 (Caffeine) → Redis Pub/Sub Bus → Redis L2 (Lua CAS) → PostgreSQL 16 (price_version)).\n\n**Trade-Offs & Production:** Redis Pub/Sub is fire-and-forget—if Pod 12 briefly disconnects or reconnects, it misses invalidation messages. Achieve `<= 200 ms` invalidation p99 and bounded `<= 30 s` worst-case staleness: **Redis Pub/Sub Invalidation (`PUBLISH cache:inv <key>:<ver>`)**: Broadcasts price updates to all.\n\n**Failure Modes & Application:** Two-tier L1+L2 caching powers ultra-low-latency read paths: **E-Commerce Pricing & Promotions**: Keeps 80%+ hits in-process at `< 0.1 ms` while propagating price edits in `< 200 ms`.",
+      "spark": {
+        "summary": "Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1.",
+        "keyTakeaway": "Synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races."
+      },
+      "summary": "Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races."
+    },
+    "advanced": {
+      "byteSummary": "**Internals & Invariants (Advanced):** Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1.\n\n**Production Trade-Offs:** Redis Pub/Sub is fire-and-forget—if Pod 12 briefly disconnects or reconnects, it misses invalidation messages.\n\n**Failure Modes & Edge Cases:** Two-tier L1+L2 caching powers ultra-low-latency read paths: **E-Commerce Pricing & Promotions**: Keeps 80%+ hits in-process at `< 0.1 ms` while propagating price edits in `< 200 ms`.\n\n**Principal Takeaway:** Synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races.",
+      "spark": {
+        "summary": "Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1.",
+        "keyTakeaway": "Synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why L2 Redis DEL leaves 39 other pods serving stale L1 Caffeine data",
+          "eyebrow": "Advanced Path · Stage 01",
+          "purpose": "The mechanism: understand how Why L2 Redis DEL leaves 39 other pods serving stale L1 Caffeine data works from first principles.",
+          "explanation": "Running 40 pods with in-process L1 Caffeine caches (`TTL = 5 min`, `82%` hit rate) in front of L2 Redis Cluster (`TTL = 30 min`, `16%` hit rate) and PostgreSQL 16 (`2%` miss) delivers sub-millisecond reads. However, when a merchant updates a price and the handling pod calls `redis.del(key)`, the other **39 pods** keep serving the old price from their local JVM memory for up to `5 minutes`.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L4 · FUNDAMENTALS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "5-minute checkout price mismatches and stale L1/L2 re-pins",
+          "eyebrow": "Advanced Path · Stage 02",
+          "purpose": "The problem: see what breaks without 5-minute checkout price mismatches and stale L1/L2 re-pins under real concurrency or scale.",
+          "explanation": "Two failure modes break checkout validation (`<= 500 ms` lag SLA):\n\n1. **39-Pod L1 Drift**: Deleting Redis does not touch in-process Caffeine maps on peer pods.\n2. **Out-of-Order Stale Fill**: A concurrent DB read on Pod 7 fetching `v1` can populate L1/L2 *after* Pod 1 committed `v2` and broadcast invalidation.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "L1/L2 Cache Desynchronization",
+            "title": "L2 Redis DEL Leaves Peer Pods Stale for 5 Minutes",
+            "actors": [
+              {
+                "id": "p1",
+                "label": "Pod 1 (Writer)"
+              },
+              {
+                "id": "pg",
+                "label": "Postgres 16"
+              },
+              {
+                "id": "l2",
+                "label": "Redis L2"
+              },
+              {
+                "id": "p2",
+                "label": "Pods 2..40 (L1)"
+              }
+            ],
+            "events": [
+              {
+                "from": "p1",
+                "to": "pg",
+                "label": "UPDATE price=v2 (ver=9)",
+                "status": "ok"
+              },
+              {
+                "from": "p1",
+                "to": "l2",
+                "label": "Naive: DEL key only",
+                "status": "warn"
+              },
+              {
+                "from": "p2",
+                "to": "p2",
+                "label": "Pods 2..40 serve v1 for 5 min!",
+                "status": "fail"
+              },
+              {
+                "from": "p1",
+                "to": "l2",
+                "label": "Fix: PUBLISH inv key:9 (<5ms)",
+                "status": "ok"
+              },
+              {
+                "from": "l2",
+                "to": "p2",
+                "label": "All 40 L1s evict in <=200ms",
+                "status": "ok"
+              }
+            ],
+            "summary": "Broadcasting invalidations over Redis Pub/Sub evicts all 40 L1 caches in <5-200ms, while version tokens block stale fills."
+          },
+          "level": "L5 · APPLIED DESIGN"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Why fire-and-forget Pub/Sub alone fails during network blips",
+          "eyebrow": "Advanced Path · Stage 03",
+          "purpose": "The problem: see what breaks without Why fire-and-forget Pub/Sub alone fails during network blips under real concurrency or scale.",
+          "explanation": "Redis Pub/Sub is fire-and-forget—if Pod 12 briefly disconnects or reconnects, it misses invalidation messages. Relying solely on Pub/Sub with a 5-minute L1 TTL still leaves Pod 12 stale for 5 minutes; and forgetting `l1Cache.invalidateAll()` on Pub/Sub reconnect preserves missed updates.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 · APPLIED DESIGN"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: Redis Pub/Sub Broadcast + Version Fencing + 30s L1 TTL",
+          "eyebrow": "Advanced Path · Stage 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Achieve `<= 200 ms` invalidation p99 and bounded `<= 30 s` worst-case staleness:\n\n- **Redis Pub/Sub Invalidation (`PUBLISH cache:inv <key>:<ver>`)**: Broadcasts price updates to all 40 pods in `< 5 ms`; each subscriber evicts/updates Caffeine if `cached.ver < ver`.\n- **30s + Jitter L1 TTL + Reconnect Flush**: Cap L1 TTL at `30 s` (with jitter to avoid stampedes) and call `l1Cache.invalidateAll()` whenever the Pub/Sub client reconnects.\n- **Monotonic `price_version` Fencing**: Store `price_version` in Postgres; both L2 Redis (via Lua CAS) and L1 Caffeine reject any fill whose version is `<=` the known latest version.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "cache-tier",
+            "eyebrow": "Synchronized L1 + L2 Architecture",
+            "title": "Version-Fenced Caffeine L1 + Redis L2 + Pub/Sub Bus",
+            "nodes": [
+              {
+                "label": "40x Pod L1 (Caffeine)",
+                "role": "30s+jitter TTL; 82% hit"
+              },
+              {
+                "label": "Redis Pub/Sub Bus",
+                "role": "Evicts all 40 L1s (<200ms)"
+              },
+              {
+                "label": "Redis L2 (Lua CAS)",
+                "role": "Version-fenced shared cache"
+              },
+              {
+                "label": "PostgreSQL 16 (price_version)",
+                "role": "Monotonic version source"
+              }
+            ],
+            "cards": [
+              {
+                "label": "<=200ms Fanout",
+                "detail": "Redis Pub/Sub notifies all 40 pods simultaneously without polling overhead."
+              },
+              {
+                "label": "Reconnect Invalidation",
+                "detail": "Flush L1 on Pub/Sub reconnect and bound L1 TTL to 30s as a self-healing safety net."
+              },
+              {
+                "label": "Version Fencing",
+                "detail": "Both L1 and L2 reject stale DB reads with version < latest committed version."
+              }
+            ],
+            "summary": "Pub/Sub fanout, 30s L1 TTLs, reconnect flushes, and monotonic version fencing eliminate multi-tier cache drift."
+          },
+          "level": "L6 · SCALE & TRADE-OFFS"
+        },
+        {
+          "id": "05-system-design-applications",
+          "title": "Where synchronized L1/L2 caching is used at scale",
+          "eyebrow": "Advanced Path · Stage 05",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "Two-tier L1+L2 caching powers ultra-low-latency read paths:\n\n- **E-Commerce Pricing & Promotions**: Keeps 80%+ hits in-process at `< 0.1 ms` while propagating price edits in `< 200 ms`.\n- **Feature Flags & Routing Tables**: Uses Pub/Sub or SSE/gRPC streams to push rule changes fleet-wide.\n- **Auth Token Revocation Lists**: Broadcasts revoked `jti` IDs to all API gateway pods immediately.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L7 · STAFF / PRINCIPAL"
+        }
+      ],
+      "finalSummary": "Synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races.",
+      "summary": "Updating a price in Postgres and deleting L2 Redis leaves 39 other pods serving stale L1 Caffeine values for up to 5 minutes, and concurrent DB reads can re-pin stale data into L1.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, synchronize L1 and L2 caches by broadcasting invalidations over Redis Pub/Sub (with short 30–60s L1 TTLs as a safety net) and fencing L1/L2 writes with monotonic version tokens to prevent stale fill races."
+    }
+  },
+  "prerequisites": [
+    {
+      "title": "RESHADED Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Synchronizing Multi-Tier L1 & L2 Caches before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ]
+}

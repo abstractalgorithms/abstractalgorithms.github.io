@@ -1,0 +1,515 @@
+{
+  "id": "design-barrier-checkpoint-stream-engine",
+  "slug": "design-barrier-checkpoint-stream-engine",
+  "title": "Design a Fault-Tolerant Stateful Stream Processor with Barrier Checkpointing",
+  "problemType": "architecture",
+  "postType": "architecture",
+  "journeyFormat": "ARCH-BLUEPRINT",
+  "pedagogicalFramework": "ARCH-BLUEPRINT",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "Design a stateful stream processing engine (1M events/sec, 500 GB keyed state across 200 parallel tasks) with 30-second checkpoint intervals, <60s recovery MTTR, incremental S3 uploads, and resilience to backpressure stalls.",
+  "spark": {
+    "summary": "Inject Checkpoint Barriers at Kafka sources, snapshot local RocksDB state asynchronously via incremental SSTable delta uploads to S3, and switch to Unaligned Checkpoints if backpressure stalls alignment.",
+    "keyTakeaway": "When designing a high-state stream processor with 30-second checkpoints, combine asynchronous incremental RocksDB SSTable uploads with aligned-to-unaligned barrier fallback so neither 500 GB state nor backpressure stalls ingestion.",
+    "keyTakeawayByDepth": {
+      "beginner": "Inject Checkpoint Barriers at Kafka sources, snapshot local RocksDB state asynchronously via incremental SSTable delta uploads to S3, and switch to Unaligned Checkpoints if backpressure stalls alignment.",
+      "intermediate": "When designing a high-state stream processor with 30-second checkpoints, combine asynchronous incremental RocksDB SSTable uploads with aligned-to-unaligned barrier fallback so neither 500 GB state nor backpressure stalls ingestion.",
+      "advanced": "When designing a high-state stream processor with 30-second checkpoints, combine asynchronous incremental RocksDB SSTable uploads with aligned-to-unaligned barrier fallback so neither 500 GB state nor backpressure stalls ingestion."
+    },
+    "byteSummary": "Uploading 500 GB of keyed state to S3 every 30 seconds would require 16.7 GB/s of sustained network bandwidth—and pausing 1M events/sec during each backup would cause constant consumer lag spikes.\n\nThe engine solves this with Asynchronous Barrier Snapshotting + Incremental RocksDB Checkpoints: (1) Every 30 seconds, the Checkpoint Coordinator tells Kafka Sources to record their partition offsets and inject `Barrier(N)` into the stream; (2) Operators align barriers (or spill in-flight buffers via Unaligned Checkpoints if backpressure exceeds a 5s alignment timeout), trigger a fast local RocksDB `checkpoint()` using zero-copy hardlinks, and immediately resume processing events; (3) Background I/O threads upload only *newly created* SSTables (~200–500 MB/30s instead of 500 GB) to S3.\n\nOnce all 200 tasks ack Checkpoint `N`, the Coordinator commits the metadata manifest atomically. On task failure, workers restore from the latest completed S3 manifest + delta SSTables and rewind Kafka to the exact checkpointed offsets.",
+    "byteSummaryByDepth": {
+      "beginner": "Inject Checkpoint Barriers at Kafka sources, snapshot local RocksDB state asynchronously via incremental SSTable delta uploads to S3, and switch to Unaligned Checkpoints if backpressure stalls…",
+      "intermediate": "Uploading 500 GB of keyed state to S3 every 30 seconds would require 16.7 GB/s of sustained network bandwidth—and pausing 1M events/sec during each backup would cause constant consumer lag spikes.",
+      "advanced": "Uploading 500 GB of keyed state to S3 every 30 seconds would require 16.7 GB/s of sustained network bandwidth—and pausing 1M events/sec during each backup would cause constant consumer lag spikes.\n\nThe engine solves this with Asynchronous Barrier Snapshotting + Incremental RocksDB Checkpoints: (1) Every 30 seconds, the Checkpoint Coordinator tells Kafka Sources to record their partition offsets and inject `Barrier(N)` into the stream; (2) Operators align barriers (or spill in-flight buffers via Unaligned Checkpoints if backpressure exceeds a 5s alignment timeout), trigger a fast local RocksDB `checkpoint()` using zero-copy hardlinks, and immediately resume processing events; (3) Background I/O threads upload only *newly created* SSTables (~200–500 MB/30s instead of 500 GB) to S3.\n\nOnce all 200 tasks ack Checkpoint `N`, the Coordinator commits the metadata manifest atomically. On task failure, workers restore from the latest completed S3 manifest + delta SSTables and rewind Kafka to the exact checkpointed offsets."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "stage-1-requirements-estimations",
+      "key": "01",
+      "eyebrow": "ARCH-BLUEPRINT · 01",
+      "title": "R & E · Requirements, State Volume & Incremental Upload Math",
+      "level": "L5 · CORE",
+      "blocks": [
+        {
+          "id": "stage-1-requirements-estimations-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Illustrative Sizing: A full 500 GB upload every 30s needs `500 GB / 30s = 16.7 GB/s` (~133 Gbps) of S3 egress!"
+          }
+        },
+        {
+          "id": "stage-1-requirements-estimations-2-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "When designing a high-state stream processor with 30-second checkpoints, combine asynchronous incremental RocksDB SSTable uploads with aligned-to-unaligned barrier fallback so neither 500 GB state nor backpressure stalls ingestion."
+          }
+        },
+        {
+          "id": "stage-1-requirements-estimations-3-diagram",
+          "type": "structured-diagram",
+          "title": "Full 500 GB Snapshot (16.7 GB/s) vs. Incremental SSTable Deltas (~1 GB/30s)",
+          "payload": {
+            "spec": {
+              "kind": "behavior-transition",
+              "eyebrow": "Incremental Checkpoint Math",
+              "title": "Full 500 GB Snapshot (16.7 GB/s) vs. Incremental SSTable Deltas (~1 GB/30s)",
+              "before": {
+                "label": "Full Synchronous Backup",
+                "metrics": [
+                  "500 GB uploaded every 30s",
+                  "16.7 GB/s S3 saturation",
+                  "Processing stalls during upload"
+                ]
+              },
+              "after": {
+                "label": "Async Incremental RocksDB",
+                "metrics": [
+                  "Hardlink local snapshot (<10 ms)",
+                  "Upload ~1 GB new SSTables/30s",
+                  "Zero pause on event path"
+                ]
+              },
+              "imageUrl": "/diagrams/design-barrier-checkpoint-stream-engine/sections/stage-1-requirements-estimations/medium.png"
+            }
+          }
+        },
+        {
+          "id": "stage-1-requirements-estimations-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- With Incremental RocksDB Checkpoints, only MemTable flushes and compactions since Checkpoint `N-1` create new SSTables.\n- At 1M events/sec (~200 MB/s raw, ~20 MB/s dirty state churn after window aggregation), 30s of delta SSTables is only `~600 MB–1.5 GB` cluster-wide (~3–8 MB per task)—uploading in <1 second!"
+          }
+        },
+        {
+          "id": "stage-1-requirements-estimations-5-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "If a task crashes, recovery downloads its ~2.5 GB of referenced SSTables in parallel across 200 tasks (~2.5 GB / 500 MB/s NIC = 5 seconds per task) and replays at most 30s of Kafka events, hitting <60s MTTR easily."
+          }
+        }
+      ]
+    },
+    {
+      "id": "stage-2-storage-schema-manifest",
+      "key": "02",
+      "eyebrow": "ARCH-BLUEPRINT · 02",
+      "title": "S · Storage: RocksDB Hardlinks & Shared S3 State Registry",
+      "level": "L5 · CORE",
+      "blocks": [
+        {
+          "id": "stage-2-storage-schema-manifest-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Each task tracks `shared_sstables` already in S3. Checkpoint `N` only uploads `new_sstables` and writes a compact metadata manifest listing `(sstable_id → s3_uri)` plus Kafka offsets. A **Shared State Registry** reference-counts every S3 SSTable across retained checkpoints."
+          }
+        },
+        {
+          "id": "stage-2-storage-schema-manifest-2-diagram",
+          "type": "structured-diagram",
+          "title": "Checkpoint Manifest → Shared SSTable Refcounts → S3 Objects",
+          "payload": {
+            "spec": {
+              "kind": "tree-index",
+              "eyebrow": "Incremental S3 Registry",
+              "title": "Checkpoint Manifest → Shared SSTable Refcounts → S3 Objects",
+              "levels": [
+                {
+                  "label": "Checkpoint N Manifest",
+                  "detail": "Kafka offsets + SSTable ID list"
+                },
+                {
+                  "label": "Shared State Registry",
+                  "detail": "Refcount per immutable SSTable"
+                },
+                {
+                  "label": "S3 Object Store",
+                  "detail": "GC only when refcount == 0"
+                }
+              ],
+              "imageUrl": "/diagrams/design-barrier-checkpoint-stream-engine/sections/stage-2-storage-schema-manifest/medium.png"
+            }
+          }
+        },
+        {
+          "id": "stage-2-storage-schema-manifest-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "When RocksDB compacts SSTable `0042.sst` locally, Checkpoint `N-1` in S3 may still reference `0042.sst`! The Shared State Registry keeps `0042.sst` alive in S3 until Checkpoint `N-1` expires and its refcount drops to zero."
+          }
+        },
+        {
+          "id": "stage-2-storage-schema-manifest-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Explains how reference-counted SSTables prevent deleting files still needed by older checkpoints."
+          }
+        }
+      ]
+    },
+    {
+      "id": "stage-3-high-level-architecture",
+      "key": "03",
+      "eyebrow": "ARCH-BLUEPRINT · 03",
+      "title": "H & A · Barrier Injection, Alignment & Two-Phase Sink Commit",
+      "level": "L5 · CORE",
+      "blocks": [
+        {
+          "id": "stage-3-high-level-architecture-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Each Source records its current Kafka partition offsets, snapshots nothing else, and injects `Barrier(N)` into all downstream partitions. Stateful operators align `Barrier(N)` across input channels, hardlink RocksDB, forward `Barrier(N)` downstream, and upload delta SSTables asynchronously."
+          }
+        },
+        {
+          "id": "stage-3-high-level-architecture-2-diagram",
+          "type": "structured-diagram",
+          "title": "Coordinator → Source Barrier → Operator Hardlink + Async S3 → Sink Commit",
+          "payload": {
+            "spec": {
+              "kind": "sequence-timeline",
+              "eyebrow": "Checkpoint Epoch N",
+              "title": "Coordinator → Source Barrier → Operator Hardlink + Async S3 → Sink Commit",
+              "actors": [
+                {
+                  "id": "crd",
+                  "label": "Coordinator"
+                },
+                {
+                  "id": "src",
+                  "label": "Kafka Source"
+                },
+                {
+                  "id": "op",
+                  "label": "RocksDB Operator"
+                },
+                {
+                  "id": "s3",
+                  "label": "S3 + Sink"
+                }
+              ],
+              "steps": [
+                {
+                  "from": "crd",
+                  "to": "src",
+                  "label": "TriggerCheckpoint(N)"
+                },
+                {
+                  "from": "src",
+                  "to": "op",
+                  "label": "Record offsets + inject Barrier(N)"
+                },
+                {
+                  "from": "op",
+                  "to": "s3",
+                  "label": "Hardlink RocksDB + async delta upload"
+                },
+                {
+                  "from": "crd",
+                  "to": "s3",
+                  "label": "NotifyComplete(N) → commit sink TX"
+                }
+              ],
+              "imageUrl": "/diagrams/design-barrier-checkpoint-stream-engine/sections/stage-3-high-level-architecture/medium.png"
+            }
+          }
+        },
+        {
+          "id": "stage-3-high-level-architecture-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "For **end-to-end exactly-once** to an external Kafka/Iceberg sink, sinks buffer outputs in a pre-committed transaction during epoch `N` and commit atomically only when the Coordinator broadcasts `NotifyCheckpointComplete(N)` after all 200 tasks succeed."
+          }
+        },
+        {
+          "id": "stage-3-high-level-architecture-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Traces end-to-end exactly-once semantics from Kafka Source through RocksDB to downstream sinks."
+          }
+        }
+      ]
+    },
+    {
+      "id": "stage-4-detailed-design-unaligned-fallback",
+      "key": "04",
+      "eyebrow": "ARCH-BLUEPRINT · 04",
+      "title": "D · Detailed Design: Unaligned Checkpoints Under Backpressure",
+      "level": "L5 · CORE",
+      "blocks": [
+        {
+          "id": "stage-4-detailed-design-unaligned-fallback-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Under heavy backpressure, waiting for `Barrier(N)` to crawl through full TCP/Netty buffers can exceed the 30s checkpoint timeout! Enabling **Unaligned Checkpoints** with `aligned_timeout = 5s` lets the operator flip immediately if alignment stalls >5s: `Barrier(N)` overtakes the input/output buffers and the operator persists those in-flight buffers into S3 alongside RocksDB state."
+          }
+        },
+        {
+          "id": "stage-4-detailed-design-unaligned-fallback-2-diagram",
+          "type": "structured-diagram",
+          "title": "Aligned Barrier (<5s) → Backpressure Stall → Unaligned Spill → Committed",
+          "payload": {
+            "spec": {
+              "kind": "state-machine",
+              "eyebrow": "Adaptive Barrier Mode",
+              "title": "Aligned Barrier (<5s) → Backpressure Stall → Unaligned Spill → Committed",
+              "states": [
+                {
+                  "id": "aln",
+                  "label": "Aligned Wait",
+                  "tone": "good"
+                },
+                {
+                  "id": "una",
+                  "label": "Unaligned Spill (5s+)",
+                  "tone": "warn"
+                },
+                {
+                  "id": "up",
+                  "label": "Async S3 Delta Upload",
+                  "tone": "info"
+                },
+                {
+                  "id": "done",
+                  "label": "Epoch N Committed",
+                  "tone": "good"
+                }
+              ],
+              "transitions": [
+                {
+                  "from": "aln",
+                  "to": "up",
+                  "label": "all barriers < 5s"
+                },
+                {
+                  "from": "aln",
+                  "to": "una",
+                  "label": "stall > 5s"
+                },
+                {
+                  "from": "una",
+                  "to": "up",
+                  "label": "snapshot + buffers"
+                },
+                {
+                  "from": "up",
+                  "to": "done",
+                  "label": "200/200 acks"
+                }
+              ],
+              "imageUrl": "/diagrams/design-barrier-checkpoint-stream-engine/sections/stage-4-detailed-design-unaligned-fallback/medium.png"
+            }
+          }
+        },
+        {
+          "id": "stage-4-detailed-design-unaligned-fallback-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "When backpressure clears, subsequent checkpoints automatically revert to lightweight Aligned mode—giving you low S3 overhead in steady state and guaranteed checkpoint completion under load spikes."
+          }
+        },
+        {
+          "id": "stage-4-detailed-design-unaligned-fallback-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Prevents checkpoint timeouts when a downstream sink slows down and stalls barrier alignment."
+          }
+        }
+      ]
+    },
+    {
+      "id": "stage-5-evaluation-assumptions-glossary",
+      "key": "05",
+      "eyebrow": "ARCH-BLUEPRINT · 05",
+      "title": "E & D · Evaluation, Assumptions, Limitations & Glossary",
+      "level": "L5 · CORE",
+      "blocks": [
+        {
+          "id": "stage-5-evaluation-assumptions-glossary-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Assumptions & Limitations: Incremental delta size (~1 GB/30s) assumes typical window/keyed churn (~10% dirty state/min). If RocksDB triggers a massive full-level compaction across all 500 GB simultaneously, newly written compacted SSTables can cause a temporary spike in incremental upload volume—pacing compaction bandwidth avoids S3 bursts."
+          }
+        },
+        {
+          "id": "stage-5-evaluation-assumptions-glossary-2-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Glossary: Barrier Alignment (waiting for Barrier N across all input channels before snapshotting); Unaligned Checkpoint (persisting in-flight channel buffers to bypass backpressure); Incremental Checkpoint (uploading only new immutable RocksDB SSTables); Two-Phase Commit Sink (committing external outputs only on `NotifyCheckpointComplete`)."
+          }
+        },
+        {
+          "id": "stage-5-evaluation-assumptions-glossary-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Documents recovery bandwidth limits, compaction churn, and streaming terminology."
+          }
+        },
+        {
+          "id": "stage-5-evaluation-assumptions-glossary-4-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Deep-dive posts to read next",
+                "answer": "**[Chandy Lamport Global Snapshots](/concept/chandy-lamport-global-snapshots)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "stage-5-evaluation-assumptions-glossary-5-summary",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "When designing a high-state stream processor with 30-second checkpoints, combine asynchronous incremental RocksDB SSTable uploads with aligned-to-unaligned barrier fallback so neither 500 GB state nor backpressure stalls ingestion.",
+            "highlights": [
+              "Uploading 500 GB of keyed state to S3 every 30 seconds would require 16.7 GB/s of sustained network bandwidth—and pausing 1M events/sec during each backup would cause constant consumer lag spikes."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "kc-1",
+        "question": "Why does an incremental RocksDB checkpoint create OS hardlinks (`DB::CreateCheckpoint`) instead of copying 2.5 GB of state files per task?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Because SSTables are immutable, hardlinks capture a point-in-time view in <5 ms with zero disk copy so event processing resumes immediately.",
+            "correct": true,
+            "feedback": "Correct! Hardlinks let background threads upload delta SSTables asynchronously without blocking operator threads."
+          },
+          {
+            "id": "b",
+            "text": "Because Linux does not support copying files larger than 1 GB.",
+            "correct": false,
+            "feedback": "Linux supports arbitrarily large file copies; hardlinks avoid the I/O latency."
+          },
+          {
+            "id": "c",
+            "text": "To delete the Kafka topic offsets.",
+            "correct": false,
+            "feedback": "Offsets are recorded separately in the checkpoint manifest."
+          },
+          {
+            "id": "d",
+            "text": "Because S3 stores hardlinks directly.",
+            "correct": false,
+            "feedback": "S3 stores uploaded SSTable objects; hardlinks protect local files during upload."
+          }
+        ],
+        "explanation": "Immutable SSTables enable instant hardlink snapshots and asynchronous S3 delta uploads."
+      },
+      {
+        "id": "kc-2",
+        "question": "What is the role of the Shared State Registry reference counter in incremental S3 checkpointing?",
+        "options": [
+          {
+            "id": "a",
+            "text": "It ensures an S3 SSTable compacted away locally is NOT deleted from S3 while an older retained checkpoint still references it.",
+            "correct": true,
+            "feedback": "Correct! Deleting a compacted SSTable prematurely would corrupt older retained checkpoints."
+          },
+          {
+            "id": "b",
+            "text": "It encrypts Kafka barriers.",
+            "correct": false,
+            "feedback": "TLS encrypts network streams; the registry tracks SSTable lifetimes."
+          },
+          {
+            "id": "c",
+            "text": "It counts how many events arrived per second.",
+            "correct": false,
+            "feedback": "Refcounts track retained checkpoint references per SSTable."
+          },
+          {
+            "id": "d",
+            "text": "It forces Unaligned Checkpoints on every run.",
+            "correct": false,
+            "feedback": "Refcounting works identically for both Aligned and Unaligned checkpoints."
+          }
+        ],
+        "explanation": "Reference counting guarantees safe garbage collection of obsolete SSTables across overlapping incremental manifests."
+      },
+      {
+        "id": "kc-3",
+        "question": "How does a Two-Phase Commit (2PC) sink guarantee end-to-end exactly-once output across checkpoint failures?",
+        "options": [
+          {
+            "id": "a",
+            "text": "It writes epoch `N` records into an uncommitted transaction and commits only upon receiving `NotifyCheckpointComplete(N)` from the Coordinator.",
+            "correct": true,
+            "feedback": "Correct! If a task crashes before Checkpoint N completes, the uncommitted transaction aborts and replays cleanly."
+          },
+          {
+            "id": "b",
+            "text": "It disables S3 uploads completely.",
+            "correct": false,
+            "feedback": "S3 checkpoints are still required to recover operator state."
+          },
+          {
+            "id": "c",
+            "text": "It deduplicates every record in browser localStorage.",
+            "correct": false,
+            "feedback": "Stream sinks run server-side."
+          },
+          {
+            "id": "d",
+            "text": "It drops all events arriving during checkpointing.",
+            "correct": false,
+            "feedback": "Events continue flowing without drops."
+          }
+        ],
+        "explanation": "Tying sink transaction commits to `NotifyCheckpointComplete(N)` aligns external side effects with internal state."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "Keep a 1M-event/sec stream processor fault-tolerant by injecting Checkpoint Barriers, hardlinking RocksDB state, and uploading only changed files to S3.",
+      "keyTakeaway": "When checkpointing large streaming state without pausing traffic, upload only newly changed RocksDB files asynchronously after Checkpoint Barriers pass.",
+      "byteSummary": "Instead of uploading 500 GB every 30 seconds, tasks hardlink local RocksDB files in milliseconds and upload only the new SSTables to S3 while events keep flowing."
+    },
+    "intermediate": {
+      "summary": "Combine Kafka Barrier injection, async incremental RocksDB SSTable uploads with S3 refcounting, Aligned-to-Unaligned fallback, and 2PC sinks.",
+      "keyTakeaway": "When designing a stateful stream processor for <60s MTTR, pair incremental RocksDB S3 checkpoints with 5s Aligned-to-Unaligned barrier fallback.",
+      "byteSummary": "Incremental RocksDB hardlinks cut 30s uploads from 500 GB to ~1 GB, S3 refcounting protects shared SSTables, and Unaligned fallback prevents backpressure timeouts."
+    },
+    "advanced": {
+      "summary": "Asynchronous Barrier Snapshotting with 5s alignment timeout → Unaligned Chandy-Lamport buffer spill, Shared State Registry GC, and 2PC sink commits.",
+      "keyTakeaway": "When operating 500 GB+ stateful streaming DAGs at 1M+ events/sec, bound compaction bursts, refcount shared S3 SSTables, and enable adaptive Unaligned fallback.",
+      "byteSummary": "Pairing zero-copy RocksDB hardlinks, Shared State Registry refcounting, 5s Aligned-to-Unaligned fallback, and 2PC `NotifyCheckpointComplete` commits achieves <60s MTTR and end-to-end exactly-once."
+    }
+  },
+  "prerequisites": [
+    {
+      "title": "Chandy-Lamport Global Snapshots",
+      "summary": "Know how FIFO Markers capture consistent cuts and why Unaligned Checkpoints persist in-flight buffers."
+    },
+    {
+      "title": "RocksDB Incremental SSTables",
+      "summary": "Understand that immutable SSTables let incremental checkpoints upload only *newly flushed* files rather than all 500 GB every 30s."
+    }
+  ]
+}

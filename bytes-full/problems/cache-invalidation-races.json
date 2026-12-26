@@ -1,0 +1,200 @@
+{
+  "id": "cache-invalidation-races",
+  "slug": "cache-invalidation-races",
+  "title": "Solving Dual-Write Cache Invalidation Races",
+  "problemType": "architecture",
+  "postType": "system-design",
+  "journeyFormat": "RESHADED",
+  "pedagogicalFramework": "RESHADED",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "medium",
+  "prompt": "Eliminate stale-cache poisoning caused by concurrent database writes and cache-aside read misses — comparing delete-on-write, delayed double-delete, versioned CAS updates, and CDC binlog-driven invalidation.",
+  "spark": {
+    "summary": "Even in simple cache-aside setups, an unlucky interleaving between a slow cache-miss reader and a concurrent writer can permanently plant an old value into Redis until its TTL expires.",
+    "keyTakeaway": "Always update the database first and **delete** (not overwrite) the cache key — then bound the remaining read/write race with short safety TTLs, delayed double-delete, versioned CAS, or CDC invalidation.",
+    "keyTakeawayByDepth": {
+      "beginner": "When you update a record in the database, throw away the cached copy instead of editing it — that prevents two updates from saving out of order.",
+      "intermediate": "Trace the classic read-miss/write race (`A reads old → B writes new + deletes → A writes old back`), and close it with delayed double-delete or short TTLs.",
+      "advanced": "Eliminate application-level dual-write races altogether using **versioned CAS** in Redis Lua or **CDC binlog/WAL tailing** (Debezium → Kafka → invalidator)."
+    },
+    "byteSummary": "**The hidden bug:** Writer updates DB and deletes cache, yet a *slow reader* that already read the old value writes that stale value back into Redis seconds later.\n\n**Practical fixes:** Update DB → delete cache → short TTL safety net. For stricter freshness, add **delayed double-delete**, **versioned CAS**, or **CDC log-driven invalidation**.\n\n**Golden rule:** Never expect two separate network calls (DB + Redis) to be atomic without a log or version token.",
+    "byteSummaryByDepth": {
+      "beginner": "**Analogy:** Two roommates updating a fridge note — throwing away the old note is safer than letting a slow pen overwrite the new one.",
+      "intermediate": "**Order:** Always `UPDATE DB` first, then `DEL cache`. Never `DEL cache` first under heavy read load.",
+      "advanced": "**Strongest guarantees:** Monotonic version checks in Redis Lua (`if new_ver > cur_ver`) or transactional outbox + CDC invalidation."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "cir-01-race",
+      "key": "01",
+      "eyebrow": "CACHE INVALIDATION · 01 — THE RACE",
+      "title": "How a slow reader poisons your cache with stale data",
+      "level": "L5 · MECHANICS",
+      "blocks": [
+        {
+          "id": "cir-01-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Cache invalidation is famously hard because databases and caches do not share a single transaction. Even if every service follows `update DB → delete cache` faithfully, network delays and thread pauses allow a concurrent reader to sneak an obsolete value right back into Redis."
+          }
+        },
+        {
+          "id": "cir-01-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Alice takes a photo of a menu (**reads $10**). While walking back to pin it on the board, the manager updates the menu to **$12** and clears the board. Alice arrives late and pins her old **$10** photo right back up."
+          }
+        },
+        {
+          "id": "cir-01-seq",
+          "type": "mermaid",
+          "title": "The classic read-miss vs. write race",
+          "payload": {
+            "ariaLabel": "Sequence diagram showing stale cache write-back race",
+            "code": "sequenceDiagram\n  participant A as Slow Reader A\n  participant C as Redis Cache\n  participant D as Primary DB\n  participant B as Writer B\n  A->>C: GET item (MISS)\n  A->>D: SELECT price -> $10\n  B->>D: UPDATE price = $12\n  B->>C: DEL item (OK)\n  Note over A: Stalled briefly\n  A->>C: SET item = $10 (STALE POISON!)"
+          }
+        },
+        {
+          "id": "cir-01-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "In the sequence above, why did the old `$10` price stay stuck in Redis after Writer B updated the DB to `$12`?",
+            "options": [
+              { "id": "cirq1-a", "text": "Reader A fetched `$10` *before* B's write, stalled, and executed `SET $10` *after* B's `DEL`.", "correct": true, "feedback": "Without version checks or double-delete, the late `SET` overwrites the invalidation." },
+              { "id": "cirq1-b", "text": "Because PostgreSQL failed to commit the `$12` update.", "correct": false, "feedback": "The DB holds the true `$12`; only the cache holds stale `$10`." }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cir-02-fixes",
+      "key": "02",
+      "eyebrow": "CACHE INVALIDATION · 02 — DEFENSES",
+      "title": "Comparing double-delete, versioned CAS, and CDC",
+      "level": "L6 · HARDENING",
+      "blocks": [
+        {
+          "id": "cir-02-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Different workflows tolerate different windows of staleness. Rather than over-engineering every key, match the invalidation strategy to how costly a brief stale read actually is for your business."
+          }
+        },
+        {
+          "id": "cir-02-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Put a **timestamp/version sticker** on every menu photo (`v2`). The bulletin board refuses to accept any photo with a lower version number than the one already posted."
+          }
+        },
+        {
+          "id": "cir-02-table",
+          "type": "table",
+          "title": "Invalidation strategies & trade-offs",
+          "payload": {
+            "columns": ["Strategy", "Closes Race?", "Complexity", "Best Fit"],
+            "rows": [
+              ["Update DB → DEL + Short TTL", "Bounded by TTL", "Very Low", "Feeds, profiles, general reads"],
+              ["Delayed Double-Delete", "Mostly (after delay)", "Low", "Moderate freshness without CDC"],
+              ["Versioned CAS (Redis Lua)", "Yes (rejects older `ver`)", "Medium", "Pricing, balances, strict ordering"],
+              ["CDC Binlog/WAL → Kafka → DEL", "Decoupled & durable", "High", "Large microservices platforms"]
+            ],
+            "highlightRowIndex": 2
+          }
+        },
+        {
+          "id": "cir-02-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Explain **why Update-DB-then-DEL still needs a TTL**: if the `DEL` RPC fails after the DB commits, the cache stays stale indefinitely. A bounded TTL guarantees self-healing even on dropped network calls."
+          }
+        },
+        {
+          "id": "cir-02-code",
+          "type": "code",
+          "depth": "intermediate",
+          "payload": {
+            "language": "python",
+            "title": "Version-guarded cache write (Redis Lua logic)",
+            "code": "# Reject stale cache refills whose DB version is older than what Redis already holds\nLUA_SET_IF_NEWER = \"\"\"\nlocal cur_ver = tonumber(redis.call('HGET', KEYS[1], 'ver') or '-1')\nlocal new_ver = tonumber(ARGV[2])\nif new_ver > cur_ver then\n    redis.call('HSET', KEYS[1], 'val', ARGV[1], 'ver', ARGV[2])\n    redis.call('EXPIRE', KEYS[1], ARGV[3])\n    return 1\nend\nreturn 0\n\"\"\""
+          }
+        },
+        {
+          "id": "cir-02-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              { "tag": "Related Posts", "question": "Deep-dive posts to read next", "answer": "Problems: **[Cache Stampede Shield](/problems/design-cache-stampede)** · **[Design a High-Concurrency Cache](/problems/design-cache)** · Concepts: **[Caching](/concept/caching)**" }
+            ]
+          }
+        },
+        {
+          "id": "cir-02-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "How does **versioned CAS** inside Redis Lua permanently stop a slow reader from writing stale data?",
+            "options": [
+              { "id": "cirq2-a", "text": "It only applies `SET` if the incoming row version is strictly newer than the version currently stored in Redis.", "correct": true, "feedback": "Monotonic versions make out-of-order cache writes safe and idempotent." },
+              { "id": "cirq2-b", "text": "It deletes the entire PostgreSQL table on conflict.", "correct": false, "feedback": "Only stale cache updates are discarded." }
+            ]
+          }
+        },
+        {
+          "id": "cir-02-summary",
+          "type": "summary-card",
+          "payload": {
+            "eyebrow": "30-SECOND SUMMARY",
+            "body": "Always **update DB first, then delete the cache** with a safety TTL. When stale-read races matter, upgrade to **delayed double-delete**, **versioned CAS in Redis Lua**, or **CDC log-driven invalidation**.",
+            "highlights": [
+              "Never assume two separate network writes (DB + Redis) are atomic",
+              "Version tokens make late retries harmless"
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "question": "In cache-aside, which operation order is safer under concurrent reads?",
+        "options": [
+          { "id": "cirkc-b-1", "text": "Update DB first, then delete cache.", "correct": true, "feedback": "Reduces the race window to rare slow read-misses rather than every concurrent write." },
+          { "id": "cirkc-b-2", "text": "Delete cache first, wait 500ms, then update DB.", "correct": false, "feedback": "Guarantees readers refill stale DB data during that 500ms gap." }
+        ]
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "Why does Update-DB-then-DEL still require a short safety TTL on cache keys?",
+        "answer": "If the `DEL` call fails after the DB transaction commits, the TTL ensures stale values expire automatically instead of persisting forever."
+      }
+    ],
+    "exercises": [
+      {
+        "id": "ex-cir-cas",
+        "depth": "intermediate",
+        "title": "Sketch a version-guarded Redis SET Lua script",
+        "prompt": "Write the pseudocode/Lua check ensuring Redis only stores `(value, version)` if `version > existing_version` (or if the key does not exist).",
+        "reviewQuestions": [
+          "What happens when a delete tombstones the key before the slow reader arrives?",
+          "Why must you keep a short TTL on the version key too?"
+        ]
+      }
+    ]
+  }
+}

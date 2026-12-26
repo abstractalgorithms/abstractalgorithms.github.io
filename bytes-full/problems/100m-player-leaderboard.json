@@ -1,0 +1,858 @@
+{
+  "id": "100m-player-leaderboard",
+  "slug": "100m-player-leaderboard",
+  "title": "Design a 100M-Player Distributed Leaderboard at 200K Writes/Sec",
+  "problemType": "system-design",
+  "postType": "system-design",
+  "journeyFormat": "RESHADED",
+  "pedagogicalFramework": "RESHADED",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "Design a real-time distributed leaderboard for 100,000,000 active players sustaining 200,000 score updates/sec and serving getTopK(100) and getPlayerRank(userId) in < 20 ms p99 with deterministic tie-breaking and zero-downtime season resets.",
+  "spark": {
+    "summary": "A single Redis ZSET holding 100M players consumes ~14 GB RAM and saturates one CPU core at ~80K ops/s, causing multi-second RDB fork pauses and dropped score updates. Sharding by `userId % 16`, buffering writes through a `userId`-partitioned Kafka WAL, caching a 16-shard Min-Heap Top-100 for 500 ms, and serving tail ranks from a Score-Range Prefix Histogram holds `getTopK(100)` and `getPlayerRank(userId)` under 20 ms p99.",
+    "keyTakeaway": "When a single sorted set hits its single-core CPU ceiling and stalls on 14 GB memory snapshots, shard players by user ID across 16 instances, serve Top-100 from a 500 ms merged cache, and estimate tail ranks in O(1) from a score-range histogram instead of scanning all shards.",
+    "keyTakeawayByDepth": {
+      "beginner": "A single Redis ZSET holding 100M players consumes ~14 GB RAM and saturates one CPU core at ~80K ops/s, causing multi-second RDB fork pauses and dropped score updates. Sharding by `userId % 16`, buffering writes through a `userId`-partitioned Kafka WAL, caching a 16-shard Min-Heap Top-100 for 500 ms, and serving tail ranks from a Score-Range Prefix Histogram holds `getTopK(100)` and `getPlayerRank(userId)` under 20 ms p99.",
+      "intermediate": "When a single sorted set hits its single-core CPU ceiling and stalls on 14 GB memory snapshots, shard players by user ID across 16 instances, serve Top-100 from a 500 ms merged cache, and estimate tail ranks in O(1) from a score-range histogram instead of scanning all shards.",
+      "advanced": "When a single sorted set hits its single-core CPU ceiling and stalls on 14 GB memory snapshots, shard players by user ID across 16 instances, serve Top-100 from a 500 ms merged cache, and estimate tail ranks in O(1) from a score-range histogram instead of scanning all shards."
+    },
+    "byteSummary": "Putting 100,000,000 players into one Redis Sorted Set (`ZSET`) breaks in three ways: 100M skip-list + hash entries consume ~14 GB RAM, 200,000 `ZADD`s/sec exceed a single Redis thread's ~80-100K ops/sec ceiling, and `BGSAVE` `fork()` page-table copies trigger multi-second latency spikes.\n\nSharding across `K = 16` Redis instances by `userId % 16` drops per-shard load to **12,500 writes/sec** and **~875 MB RAM**—leaving 6x CPU headroom and sub-10 ms RDB forks. A `userId`-partitioned Kafka log absorbs bursts and pipelines 100 `ZADD`s per network syscall.\n\nFor reads: `getTopK(100)` runs a background 16-shard `ZREVRANGE 0 99` scatter-gather every **500 ms**, merges 1,600 entries in a Min-Heap in <0.5 ms, and serves 100K reads/sec from cache. For `getPlayerRank(userId)`, players in the **Top 10,000** get exact ranks from a merged snapshot, while the remaining 99.99M players read an **O(1) Score-Range Prefix Histogram** (<0.1% variance) instead of scanning 16 shards.",
+    "byteSummaryByDepth": {
+      "beginner": "A single Redis ZSET holding 100M players consumes ~14 GB RAM and saturates one CPU core at ~80K ops/s, causing multi-second RDB fork pauses and dropped score updates.",
+      "intermediate": "Putting 100,000,000 players into one Redis Sorted Set (`ZSET`) breaks in three ways: 100M skip-list + hash entries consume ~14 GB RAM, 200,000 `ZADD`s/sec exceed a single Redis thread's ~80-100K ops/sec ceiling, and `BGSAVE` `fork()` page-table copies trigger…",
+      "advanced": "Putting 100,000,000 players into one Redis Sorted Set (`ZSET`) breaks in three ways: 100M skip-list + hash entries consume ~14 GB RAM, 200,000 `ZADD`s/sec exceed a single Redis thread's ~80-100K ops/sec ceiling, and `BGSAVE` `fork()` page-table copies trigger multi-second latency spikes.\n\nSharding across `K = 16` Redis instances by `userId % 16` drops per-shard load to **12,500 writes/sec** and **~875 MB RAM**—leaving 6x CPU headroom and sub-10 ms RDB forks. A `userId`-partitioned Kafka log absorbs bursts and pipelines 100 `ZADD`s per network syscall.\n\nFor reads: `getTopK(100)` runs a background 16-shard `ZREVRANGE 0 99` scatter-gather every **500 ms**, merges 1,600 entries in a Min-Heap in <0.5 ms, and serves 100K reads/sec from cache. For `getPlayerRank(userId)`, players in the **Top 10,000** get exact ranks from a merged snapshot, while the remaining 99.99M players read an **O(1) Score-Range Prefix Histogram** (<0.1% variance) instead of scanning 16 shards."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "01-lb-physics",
+      "key": "01",
+      "eyebrow": "RESHADED · R — WHY A SINGLE 14 GB REDIS ZSET COLLAPSES AT 200K WRITES/SEC",
+      "title": "Why a Single 14 GB Redis ZSET Collapses at 200K Writes/Sec",
+      "level": "foundation",
+      "blocks": [
+        {
+          "id": "01-lb-physics-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "### Architectural Trade-Offs\n\n| Design Choice | Benefits | Costs |\n| :--- | :--- | :--- |\n| Single 14 GB Redis ZSET | O(log N) exact ZREVRANK in 1 call; zero scatter-gather. | Saturates 1 CPU core at ~90K ZADD/s; multi-second fork() stalls; 14 GB blast radius. |\n| Score-Range Sharding | Top-K reads hit only the highest score shard. | Massive write skew on beginner score ranges; non-atomic cross-shard moves on score jumps. |\n| K=16 Hash Sharding (userId % 16) | Uniform 12.5K ZADD/s & ~875 MB/shard; single-shard atomic ZADD. | Global Top-K requires merging K=16 shards (solved via 500 ms cache). |"
+          }
+        },
+        {
+          "id": "01-lb-physics-2-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "When a single sorted set hits its single-core CPU ceiling and stalls on 14 GB memory snapshots, shard players by user ID across 16 instances, serve Top-100 from a 500 ms merged cache, and estimate tail ranks in O(1) from a score-range histogram instead of scanning all shards."
+          }
+        },
+        {
+          "id": "01-lb-physics-3-diagram",
+          "type": "structured-diagram",
+          "title": "Breaking the 1-Core Redis Ceiling with K=16 Hash Sharding",
+          "payload": {
+            "spec": {
+              "kind": "behavior-transition",
+              "eyebrow": "STAGE 01 · CAPACITY SCALING",
+              "title": "Breaking the 1-Core Redis Ceiling with K=16 Hash Sharding",
+              "steps": [
+                {
+                  "label": "Single ZSET",
+                  "title": "100M Entries / 1 Core",
+                  "metric": "14 GB RAM · 200K/s Overloaded",
+                  "status": "fail"
+                },
+                {
+                  "label": "Partition Key",
+                  "title": "shard = hash(userId) % 16",
+                  "metric": "Uniform Distribution · Zero Moves",
+                  "status": "warn"
+                },
+                {
+                  "label": "16 Redis Shards",
+                  "title": "6.25M Players / Shard",
+                  "metric": "875 MB RAM · 12.5K ZADD/s",
+                  "status": "ok"
+                },
+                {
+                  "label": "Headroom & Fork",
+                  "title": "6x CPU & Sub-10ms BGSAVE",
+                  "metric": "< 2 ms p99 Write",
+                  "status": "ok"
+                }
+              ],
+              "summary": "Sharding 100M players across 16 Redis nodes drops per-shard load to 875 MB and 12.5K writes/sec.",
+              "before": {
+                "label": "Naive Unbounded Approach",
+                "metrics": [
+                  "Unbounded tail latency",
+                  "Contention & skew"
+                ],
+                "steps": [
+                  "Process without bounds or isolation",
+                  "Degrade under burst or partial failure"
+                ]
+              },
+              "after": {
+                "label": "Invariant-Driven Production Design",
+                "metrics": [
+                  "Bounded p99 latency",
+                  "Isolated blast radius"
+                ],
+                "steps": [
+                  "Enforce capacity, partition & lock invariants",
+                  "Degrade gracefully under stress"
+                ]
+              },
+              "imageUrl": "/diagrams/100m-player-leaderboard/sections/01-lb-physics/medium.png"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "02-lb-write-path",
+      "key": "02",
+      "eyebrow": "RESHADED · E — SURVIVING BURSTS: KAFKA PARTITIONED WAL & PIPELINED ZADD",
+      "title": "Surviving Bursts: Kafka Partitioned WAL & Pipelined ZADD",
+      "level": "foundation",
+      "blocks": [
+        {
+          "id": "02-lb-write-path-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "### Engineering Decision Framework\n\n- **Problem:** How to implement Design a 100M-Player Distributed Leaderboard at 200K Writes/Sec without hitting unbounded tail latency, state divergence, or operational fragility.\n- **Naive Solution:** Use a single unpartitioned path with unbounded retries and synchronous global coordination.\n- **Why It Fails:** Global coordination serializes throughput under load, while unbounded retries amplify transient stalls into full outages.\n- **Alternatives:** Compare synchronous strict-consistency paths against bounded asynchronous replication, local caching, or partitioned ownership.\n- **Decision:** When a single sorted set hits its single-core CPU ceiling and stalls on 14 GB memory snapshots, shard players by user ID across 16 instances, serve Top-100 from a 500 ms merged cache, and estimate tail ranks in O(1) from a score-range histogram instead of scanning all shards.\n- **Trade-Offs:** Gains predictable p99 latency and fault isolation in exchange for explicit bounding, observability, and slightly higher implementation complexity."
+          }
+        },
+        {
+          "id": "02-lb-write-path-2-diagram",
+          "type": "structured-diagram",
+          "title": "Why Kafka WAL + Pipelined Idempotent ZADD Survives Failovers",
+          "payload": {
+            "spec": {
+              "kind": "sequence-timeline",
+              "eyebrow": "STAGE 02 · ORDERED WRITE PIPELINE",
+              "title": "Why Kafka WAL + Pipelined Idempotent ZADD Survives Failovers",
+              "actors": [
+                {
+                  "id": "api",
+                  "label": "Score API"
+                },
+                {
+                  "id": "kfk",
+                  "label": "Kafka (userId Part)"
+                },
+                {
+                  "id": "wrk",
+                  "label": "Batch Consumer"
+                },
+                {
+                  "id": "red",
+                  "label": "Redis Shard i"
+                }
+              ],
+              "events": [
+                {
+                  "from": "api",
+                  "to": "kfk",
+                  "label": "Publish (userId, absScore, ts)",
+                  "status": "ok"
+                },
+                {
+                  "from": "kfk",
+                  "to": "wrk",
+                  "label": "Ordered batch (100 events)",
+                  "status": "ok"
+                },
+                {
+                  "from": "wrk",
+                  "to": "red",
+                  "label": "Pipeline 100x ZADD GT",
+                  "status": "ok"
+                },
+                {
+                  "from": "red",
+                  "to": "wrk",
+                  "label": "ACK → Commit Kafka Offset",
+                  "status": "ok"
+                }
+              ],
+              "summary": "Partitioning Kafka by userId preserves per-player order while pipelined ZADD GT makes consumer replays idempotent.",
+              "imageUrl": "/diagrams/100m-player-leaderboard/sections/02-lb-write-path/medium.png"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "03-lb-topk",
+      "key": "03",
+      "eyebrow": "RESHADED · S — SCATTER-GATHER TOP-100 VIA MIN-HEAP + 500 MS SINGLEFLIGHT CACHE",
+      "title": "Scatter-Gather Top-100 via Min-Heap + 500 ms Singleflight Cache",
+      "level": "intermediate",
+      "blocks": [
+        {
+          "id": "03-lb-topk-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Prevent 100K read RPS from hitting all 16 Redis shards by merging Top-100 in a K-way Min-Heap behind a 500 ms cache."
+          }
+        },
+        {
+          "id": "03-lb-topk-2-diagram",
+          "type": "structured-diagram",
+          "title": "100K RPS Served from 500 ms Cache via Background Min-Heap Merge",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "eyebrow": "STAGE 03 · READ FAN-OUT SHIELD",
+              "title": "100K RPS Served from 500 ms Cache via Background Min-Heap Merge",
+              "graphNodes": [
+                {
+                  "id": "clients",
+                  "label": "100K Read RPS",
+                  "role": "Leaderboard Tab",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "neutral"
+                },
+                {
+                  "id": "cache",
+                  "label": "500 ms Edge/Redis Cache",
+                  "role": "Serves <2ms Hits",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "refresher",
+                  "label": "Singleflight Refresher",
+                  "role": "1x / 500ms Cron",
+                  "col": 1,
+                  "row": 1,
+                  "tone": "tint"
+                },
+                {
+                  "id": "shards",
+                  "label": "16x Redis ZREVRANGE 0 99",
+                  "role": "1,600 Candidates",
+                  "col": 2,
+                  "row": 1,
+                  "tone": "amber"
+                }
+              ],
+              "graphEdges": [
+                {
+                  "from": "clients",
+                  "to": "cache",
+                  "label": "GET /top100 (<2ms)",
+                  "style": "solid",
+                  "tone": "green"
+                },
+                {
+                  "from": "refresher",
+                  "to": "shards",
+                  "label": "Every 500ms",
+                  "style": "dashed",
+                  "tone": "amber"
+                },
+                {
+                  "from": "refresher",
+                  "to": "cache",
+                  "label": "Write Min-Heap Top-100",
+                  "style": "solid",
+                  "tone": "green"
+                }
+              ],
+              "summary": "Decoupling 100K RPS client reads from a 500 ms background Min-Heap merge caps shard read overhead at 2 QPS/shard.",
+              "imageUrl": "/diagrams/100m-player-leaderboard/sections/03-lb-topk/medium.png"
+            }
+          }
+        },
+        {
+          "id": "03-lb-topk-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Instead, a **single background refresher** (or `Singleflight`-guarded cache-aside) queries `ZREVRANGE lb:shard_i 0 99 WITHSCORES` across the 16 shards once every **500 ms** (~50 KB total payload). A **size-100 Min-Heap** merges the 1,600 candidates in $O(16 \\times 100 \\log 100) \\approx 10,000$ operations (<0.3 ms) and writes the serialized Top-100 JSON to a read cache/CDN."
+          }
+        },
+        {
+          "id": "03-lb-topk-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "```python\nimport heapq\n\ndef merge_topk_shards(shard_lists: list[list[tuple[float, str]]], k: int = 100) -> list[tuple[float, str]]:\n if k <= 0:\n raise ValueError('k must be positive')\n min_heap: list[tuple[float, str]] = []\n for entries in shard_lists:\n for score, user_id in entries:\n if len(min_heap) < k:\n heapq.heappush(min_heap, (score, user_id))\n elif score > min_heap[0][0]:\n heapq.heapreplace(min_heap, (score, user_id))\n return sorted(min_heap, key=lambda x: x[0], reverse=True)\n```"
+          }
+        }
+      ]
+    },
+    {
+      "id": "04-lb-rank",
+      "key": "04",
+      "eyebrow": "RESHADED · H — EXACT TOP-10K SNAPSHOT VS. O(1) SCORE-RANGE HISTOGRAM FOR 99.99M PLAYERS",
+      "title": "Exact Top-10K Snapshot vs. O(1) Score-Range Histogram for 99.99M Players",
+      "level": "intermediate",
+      "blocks": [
+        {
+          "id": "04-lb-rank-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Explain why global ZREVRANK cannot work across 16 shards and how a tiered Top-10K + Score Histogram serves all 100M players in O(1)."
+          }
+        },
+        {
+          "id": "04-lb-rank-2-diagram",
+          "type": "structured-diagram",
+          "title": "Exact Top-10K Map + O(1) Score-Range Prefix Histogram",
+          "payload": {
+            "spec": {
+              "kind": "behavior-transition",
+              "eyebrow": "STAGE 04 · TIERED RANK LOOKUP",
+              "title": "Exact Top-10K Map + O(1) Score-Range Prefix Histogram",
+              "before": {
+                "label": "Tier 1: Top-10K Map",
+                "metrics": [
+                  "Exact #1..#10,000",
+                  "Exact #1..#10,000"
+                ],
+                "steps": [
+                  "On a single Redis ZSET, `ZREVRANK` computes exact rank in $O(\\log N)$. Across 16 shards, your local rank on Sh.",
+                  "Traverse Tier 1: Top-10K Map without isolation or pre-filtering"
+                ]
+              },
+              "after": {
+                "label": "Fallback: Shard ZCOUNT",
+                "metrics": [
+                  "16-Shard Exact",
+                  "Tier 1: Top-10K Map"
+                ],
+                "steps": [
+                  "Route through Tier 2: Prefix Histogram (10K Score Buckets)",
+                  "Route through Fallback: Shard ZCOUNT (16-Shard Exact)"
+                ]
+              },
+              "cards": [
+                {
+                  "label": "Tier 1: Top-10K Map",
+                  "detail": "2s merged snapshot · O(1) hash lookup"
+                },
+                {
+                  "label": "Tier 2: Prefix Histogram",
+                  "detail": "O(1) lookup for 99.99M tail · <0.1% variance"
+                },
+                {
+                  "label": "Fallback: Shard ZCOUNT",
+                  "detail": "Used only for audit / prize tie checks"
+                }
+              ],
+              "summary": "Tiering an exact Top-10K map with an O(1) Score-Range Prefix Histogram eliminates 16-shard ZCOUNT storms.",
+              "imageUrl": "/diagrams/100m-player-leaderboard/sections/04-lb-rank/medium.png"
+            }
+          }
+        },
+        {
+          "id": "04-lb-rank-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Notice the product asymmetry: players in the **Top 10,000** care deeply about exact `#42 vs #43`, while player `#45,120,000` only needs an accurate percentile/bracket (`~#45.1M`)."
+          }
+        },
+        {
+          "id": "04-lb-rank-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- **Tier 1 (Top 10,000)**: Background refresher merges `ZREVRANGE 0 9999` across 16 shards every 2s into a fast lookup hash map (`O(1)` exact rank).\n- **Tier 2 (Remaining 99.99M)**: Maintain a **Score-Range Prefix Histogram** (e.g., 10,000 fixed/log-width score buckets) updated asynchronously by Kafka consumers (`HINCRBY bucket_new +1`, `HINCRBY bucket_old -1`). Global rank = `sum(buckets > my_bucket) + linear_interp` in **O(1)**!"
+          }
+        }
+      ]
+    },
+    {
+      "id": "05-lb-tiebreak",
+      "key": "05",
+      "eyebrow": "RESHADED · A — 53-BIT IEEE-754 COMPOSITE TIE-BREAKING & SERVER-SIGNED SCORE GUARDS",
+      "title": "53-Bit IEEE-754 Composite Tie-Breaking & Server-Signed Score Guards",
+      "level": "advanced",
+      "blocks": [
+        {
+          "id": "05-lb-tiebreak-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "### Failure Modes & Caveats\n\n- Never exceed 2^53 - 1 (9.007e15) in Redis ZSET composite scores, or IEEE-754 rounding will corrupt tie-breaker bits.\n- Never trust client-submitted absolute scores without server-signed match telemetry or delta-velocity checks."
+          }
+        },
+        {
+          "id": "05-lb-tiebreak-2-diagram",
+          "type": "structured-diagram",
+          "title": "Packing Score + Inverted Timestamp Inside IEEE-754 Exact Mantissa",
+          "payload": {
+            "spec": {
+              "kind": "wal-mvcc",
+              "eyebrow": "STAGE 05 · 53-BIT COMPOSITE LAYOUT",
+              "title": "Packing Score + Inverted Timestamp Inside IEEE-754 Exact Mantissa",
+              "records": [
+                {
+                  "label": "Bits 52..20 (33b)",
+                  "value": "Player Score (0.. 8.58B)",
+                  "tone": "green"
+                },
+                {
+                  "label": "Bits 19..0 (20b)",
+                  "value": "(MAX_TS - ts) & 0xFFFFF",
+                  "tone": "blue"
+                },
+                {
+                  "label": "Overflow >= 54b",
+                  "value": "IEEE-754 Rounds Low Bits!",
+                  "tone": "amber"
+                }
+              ],
+              "summary": "Keeping composite scores within 53 bits preserves exact tie-breaking without floating-point rounding.",
+              "imageUrl": "/diagrams/100m-player-leaderboard/sections/05-lb-tiebreak/medium.png"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "06-lb-lifecycle",
+      "key": "06",
+      "eyebrow": "RESHADED · D — VERSIONED SEASON CUTOVERS & NON-BLOCKING REDIS UNLINK",
+      "title": "Versioned Season Cutovers & Non-Blocking Redis UNLINK",
+      "level": "advanced",
+      "blocks": [
+        {
+          "id": "06-lb-lifecycle-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Prevent multi-second midnight Redis freezes during season resets by switching versioned keys and freeing old ZSETs asynchronously."
+          }
+        },
+        {
+          "id": "06-lb-lifecycle-2-diagram",
+          "type": "structured-diagram",
+          "title": "Zero-Downtime Season Switch with Async UNLINK Reclamation",
+          "payload": {
+            "spec": {
+              "kind": "state-machine",
+              "eyebrow": "STAGE 06 · SEASON CUTOVER LIFECYCLE",
+              "title": "Zero-Downtime Season Switch with Async UNLINK Reclamation",
+              "states": [
+                {
+                  "id": "active",
+                  "label": "Season s42 Active",
+                  "sublabel": "lb:s42:shard_0..15",
+                  "tone": "green"
+                },
+                {
+                  "id": "prewarm",
+                  "label": "Pre-Warm s43",
+                  "sublabel": "T-5m Empty Buckets",
+                  "tone": "blue"
+                },
+                {
+                  "id": "cutover",
+                  "label": "Atomic Flip → s43",
+                  "sublabel": "00:00:00 UTC Cutover",
+                  "tone": "amber"
+                },
+                {
+                  "id": "unlink",
+                  "label": "Replica Archive + UNLINK",
+                  "sublabel": "O(1) Async Free",
+                  "tone": "green"
+                }
+              ],
+              "transitions": [
+                {
+                  "from": "active",
+                  "to": "prewarm",
+                  "label": "23:55 UTC"
+                },
+                {
+                  "from": "prewarm",
+                  "to": "cutover",
+                  "label": "00:00 UTC"
+                },
+                {
+                  "from": "cutover",
+                  "to": "unlink",
+                  "label": "After S3 archive"
+                }
+              ],
+              "summary": "Versioned season namespaces and background UNLINK eliminate midnight reset stalls.",
+              "imageUrl": "/diagrams/100m-player-leaderboard/sections/06-lb-lifecycle/medium.png"
+            }
+          }
+        },
+        {
+          "id": "06-lb-lifecycle-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Namespace every ZSET by season ID (`lb:s42:shard_0..15`, `lb:s43:shard_0..15`). Pre-warm empty `s43` keys and histogram buckets 5 minutes before midnight. At `00:00:00 UTC`, flip the active season pointer atomically in config/API."
+          }
+        },
+        {
+          "id": "06-lb-lifecycle-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Archive `s42` Top-K and final ranks to S3/Iceberg from a read replica (never the write primary), then reclaim `s42` RAM using `UNLINK lb:s42:shard_i`—which detaches the key in $O(1)$ and frees memory on a background lazy-free thread."
+          }
+        }
+      ]
+    },
+    {
+      "id": "07-lb-resilience",
+      "key": "07",
+      "eyebrow": "RESHADED · E — 10 MS SHARD TIMEOUTS, REPLICA ISOLATION & STALE-WHILE-REVALIDATE",
+      "title": "10 ms Shard Timeouts, Replica Isolation & Stale-While-Revalidate",
+      "level": "advanced",
+      "blocks": [
+        {
+          "id": "07-lb-resilience-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Keep Top-100 p99 under 20 ms even when a Redis shard fails over or a consumer lags."
+          }
+        },
+        {
+          "id": "07-lb-resilience-2-diagram",
+          "type": "structured-diagram",
+          "title": "Replica Reads + 10 ms Timeout + SWR Fallback During Shard 7 Failover",
+          "payload": {
+            "spec": {
+              "kind": "quorum-cluster",
+              "eyebrow": "STAGE 07 · FAILOVER ISOLATION",
+              "title": "Replica Reads + 10 ms Timeout + SWR Fallback During Shard 7 Failover",
+              "nodes": [
+                {
+                  "id": "s0",
+                  "label": "Shards 0..6, 8..15",
+                  "role": "Replica ZREVRANGE <3ms",
+                  "status": "ok"
+                },
+                {
+                  "id": "s7",
+                  "label": "Shard 7 Primary",
+                  "role": "Failover (Timeout 10ms)",
+                  "status": "warn"
+                },
+                {
+                  "id": "swr",
+                  "label": "SWR Top-100 Cache",
+                  "role": "Serve Last Good (<2ms)",
+                  "status": "ok"
+                },
+                {
+                  "id": "kfk",
+                  "label": "Kafka Offset Replay",
+                  "role": "Heal Shard 7 Post-Promo",
+                  "status": "ok"
+                }
+              ],
+              "summary": "Per-shard 10 ms timeouts and SWR caching shield readers while Kafka replays missed writes onto promoted replicas.",
+              "imageUrl": "/diagrams/100m-player-leaderboard/sections/07-lb-resilience/medium.png"
+            }
+          }
+        },
+        {
+          "id": "07-lb-resilience-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Route read-heavy `ZREVRANGE` refreshes to per-shard **read replicas**, enforce a strict **10 ms per-shard timeout**, and on any shard timeout serve the last good cached Top-100 (`Stale-While-Revalidate`) while incrementing `leaderboard_stale_serve_total`."
+          }
+        },
+        {
+          "id": "07-lb-resilience-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "On the write side, Kafka retains 24+ hours of score events; once Shard 7's standby promotes to primary (~2-5s), the Kafka consumer automatically replays the missed `ZADD GT` batch with zero data loss."
+          }
+        },
+        {
+          "id": "07-lb-resilience-5-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Deep-dive posts to read next",
+                "answer": "**[Zset Histogram Ranking](/concept/zset-histogram-ranking)** · **[Skip List Probabilistic](/concept/skip-list-probabilistic)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "07-lb-resilience-6-summary",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "When a single sorted set hits its single-core CPU ceiling and stalls on 14 GB memory snapshots, shard players by user ID across 16 instances, serve Top-100 from a 500 ms merged cache, and estimate tail ranks in O(1) from a score-range histogram instead of scanning all shards.",
+            "highlights": [
+              "Putting 100,000,000 players into one Redis Sorted Set (`ZSET`) breaks in three ways: 100M skip-list + hash entries consume ~14 GB RAM, 200,000 `ZADD`s/sec exceed a single Redis thread's ~80-100K ops/sec ceiling, and `BGSAVE` `fork()` page-table copies trigger multi-second latency spikes."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "id": "kc-1",
+        "question": "At 100M players (~14 GB total ZSET RAM) and 200k ZADD/sec, why is K = 16 sharding (`userId % 16`) effective?",
+        "options": [
+          {
+            "id": "a",
+            "text": "It reduces total RAM to 1 MB.",
+            "correct": false,
+            "feedback": "Incorrect: Total RAM across all shards remains ~14 GB (~875 MB/shard)."
+          },
+          {
+            "id": "b",
+            "text": "It drops per-shard write rate to 12.5k ZADD/sec and per-shard RAM to ~875 MB, eliminating single-thread saturation and large RDB fork stalls.",
+            "correct": true,
+            "feedback": "Correct: Splitting load 16 ways keeps every Redis node comfortably inside CPU and memory headroom."
+          },
+          {
+            "id": "c",
+            "text": "It removes the need for a Kafka write-ahead log.",
+            "correct": false,
+            "feedback": "Incorrect: Kafka is still used for durable persistence and replay."
+          },
+          {
+            "id": "d",
+            "text": "It makes Redis multi-threaded for a single ZSET.",
+            "correct": false,
+            "feedback": "Incorrect: Each Redis shard's command execution remains single-threaded."
+          }
+        ],
+        "explanation": "Sharding 16 ways cuts per-shard writes to 12.5k/sec and RAM to ~875 MB, well within single-node Redis limits."
+      },
+      {
+        "id": "kc-2",
+        "question": "Why should a midnight seasonal leaderboard reset use `UNLINK` on versioned keys (`lb:s42:shard_i`) instead of `DEL`?",
+        "options": [
+          {
+            "id": "a",
+            "text": "DEL does not delete ZSETs.",
+            "correct": false,
+            "feedback": "Incorrect: DEL deletes ZSETs, but synchronously on the main thread."
+          },
+          {
+            "id": "b",
+            "text": "UNLINK is only for SQL databases.",
+            "correct": false,
+            "feedback": "Incorrect: UNLINK is a native Redis command."
+          },
+          {
+            "id": "c",
+            "text": "Synchronous DEL on a 6.25M-member ZSET blocks Redis's single event loop for seconds, whereas UNLINK frees memory asynchronously in a background thread.",
+            "correct": true,
+            "feedback": "Correct: UNLINK removes the key reference in O(1) and reclaims the 6.25M nodes off the main thread."
+          },
+          {
+            "id": "d",
+            "text": "UNLINK automatically merges scores into the new season.",
+            "correct": false,
+            "feedback": "Incorrect: UNLINK only deletes the old key asynchronously."
+          }
+        ],
+        "explanation": "UNLINK unlinks the key in O(1) and frees millions of skip-list nodes in a background thread, avoiding event-loop freezes."
+      },
+      {
+        "id": "kc-3",
+        "question": "What happens if you pack a composite tie-breaker `(score << 24) | ts` into a Redis ZSET score that totals 56 bits?",
+        "options": [
+          {
+            "id": "a",
+            "text": "IEEE-754 64-bit floats only have 53 bits of exact integer precision, so the lowest bits are silently rounded and tie-breaking breaks.",
+            "correct": true,
+            "feedback": "Correct: Redis ZSET scores are IEEE-754 doubles, which lose exact integer precision above 2^53 - 1."
+          },
+          {
+            "id": "b",
+            "text": "Redis automatically switches to 128-bit decimals.",
+            "correct": false,
+            "feedback": "Incorrect: Redis ZSET scores are always 64-bit IEEE-754 floats."
+          },
+          {
+            "id": "c",
+            "text": "Redis throws an out-of-memory error.",
+            "correct": false,
+            "feedback": "Incorrect: It silently rounds the significand rather than throwing OOM."
+          },
+          {
+            "id": "d",
+            "text": "It doubles ZADD throughput.",
+            "correct": false,
+            "feedback": "Incorrect: Bit width above 53 causes precision loss, not speedup."
+          }
+        ],
+        "explanation": "Because Redis ZSET scores are 64-bit floats with 53-bit significands, composite integer encodings must stay <= 53 bits."
+      },
+      {
+        "id": "kc-100m-player-leaderboard-4",
+        "question": "In a Principal/Staff interview discussing Design a 100M-Player Distributed Leaderboard at 200K Writes/Sec under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      },
+      {
+        "id": "realtime-gaming-leaderboard-100m-scale-kc-1",
+        "question": "How do you compute global Top-100 across K sharded ZSETs (Check 1)?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Full SQL sort",
+            "correct": false,
+            "feedback": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          },
+          {
+            "id": "b",
+            "text": "Fetch local Top-100 per shard and Min-Heap merge",
+            "correct": true,
+            "feedback": "Correct! Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          },
+          {
+            "id": "c",
+            "text": "Broadcast writes to all shards",
+            "correct": false,
+            "feedback": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          },
+          {
+            "id": "d",
+            "text": "Scan all keys",
+            "correct": false,
+            "feedback": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          }
+        ],
+        "explanation": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+      },
+      {
+        "id": "realtime-gaming-leaderboard-100m-scale-kc-2",
+        "question": "How do you compute global Top-100 across K sharded ZSETs (Check 2)?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Full SQL sort",
+            "correct": false,
+            "feedback": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          },
+          {
+            "id": "b",
+            "text": "Fetch local Top-100 per shard and Min-Heap merge",
+            "correct": true,
+            "feedback": "Correct! Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          },
+          {
+            "id": "c",
+            "text": "Broadcast writes to all shards",
+            "correct": false,
+            "feedback": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          },
+          {
+            "id": "d",
+            "text": "Scan all keys",
+            "correct": false,
+            "feedback": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          }
+        ],
+        "explanation": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+      },
+      {
+        "id": "realtime-gaming-leaderboard-100m-scale-kc-3",
+        "question": "How do you compute global Top-100 across K sharded ZSETs (Check 3)?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Full SQL sort",
+            "correct": false,
+            "feedback": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          },
+          {
+            "id": "b",
+            "text": "Fetch local Top-100 per shard and Min-Heap merge",
+            "correct": true,
+            "feedback": "Correct! Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          },
+          {
+            "id": "c",
+            "text": "Broadcast writes to all shards",
+            "correct": false,
+            "feedback": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          },
+          {
+            "id": "d",
+            "text": "Scan all keys",
+            "correct": false,
+            "feedback": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+          }
+        ],
+        "explanation": "Merging K sorted Top-100 lists with a Min-Heap takes O(K * T log K)."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "summary": "At 100M players and 200K score updates/sec, a single sorted set cannot fit on one CPU core or survive multi-second snapshot forks. The core design tension is balancing uniform write sharding against fast global Top-K and player-rank reads.",
+      "keyTakeaway": "When a single sorted set hits its single-core CPU ceiling and stalls on 14 GB memory snapshots, shard players by user ID across 16 instances, serve Top-100 from a 500 ms merged cache, and estimate tail ranks in O(1) from a score-range histogram instead of scanning all shards.",
+      "byteSummary": "Splitting 100M players across 16 Redis shards drops each server to 12.5k writes/sec. A background job merges the Top-100 every 500 ms, and score-range buckets give every other player their rank in O(1)."
+    },
+    "intermediate": {
+      "summary": "At 100M players and 200K score updates/sec, a single sorted set cannot fit on one CPU core or survive multi-second snapshot forks. The core design tension is balancing uniform write sharding against fast global Top-K and player-rank reads.",
+      "keyTakeaway": "When a single sorted set hits its single-core CPU ceiling and stalls on 14 GB memory snapshots, shard players by user ID across 16 instances, serve Top-100 from a 500 ms merged cache, and estimate tail ranks in O(1) from a score-range histogram instead of scanning all shards.",
+      "byteSummary": "UserId % 16 sharding scales writes linearly, pipelined Kafka consumers ensure durability, and a 500ms singleflight cache shields shards from Top-100 read storms."
+    },
+    "advanced": {
+      "summary": "At 100M players and 200K score updates/sec, a single sorted set cannot fit on one CPU core or survive multi-second snapshot forks. The core design tension is balancing uniform write sharding against fast global Top-K and player-rank reads.",
+      "keyTakeaway": "When a single sorted set hits its single-core CPU ceiling and stalls on 14 GB memory snapshots, shard players by user ID across 16 instances, serve Top-100 from a 500 ms merged cache, and estimate tail ranks in O(1) from a score-range histogram instead of scanning all shards.",
+      "byteSummary": "Production reliability hinges on avoiding main-thread stalls (no DEL on 6M-entry ZSETs, no large RDB forks on primaries), staying <= 53 bits in composite scores, and degrading gracefully to stale Top-100 during shard failovers."
+    }
+  },
+  "prerequisites": [
+    {
+      "title": "Sharded ZSETs & Score-Range Histogram Ranking",
+      "summary": "Partitioning players across K Redis ZSET shards by userId % K scales write throughput linearly, while a Min-Heap merges global Top-K slices in O(K * T log K) and Score-Range Histograms answer getRank(userId) in O(1)."
+    },
+    {
+      "title": "Skip Lists & Probabilistic Multi-Level Indexing",
+      "summary": "A skip list layers probabilistic express lanes on top of a sorted linked list so searches, insertions, and range scans run in O(log N) expected time without global tree rebalancing."
+    }
+  ]
+}

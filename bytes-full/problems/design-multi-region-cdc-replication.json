@@ -1,0 +1,348 @@
+{
+  "id": "design-multi-region-cdc-replication",
+  "slug": "design-multi-region-cdc-replication",
+  "title": "Design a Multi-Region Active-Active CDC & Streaming Replication Platform",
+  "problemType": "system-design",
+  "postType": "system-design",
+  "journeyFormat": "RESHADED",
+  "pedagogicalFramework": "RESHADED",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "Architect a multi-region Change Data Capture (CDC) replication platform sustaining 250k row changes/sec across two active regions with lock-free initial snapshots, WAL replication-slot disk guards, infinite-loop suppression, and deterministic conflict resolution.",
+  "spark": {
+    "summary": "Dual-writing to two databases from app code drifts whenever a request crashes mid-flight. Log-based CDC turns each database's own WAL into a durable change stream—but creates two deadly traps: runaway replication-slot disk fill and infinite active-active ping-pong loops.",
+    "keyTakeaway": "Tail the database **WAL via log-based CDC**, stamp every replicated mutation with an **`origin_region` tag** to break echo loops, guard **WAL slot lag** against disk exhaustion, and resolve concurrent edits deterministically via **HLC**.",
+    "keyTakeawayByDepth": {
+      "beginner": "Instead of making the app save to two databases at once, read each database's internal change diary (WAL) and ship new entries across to the other region—making sure to stamp where each change came from so it doesn't bounce back forever.",
+      "intermediate": "Use Debezium-style log-based CDC + Kafka MirrorMaker 2 across regions, suppress feedback loops using `origin_region` metadata columns, and throttle initial watermarked snapshots (DBLog) with zero table locks.",
+      "advanced": "Enforce hard WAL slot disk-usage circuit breakers, partition Kafka by primary key to preserve per-row causal order, and pair HLC last-writer-wins with dead-letter reconciliation for non-commutative tables."
+    },
+    "byteSummary": "**Source of truth:** Tail the DB **WAL** (never fragile app dual-writes).\n\n**Loop guard:** Tag `origin_region`; drop events where `origin == local`.\n\n**Safety:** Monitor **WAL slot lag** strictly — one stalled connector can fill the primary's disk.",
+    "byteSummaryByDepth": {
+      "beginner": "**Change Diary:** Ship WAL updates across regions with origin stamps so changes never ping-pong forever.",
+      "intermediate": "**Pipeline:** Postgres WAL → CDC Relay → Kafka (keyed by PK) → Remote Applier (`origin != local`).",
+      "advanced": "**Disk Guard:** Add slot-retention alerts + watermarked DBLog snapshots for zero-lock catch-up."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "cdc-01-req",
+      "key": "R",
+      "eyebrow": "RESHADED · R/E — REQUIREMENTS & FAILURE PRESSURE",
+      "title": "Why app dual-writes fail & why CDC needs strict guards",
+      "level": "L5 · REQUIREMENTS",
+      "blocks": [
+        {
+          "id": "cdc-01-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Trying to update both Region A and Region B directly from application code fails whenever the network blips between the two commits, leaving silent permanent divergence. **Log-based Change Data Capture (CDC)** reads committed changes straight from the database's Write-Ahead Log (WAL) in exact commit order—with zero extra overhead on the transaction commit path."
+          }
+        },
+        {
+          "id": "cdc-01-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Two offices keep ledgers in sync by photocopying the **official numbered receipt book** every evening and mailing only the new pages—stamping **'From Office A'** so Office B never mails the exact same page right back."
+          }
+        },
+        {
+          "id": "cdc-01-metrics",
+          "type": "metric-strip",
+          "depth": "intermediate",
+          "payload": {
+            "items": [
+              {
+                "label": "Change rate",
+                "value": "250k rows/s",
+                "detail": "Peak across regions"
+              },
+              {
+                "label": "Cross-region lag",
+                "value": "< 2 s p99",
+                "detail": "End-to-end CDC"
+              },
+              {
+                "label": "WAL disk guard",
+                "value": "max 50 GB",
+                "detail": "Auto-trip connector"
+              },
+              {
+                "label": "Ordering unit",
+                "value": "Primary Key",
+                "detail": "Kafka partition key"
+              }
+            ]
+          }
+        },
+        {
+          "id": "cdc-01-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "What happens if an active-active CDC applier forgets to check the **`origin_region`** tag?",
+            "options": [
+              {
+                "id": "cdcq1-a",
+                "text": "An infinite echo/ping-pong loop: A ships to B, B writes to its WAL, CDC ships it back to A, forever.",
+                "correct": true,
+                "feedback": "Suppressing events whose `origin_region` equals the local region breaks the cycle cleanly."
+              },
+              {
+                "id": "cdcq1-b",
+                "text": "Kafka deletes the topic immediately.",
+                "correct": false,
+                "feedback": "Kafka happily keeps replicating the bouncing messages until storage and DB IOPS saturate."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cdc-02-arch",
+      "key": "H",
+      "eyebrow": "RESHADED · H — PIPELINE & LOOP SUPPRESSION",
+      "title": "End-to-end multi-region CDC topology",
+      "level": "L5 · ARCHITECTURE",
+      "blocks": [
+        {
+          "id": "cdc-02-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Each region runs a log-based CDC connector that streams committed WAL entries into a local **Kafka** cluster partitioned by primary key (preserving per-row order). A cross-region replicator delivers events to the remote **Applier**, which drops self-originated echoes and applies remote changes idempotently using **HLC timestamps**."
+          }
+        },
+        {
+          "id": "cdc-02-diagram",
+          "type": "structured-diagram",
+          "title": "Active-Active CDC Replication Pipeline",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "graphNodes": [
+                {
+                  "id": "db-a",
+                  "label": "Region A DB",
+                  "role": "WAL + Slot",
+                  "icon": "database",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "cdc-a",
+                  "label": "CDC Relay A",
+                  "role": "Tags origin=A",
+                  "icon": "service",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                },
+                {
+                  "id": "k-a",
+                  "label": "Kafka Bus",
+                  "role": "PK-Partitioned",
+                  "icon": "queue",
+                  "col": 2,
+                  "row": 0,
+                  "tone": "amber"
+                },
+                {
+                  "id": "app-b",
+                  "label": "Applier B",
+                  "role": "HLC + Loop Drop",
+                  "icon": "service",
+                  "col": 2,
+                  "row": 2,
+                  "tone": "tint"
+                },
+                {
+                  "id": "db-b",
+                  "label": "Region B DB",
+                  "role": "Idempotent UPSERT",
+                  "icon": "database",
+                  "col": 1,
+                  "row": 2,
+                  "tone": "primary"
+                }
+              ],
+              "graphEdges": [
+                {
+                  "from": "db-a",
+                  "to": "cdc-a",
+                  "label": "WAL stream",
+                  "tone": "green"
+                },
+                {
+                  "from": "cdc-a",
+                  "to": "k-a",
+                  "label": "Emit event",
+                  "tone": "amber"
+                },
+                {
+                  "from": "k-a",
+                  "to": "app-b",
+                  "label": "Cross-region",
+                  "tone": "amber"
+                },
+                {
+                  "from": "app-b",
+                  "to": "db-b",
+                  "label": "If origin!=B",
+                  "tone": "green"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "cdc-02-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Always mention the **PostgreSQL replication-slot disk bomb**: if a downstream CDC connector stalls for hours, Postgres refuses to recycle WAL segments until the disk hits 100% and crashes the primary. Guard it with `max_slot_wal_keep_size` and P0 lag alerts."
+          }
+        },
+        {
+          "id": "cdc-02-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why must Kafka CDC topics be partitioned by the row's **primary key**?",
+            "options": [
+              {
+                "id": "cdcq2-a",
+                "text": "So every `INSERT`, `UPDATE`, and `DELETE` for the same row arrives at the remote applier in exact causal order.",
+                "correct": true,
+                "feedback": "Random partitioning can apply an older `UPDATE` after a `DELETE`, resurrecting deleted rows."
+              },
+              {
+                "id": "cdcq2-b",
+                "text": "To disable consumer groups.",
+                "correct": false,
+                "feedback": "Consumer groups still scale horizontally across partitions."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cdc-03-deep",
+      "key": "D",
+      "eyebrow": "RESHADED · D — DEEP DIVE & TAKEAWAYS",
+      "title": "Initial snapshots, guardrails & further reading",
+      "level": "L6 · INTERNALS",
+      "blocks": [
+        {
+          "id": "cdc-03-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "For bootstrapping a new region without holding table locks, **DBLog-style watermarked snapshots** inject low/high watermark rows into the WAL stream while chunk-scanning the table, reconciling any overlapping edits seamlessly before switching to pure streaming."
+          }
+        },
+        {
+          "id": "cdc-03-code",
+          "type": "code",
+          "depth": "intermediate",
+          "payload": {
+            "language": "python",
+            "title": "Loop-safe idempotent CDC applier (Python)",
+            "code": "def apply_cdc_event(event: dict, local_region: str, db) -> None:\n    if event[\"origin_region\"] == local_region:\n        return  # Suppress active-active ping-pong echo\n    db.execute(\n        \"\"\"INSERT INTO records (id, payload, hlc_ts, origin_region)\n           VALUES (%s, %s, %s, %s)\n           ON CONFLICT (id) DO UPDATE SET\n             payload = EXCLUDED.payload,\n             hlc_ts = EXCLUDED.hlc_ts,\n             origin_region = EXCLUDED.origin_region\n           WHERE EXCLUDED.hlc_ts > records.hlc_ts\"\"\",\n        (event[\"id\"], event[\"payload\"], event[\"hlc_ts\"], event[\"origin_region\"]),\n    )"
+          }
+        },
+        {
+          "id": "cdc-03-table",
+          "type": "table",
+          "depth": "intermediate",
+          "payload": {
+            "rows": [
+              [
+                "App Dual-Write",
+                "High (2 RTTs)",
+                "Silent permanent drift",
+                "None (races)"
+              ],
+              [
+                "Log-Based WAL CDC",
+                "Near zero (async tail)",
+                "Zero (durable WAL)",
+                "Strict commit order"
+              ]
+            ],
+            "columns": [
+              "Approach",
+              "Write-Path Overhead",
+              "Partial Failure Risk",
+              "Order Guarantee"
+            ]
+          }
+        },
+        {
+          "id": "cdc-03-deep-qa",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Deep-dive posts to read next",
+                "answer": "Concepts: **[Change Data Capture](/concept/change-data-capture)** · **[Message Queues](/concept/message-queues)** · Problems: **[Active-Active Split-Brain Recovery](/problem/active-active-split)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "cdc-03-summary",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "Tail committed WAL logs via CDC rather than fragile app-level dual-writes.",
+            "highlights": [
+              "Suppress ping-pong echo loops with `origin_region` tags and partition Kafka by primary key.",
+              "Enforce `max_slot_wal_keep_size` guards so a stalled consumer can never fill the primary's disk."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "prompt": "What stops an active-active CDC change from bouncing between Region A and B forever?",
+        "answer": "Stamping each event with `origin_region` and skipping re-export when `origin_region != local_region`."
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "How does a stalled CDC connector threaten the source database's uptime?",
+        "answer": "It pins the replication slot, preventing WAL segment recycling until disk space hits 100%."
+      }
+    ],
+    "exercises": [
+      {
+        "depth": "intermediate",
+        "prompt": "Sketch a watermarked snapshot algorithm that reads a 1 TB table without locking writes and emits zero lost or out-of-order updates.",
+        "id": "ex-cdc-dblog",
+        "title": "Design a lock-free watermarked initial snapshot",
+        "reviewQuestions": [
+          "How do low/high watermark rows reconcile live edits occurring during the scan?",
+          "How do you prevent a stalled replication slot from filling the primary disk?"
+        ]
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": "Single-direction WAL tailing to Kafka.",
+    "intermediate": "Bidirectional CDC with `origin_region` loop suppression, PK partitioning, and WAL slot guards.",
+    "advanced": "Lock-free DBLog watermarked snapshots + HLC conflict resolution with DLQ escalation."
+  }
+}

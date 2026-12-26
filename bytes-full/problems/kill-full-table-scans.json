@@ -1,0 +1,940 @@
+{
+  "id": "kill-full-table-scans",
+  "slug": "kill-full-table-scans",
+  "title": "Eliminating Full Table Scans Under Concurrency",
+  "problemType": "architecture",
+  "postType": "architecture",
+  "journeyFormat": "ARCH-BLUEPRINT",
+  "pedagogicalFramework": "ARCH-BLUEPRINT",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "medium",
+  "prompt": "A payment settlement service queries a 180M-row PostgreSQL 16 `orders_ledger` table (240 GB heap) using `WHERE merchant_id = $1 AND status = 'PENDING_SETTLEMENT' ORDER BY created_at DESC LIMIT 50`. Only `PRIMARY KEY (order_id)` and an index on `(created_at)` exist. During peak payout windows (2,400 QPS), p99 latency jumps from 12 ms to 14.8 s, NVMe read IOPS hit the 16,000 IOPS ceiling, `shared_buffers` (32 GB) thrash, and all 500 HikariCP connections block. Design the remediation and long-term guardrails without causing table-write downtime.",
+  "spark": {
+    "summary": "A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime.",
+    "keyTakeaway": "When a single bottleneck threatens end-to-end availability, build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks.",
+    "keyTakeawayByDepth": {
+      "beginner": "A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime.",
+      "intermediate": "When a single bottleneck threatens end-to-end availability, build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks.",
+      "advanced": "When a single bottleneck threatens end-to-end availability, build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks."
+    },
+    "byteSummary": "**Core Mechanics:** On a `180M`-row (`240 GB`) PostgreSQL 16 `orders_ledger` table where only `3.2%` (`5.7M` rows) are `PENDING_SETTLEMENT`, an index solely on `(created_at)` forces Postgres to scan millions of historical `SETTLED` rows backward.\n\n**Visual & Structural Flow:** Depicts Partial Index (3.2% rows) + INCLUDE → Index-Only Scan (<10ms) (merchant_id → created_at DESC → WHERE PENDING → INCLUDE); Index-Only Scan in shared_buffers + Bulkhead HikariCP Pools (Settlement Svc → shared_buffers → Visibility Map → 240GB Heap).\n\n**Trade-Offs & Production:** A naive fix runs `CREATE INDEX idx_merchant_status_created ON orders_ledger (merchant_id, status, created_at DESC);`: **Table Write Outage**: Without `CONCURRENTLY`, `CREATE. Production Postgres remediation combines online indexing with pool protection: **Partial Covering Index**: `CREATE INDEX CONCURRENTLY idx_orders_pending_merchant ON orders_ledger.\n\n**Failure Modes & Application:** Partial covering indexes are a high-leverage optimization across OLTP workloads: **Job Queues & Outbox Tables**: Indexing only `WHERE status = 'PENDING'` keeps queue polling `O(active)` instead of `O(history)`.",
+    "byteSummaryByDepth": {
+      "beginner": "A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10…",
+      "intermediate": "**Core Mechanics:** On a `180M`-row (`240 GB`) PostgreSQL 16 `orders_ledger` table where only `3.2%` (`5.7M` rows) are `PENDING_SETTLEMENT`, an index solely on `(created_at)` forces Postgres to scan millions of historical `SETTLED` rows backward.",
+      "advanced": "**Core Mechanics:** On a `180M`-row (`240 GB`) PostgreSQL 16 `orders_ledger` table where only `3.2%` (`5.7M` rows) are `PENDING_SETTLEMENT`, an index solely on `(created_at)` forces Postgres to scan millions of historical `SETTLED` rows backward.\n\n**Visual & Structural Flow:** Depicts Partial Index (3.2% rows) + INCLUDE → Index-Only Scan (<10ms) (merchant_id → created_at DESC → WHERE PENDING → INCLUDE); Index-Only Scan in shared_buffers + Bulkhead HikariCP Pools (Settlement Svc → shared_buffers → Visibility Map → 240GB Heap).\n\n**Trade-Offs & Production:** A naive fix runs `CREATE INDEX idx_merchant_status_created ON orders_ledger (merchant_id, status, created_at DESC);`: **Table Write Outage**: Without `CONCURRENTLY`, `CREATE. Production Postgres remediation combines online indexing with pool protection: **Partial Covering Index**: `CREATE INDEX CONCURRENTLY idx_orders_pending_merchant ON orders_ledger.\n\n**Failure Modes & Application:** Partial covering indexes are a high-leverage optimization across OLTP workloads: **Job Queues & Outbox Tables**: Indexing only `WHERE status = 'PENDING'` keeps queue polling `O(active)` instead of `O(history)`."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "01-why-this-problem-matters",
+      "key": "01",
+      "eyebrow": "STAGE 01 · WHY IT MATTERS",
+      "title": "Why full/backward index scans thrash buffer pools at 2,400 QPS",
+      "level": "L4 · FUNDAMENTALS",
+      "blocks": [
+        {
+          "id": "01-why-this-problem-matters-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "On a `180M`-row (`240 GB`) PostgreSQL 16 `orders_ledger` table where only `3.2%` (`5.7M` rows) are `PENDING_SETTLEMENT`, an index solely on `(created_at)` forces Postgres to scan millions of historical `SETTLED` rows backward, pulling cold heap pages into the `32 GB` `shared_buffers`. At `2,400 QPS`, NVMe read IOPS saturate at `16,000`, p99 jumps from `12 ms` to `14.8 s`, and all `500` HikariCP connections block."
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-2-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "When a single bottleneck threatens end-to-end availability, build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks."
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-3-diagram",
+          "type": "structured-diagram",
+          "title": "Why full/backward index scans thrash buffer pools at 2,400 QPS",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "title": "Why full/backward index scans thrash buffer pools at 2,400 QPS",
+              "graphNodes": [
+                {
+                  "id": "in",
+                  "label": "Ingress",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "core",
+                  "label": "Core Engine",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                }
+              ],
+              "imageUrl": "/diagrams/kill-full-table-scans/sections/01-why-this-problem-matters/medium.png",
+              "graphEdges": []
+            }
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime."
+          }
+        }
+      ]
+    },
+    {
+      "id": "02-what-is-the-impact",
+      "key": "02",
+      "eyebrow": "STAGE 02 · IMPACT",
+      "title": "What happens without a partial covering index and lock-safe deployment",
+      "level": "L5 · APPLIED DESIGN",
+      "blocks": [
+        {
+          "id": "02-what-is-the-impact-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "The problem: see what breaks without What happens without a partial covering index and lock-safe deployment under real concurrency or scale."
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-2-diagram",
+          "type": "structured-diagram",
+          "title": "Partial Index (3.2% rows) + INCLUDE → Index-Only Scan (<10ms)",
+          "payload": {
+            "spec": {
+              "kind": "tree-index",
+              "eyebrow": "Partial Covering B-Tree",
+              "title": "Partial Index (3.2% rows) + INCLUDE → Index-Only Scan (<10ms)",
+              "nodes": [
+                {
+                  "label": "merchant_id",
+                  "role": "Equality prefix"
+                },
+                {
+                  "label": "created_at DESC",
+                  "role": "Pre-sorted LIMIT 50"
+                },
+                {
+                  "label": "WHERE PENDING",
+                  "role": "Only 5.7M of 180M"
+                },
+                {
+                  "label": "INCLUDE",
+                  "role": "Index-Only Scan"
+                }
+              ],
+              "cards": [
+                {
+                  "label": "Partial Predicate",
+                  "detail": "WHERE status='PENDING_SETTLEMENT' shrinks index size by ~97%."
+                },
+                {
+                  "label": "Column Order",
+                  "detail": "(merchant_id, created_at DESC) satisfies filter + sort with zero sort node."
+                },
+                {
+                  "label": "INCLUDE Columns",
+                  "detail": "Covers SELECT fields so Postgres skips random heap page fetches."
+                },
+                {
+                  "label": "CONCURRENTLY",
+                  "detail": "Builds online without blocking 1,200 writes/sec on orders_ledger."
+                }
+              ],
+              "summary": "A 5.7M-row partial covering index fits entirely in shared_buffers and serves 2,400 QPS via Index-Only Scans in < 10 ms.",
+              "imageUrl": "/diagrams/kill-full-table-scans/sections/02-what-is-the-impact/medium.png"
+            }
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "1. **Buffer Pool Thrashing**: Scanning cold heap rows evicts hot working-set pages, causing every concurrent checkout query to stall on disk I/O.\n2. **Blocking DDL**: Running plain `CREATE INDEX` acquires a `SHARE` lock that blocks all `1,200 writes/sec` (`INSERT`/`UPDATE`) for 20+ minutes."
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Eliminating Full Table Scans Under Concurrency, watch how what happens without a partial covering index and lock-safe deployment interacts with tail latency, retry amplification, and partial failures. A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime."
+          }
+        }
+      ]
+    },
+    {
+      "id": "03-naive-solution",
+      "key": "03",
+      "eyebrow": "STAGE 03 · NAIVE SOLUTION",
+      "title": "Naive solution (and why full composite indexes or plain CREATE INDEX fail)",
+      "level": "L5 · APPLIED DESIGN",
+      "blocks": [
+        {
+          "id": "03-naive-solution-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "The problem: see what breaks without Naive solution under real concurrency or scale."
+          }
+        },
+        {
+          "id": "03-naive-solution-2-diagram",
+          "type": "structured-diagram",
+          "title": "Naive solution (and why full composite indexes or plain CREATE INDEX fail)",
+          "payload": {
+            "spec": {
+              "kind": "behavior-transition",
+              "eyebrow": "Design Trade-Off",
+              "title": "Naive solution (and why full composite indexes or plain CREATE INDEX fail)",
+              "before": {
+                "label": "Unbounded Coupling",
+                "metrics": [
+                  "No backpressure on spikes",
+                  "Implicit shared state",
+                  "Cascading tail latency"
+                ]
+              },
+              "after": {
+                "label": "Bounded & Observable",
+                "metrics": [
+                  "Explicit capacity budgets",
+                  "Isolated failure domains",
+                  "Predictable p99 latency"
+                ]
+              },
+              "imageUrl": "/diagrams/kill-full-table-scans/sections/03-naive-solution/medium.png"
+            }
+          }
+        },
+        {
+          "id": "03-naive-solution-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- **Table Write Outage**: Without `CONCURRENTLY`, `CREATE INDEX` blocks all `INSERT`/`UPDATE` traffic on the 240 GB table.\n- **Bloated Index**: Indexing all `180M` rows wastes tens of GBs of RAM and write amplification for `96.8%` historical rows."
+          }
+        },
+        {
+          "id": "03-naive-solution-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Eliminating Full Table Scans Under Concurrency, watch how naive solution (and why full composite indexes or plain create index fail) interacts with tail latency, retry amplification, and partial failures. A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime."
+          }
+        }
+      ]
+    },
+    {
+      "id": "04-enterprise-solution",
+      "key": "04",
+      "eyebrow": "STAGE 04 · ENTERPRISE SOLUTION",
+      "title": "Enterprise solution: CREATE INDEX CONCURRENTLY + Partial Covering Index + Guardrails",
+      "level": "L6 · SCALE & TRADE-OFFS",
+      "blocks": [
+        {
+          "id": "04-enterprise-solution-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "```sql\n-- Zero-downtime Partial Covering Index on 180M-row Postgres 16 table\nSET lock_timeout = '2s';\nSET maintenance_work_mem = '2GB';\n\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_pending_merchant_created\nON orders_ledger (merchant_id, created_at DESC)\nINCLUDE (order_id, amount_cents, currency)\nWHERE status = 'PENDING_SETTLEMENT';\n\n-- Ensure Visibility Map stays all-visible for Index-Only Scans:\n-- ALTER TABLE orders_ledger SET (autovacuum_vacuum_scale_factor = 0.01);\n```"
+          }
+        },
+        {
+          "id": "04-enterprise-solution-2-diagram",
+          "type": "structured-diagram",
+          "title": "Index-Only Scan in shared_buffers + Bulkhead HikariCP Pools",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "eyebrow": "Buffer Pool & Pool Isolation",
+              "title": "Index-Only Scan in shared_buffers + Bulkhead HikariCP Pools",
+              "graphNodes": [
+                {
+                  "id": "n0",
+                  "label": "Settlement Svc",
+                  "role": "Separate pool + timeout",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "neutral"
+                },
+                {
+                  "id": "n1",
+                  "label": "shared_buffers",
+                  "role": "Hot 5.7M-row B-Tree",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "n2",
+                  "label": "Visibility Map",
+                  "role": "Skips heap fetch",
+                  "col": 0,
+                  "row": 1,
+                  "tone": "accent"
+                },
+                {
+                  "id": "n3",
+                  "label": "240GB Heap",
+                  "role": "Zero cold-page thrash",
+                  "col": 1,
+                  "row": 1,
+                  "tone": "tint"
+                }
+              ],
+              "graphEdges": [
+                {
+                  "from": "n0",
+                  "to": "n1",
+                  "label": "Separate pool + timeout"
+                },
+                {
+                  "from": "n1",
+                  "to": "n2",
+                  "label": "Hot 5.7M-row B-Tree"
+                },
+                {
+                  "from": "n2",
+                  "to": "n3",
+                  "label": "Skips heap fetch"
+                }
+              ],
+              "cards": [
+                {
+                  "label": "Index-Only Scan",
+                  "detail": "Visibility Map + INCLUDE columns avoid touching the 240 GB heap."
+                },
+                {
+                  "label": "Statement Timeout",
+                  "detail": "2s DB timeout prevents runaway queries from pinning HikariCP."
+                },
+                {
+                  "label": "Pool Bulkhead",
+                  "detail": "Separates settlement batch reads from checkout write connections."
+                },
+                {
+                  "label": "pg_stat_statements",
+                  "detail": "Alerts on mean_exec_time or shared_blks_read regressions."
+                }
+              ],
+              "summary": "Keeping the partial index hot in shared_buffers drops NVMe IOPS and brings p99 latency under 10 ms at 2,400 QPS.",
+              "imageUrl": "/diagrams/kill-full-table-scans/sections/04-enterprise-solution/medium.png"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "05-system-design-applications",
+      "key": "05",
+      "eyebrow": "STAGE 05 · SYSTEM DESIGN APPLICATIONS",
+      "title": "Where Partial & Covering Indexes apply in System Design",
+      "level": "L7 · STAFF / PRINCIPAL",
+      "blocks": [
+        {
+          "id": "05-system-design-applications-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win."
+          }
+        },
+        {
+          "id": "05-system-design-applications-2-diagram",
+          "type": "structured-diagram",
+          "title": "Where Partial & Covering Indexes apply in System Design",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "title": "Where Partial & Covering Indexes apply in System Design",
+              "graphNodes": [
+                {
+                  "id": "in",
+                  "label": "Ingress",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "core",
+                  "label": "Core Engine",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                }
+              ],
+              "imageUrl": "/diagrams/kill-full-table-scans/sections/05-system-design-applications/medium.png",
+              "graphEdges": []
+            }
+          }
+        },
+        {
+          "id": "05-system-design-applications-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- **Job Queues & Outbox Tables**: Indexing only `WHERE status = 'PENDING'` keeps queue polling `O(active)` instead of `O(history)`.\n- **Payment & Ledger Dashboards**: Serving `LIMIT 50` merchant views via Index-Only Scans.\n- **Zero-Downtime Migrations**: Using `CONCURRENTLY` + `lock_timeout` in automated migration pipelines."
+          }
+        },
+        {
+          "id": "05-system-design-applications-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Eliminating Full Table Scans Under Concurrency, watch how where partial & covering indexes apply in system design interacts with tail latency, retry amplification, and partial failures. A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime."
+          }
+        }
+      ]
+    },
+    {
+      "id": "stage-nfr-entity-api-alternatives-kill-full-table-scans",
+      "key": "06",
+      "eyebrow": "RESHADED SPECIFICATION · NFRS, ENTITY SCHEMA, APIS & ALTERNATIVE DESIGNS",
+      "title": "Non-Functional SLOs, Data Entities, API Contracts & Architectural Alternatives",
+      "level": "deepDive",
+      "blocks": [
+        {
+          "id": "stage-nfr-entity-api-alternatives-kill-full-table-scans-1-in",
+          "type": "markdown",
+          "payload": {
+            "content": "Specify quantitative NFRs, storage entities/partition keys, idempotent API contracts, and alternative architectures with trade-offs."
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-kill-full-table-scans-2-di",
+          "type": "structured-diagram",
+          "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+          "payload": {
+            "spec": {
+              "kind": "sequence-timeline",
+              "eyebrow": "API CONTRACT & IDEMPOTENT DATA PATH",
+              "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+              "actors": [
+                {
+                  "id": "Client",
+                  "label": "Client"
+                },
+                {
+                  "id": "API Gateway",
+                  "label": "API Gateway"
+                },
+                {
+                  "id": "Primary Shard",
+                  "label": "Primary Shard"
+                },
+                {
+                  "id": "Async Log",
+                  "label": "Async Log"
+                }
+              ],
+              "events": [
+                {
+                  "from": "Client",
+                  "to": "API Gateway",
+                  "label": "1. POST /mutations (Idempotency-Key, expectedVersion)"
+                },
+                {
+                  "from": "API Gateway",
+                  "to": "Primary Shard",
+                  "label": "2. Atomic CAS write + outbox record"
+                },
+                {
+                  "from": "Primary Shard",
+                  "to": "Async Log",
+                  "label": "3. Publish domain event asynchronously"
+                },
+                {
+                  "from": "API Gateway",
+                  "to": "Client",
+                  "label": "4. Return 200 OK with ETag & stateVersion"
+                }
+              ],
+              "summary": "Explicit NFRs, entity keys, idempotent APIs, and alternative comparisons complete the RESHADED specification.",
+              "imageUrl": "/diagrams/kill-full-table-scans/sections/stage-nfr-entity-api-alternatives-kill-full-table-scans/medium.png"
+            }
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-kill-full-table-scans-3-bo",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- `primary_entities` (`entity_id` PK / partition key, `tenant_id`, `state_version BIGINT`, `payload_json`, `updated_at_ms`, `expires_at_ms`): partitioned by `(tenant_id, entity_id)` so hot-path lookups and optimistic CAS updates stay local to a single shard.\n- `idempotency_ledger` (`idempotency_key` PK, `request_hash`, `status`, `response_blob`, `ttl_expires_at`): prevents duplicate side effects on client retries."
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-kill-full-table-scans-4-su",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "When a single bottleneck threatens end-to-end availability, build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks.",
+            "highlights": [
+              "**Core Mechanics:** On a `180M`-row (`240 GB`) PostgreSQL 16 `orders_ledger` table where only `3.2%` (`5.7M` rows) are `PENDING_SETTLEMENT`, an index solely on `(created_at)` forces Postgres to scan millions of historical `SETTLED` rows backward."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeCheck": {
+      "question": "Why is a Partial Covering Index with CREATE INDEX CONCURRENTLY ideal for the 180M-row orders_ledger settlement query?",
+      "options": [
+        {
+          "id": "a",
+          "text": "It indexes only the 3.2% PENDING_SETTLEMENT rows, enables Index-Only Scans via INCLUDE, and builds without blocking concurrent writes",
+          "correct": true,
+          "feedback": "Correct: partial indexing cuts index size by ~97%, INCLUDE avoids heap reads, and CONCURRENTLY prevents write downtime."
+        },
+        {
+          "id": "b",
+          "text": "Because CREATE INDEX CONCURRENTLY automatically deletes old SETTLED rows",
+          "correct": false,
+          "feedback": "Partial indexes filter which rows are indexed; they never delete table rows."
+        },
+        {
+          "id": "c",
+          "text": "Because PostgreSQL disables shared_buffers for non-partial indexes",
+          "correct": false,
+          "feedback": "PostgreSQL uses shared_buffers for all indexes, but smaller partial indexes fit in RAM without thrashing."
+        }
+      ]
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-kill-full-table-scans-1",
+        "question": "Why is a Partial Covering Index with CREATE INDEX CONCURRENTLY ideal for the 180M-row orders_ledger settlement query?",
+        "options": [
+          {
+            "id": "a",
+            "text": "It indexes only the 3.2% PENDING_SETTLEMENT rows, enables Index-Only Scans via INCLUDE, and builds without blocking concurrent writes",
+            "correct": true,
+            "feedback": "Correct: partial indexing cuts index size by ~97%, INCLUDE avoids heap reads, and CONCURRENTLY prevents write downtime."
+          },
+          {
+            "id": "b",
+            "text": "Because CREATE INDEX CONCURRENTLY automatically deletes old SETTLED rows",
+            "correct": false,
+            "feedback": "Partial indexes filter which rows are indexed; they never delete table rows."
+          },
+          {
+            "id": "c",
+            "text": "Because PostgreSQL disables shared_buffers for non-partial indexes",
+            "correct": false,
+            "feedback": "PostgreSQL uses shared_buffers for all indexes, but smaller partial indexes fit in RAM without thrashing."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Eliminating Full Table Scans Under Concurrency."
+      },
+      {
+        "id": "kc-kill-full-table-scans-2",
+        "question": "Regarding 'Why full/backward index scans thrash buffer pools at 2,400 QPS', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "On a 180M-row (240 GB) PostgreSQL 16 orders_ledger table where only 3.2% (5.7M rows) are PENDING_SETTLEMENT, an index solely on (created_at) forces Postgres to scan millions…",
+            "correct": true,
+            "feedback": "Correct: On a 180M-row (240 GB) PostgreSQL 16 orders_ledger table where only 3.2% (5.7M rows) are PENDING_SETTLEMENT, an index solely on (created_at) forces Postgres to scan millions…"
+          },
+          {
+            "id": "b",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "c",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Eliminating Full Table Scans Under Concurrency."
+      },
+      {
+        "id": "kc-kill-full-table-scans-3",
+        "question": "Regarding 'What happens without a partial covering index and lock-safe deployment', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "b",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          },
+          {
+            "id": "c",
+            "text": "Two compounding mistakes turn a missing index into a production outage: 1.",
+            "correct": true,
+            "feedback": "Correct: Two compounding mistakes turn a missing index into a production outage: 1."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Eliminating Full Table Scans Under Concurrency."
+      },
+      {
+        "id": "kc-kill-full-table-scans-4",
+        "question": "In a Principal/Staff interview discussing Eliminating Full Table Scans Under Concurrency under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "**The Core Idea (Beginner):** On a `180M`-row (`240 GB`) PostgreSQL 16 `orders_ledger` table where only `3.2%` (`5.7M` rows) are `PENDING_SETTLEMENT`, an index solely on `(created_at)` forces Postgres to scan millions of historical `SETTLED` rows.\n\n**How It Flows:** Think of Eliminating Full Table Scans Under Concurrency as a clear step-by-step chain: merchant_id → created_at DESC → WHERE PENDING → INCLUDE → Settlement Svc.\n\n**Why Beginners Should Care:** Build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks.",
+      "spark": {
+        "summary": "On a `180M`-row (`240 GB`) PostgreSQL 16 `orders_ledger` table where only `3.2%` (`5.7M` rows) are `PENDING_SETTLEMENT`, an index solely on `(created_at)` forces Postgres to scan millions of historical `SETTLED` rows.",
+        "keyTakeaway": "Build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why full/backward index scans thrash buffer pools at 2,400 QPS",
+          "eyebrow": "Beginner Path · Step 01",
+          "purpose": "The mechanism: understand how Why full/backward index scans thrash buffer pools at 2,400 QPS works from first principles.",
+          "explanation": "On a `180M`-row (`240 GB`) PostgreSQL 16 `orders_ledger` table where only `3.2%` (`5.7M` rows) are `PENDING_SETTLEMENT`, an index solely on `(created_at)` forces Postgres to scan millions of historical `SETTLED` rows backward, pulling cold heap pages into the `32 GB` `shared_buffers`. At `2,400 QPS`, NVMe read IOPS saturate at `16,000`, p99 jumps from `12 ms` to `14.8 s`, and all `500` HikariCP connections block.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "What happens without a partial covering index and lock-safe deployment",
+          "eyebrow": "Beginner Path · Step 02",
+          "purpose": "The problem: see what breaks without What happens without a partial covering index and lock-safe deployment under real concurrency or scale.",
+          "explanation": "Two compounding mistakes turn a missing index into a production outage: 1. **Buffer Pool Thrashing**: Scanning cold heap rows evicts hot working-set pages, causing every concurrent checkout query to stall on disk I/O. 2.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "tree-index",
+            "eyebrow": "Partial Covering B-Tree",
+            "title": "Partial Index (3.2% rows) + INCLUDE → Index-Only Scan (<10ms)",
+            "nodes": [
+              {
+                "label": "merchant_id",
+                "role": "Equality prefix"
+              },
+              {
+                "label": "created_at DESC",
+                "role": "Pre-sorted LIMIT 50"
+              },
+              {
+                "label": "WHERE PENDING",
+                "role": "Only 5.7M of 180M"
+              },
+              {
+                "label": "INCLUDE",
+                "role": "Index-Only Scan"
+              }
+            ],
+            "cards": [
+              {
+                "label": "Partial Predicate",
+                "detail": "WHERE status='PENDING_SETTLEMENT' shrinks index size by ~97%."
+              },
+              {
+                "label": "Column Order",
+                "detail": "(merchant_id, created_at DESC) satisfies filter + sort with zero sort node."
+              },
+              {
+                "label": "INCLUDE Columns",
+                "detail": "Covers SELECT fields so Postgres skips random heap page fetches."
+              },
+              {
+                "label": "CONCURRENTLY",
+                "detail": "Builds online without blocking 1,200 writes/sec on orders_ledger."
+              }
+            ],
+            "summary": "A 5.7M-row partial covering index fits entirely in shared_buffers and serves 2,400 QPS via Index-Only Scans in < 10 ms."
+          },
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Naive solution (and why full composite indexes or plain CREATE INDEX fail)",
+          "eyebrow": "Beginner Path · Step 03",
+          "purpose": "The problem: see what breaks without Naive solution under real concurrency or scale.",
+          "explanation": "A naive fix runs `CREATE INDEX idx_merchant_status_created ON orders_ledger (merchant_id, status, created_at DESC);`: **Table Write Outage**: Without `CONCURRENTLY`, `CREATE INDEX` blocks all `INSERT`/`UPDATE` traffic on the 240 GB table. **Bloated Index**: Indexing all `180M` rows wastes tens of GBs of RAM and write amplification for `96.8%` historical rows.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: CREATE INDEX CONCURRENTLY + Partial Covering Index + Guardrails",
+          "eyebrow": "Beginner Path · Step 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Production Postgres remediation combines online indexing with pool protection: **Partial Covering Index**: `CREATE INDEX CONCURRENTLY idx_orders_pending_merchant ON orders_ledger (merchant_id, created_at DESC) INCLUDE (order_id, amount_cents) WHERE status = 'PENDING_SETTLEMENT';` (with `lock_timeout = '2s'`).",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "cache-tier",
+            "eyebrow": "Buffer Pool & Pool Isolation",
+            "title": "Index-Only Scan in shared_buffers + Bulkhead HikariCP Pools",
+            "nodes": [
+              {
+                "label": "Settlement Svc",
+                "role": "Separate pool + timeout"
+              },
+              {
+                "label": "shared_buffers",
+                "role": "Hot 5.7M-row B-Tree"
+              },
+              {
+                "label": "Visibility Map",
+                "role": "Skips heap fetch"
+              },
+              {
+                "label": "240GB Heap",
+                "role": "Zero cold-page thrash"
+              }
+            ],
+            "cards": [
+              {
+                "label": "Index-Only Scan",
+                "detail": "Visibility Map + INCLUDE columns avoid touching the 240 GB heap."
+              },
+              {
+                "label": "Statement Timeout",
+                "detail": "2s DB timeout prevents runaway queries from pinning HikariCP."
+              },
+              {
+                "label": "Pool Bulkhead",
+                "detail": "Separates settlement batch reads from checkout write connections."
+              },
+              {
+                "label": "pg_stat_statements",
+                "detail": "Alerts on mean_exec_time or shared_blks_read regressions."
+              }
+            ],
+            "summary": "Keeping the partial index hot in shared_buffers drops NVMe IOPS and brings p99 latency under 10 ms at 2,400 QPS."
+          },
+          "level": "L3 · FOUNDATIONS"
+        }
+      ],
+      "finalSummary": "Build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks.",
+      "summary": "A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks."
+    },
+    "intermediate": {
+      "byteSummary": "**Core Mechanics:** On a `180M`-row (`240 GB`) PostgreSQL 16 `orders_ledger` table where only `3.2%` (`5.7M` rows) are `PENDING_SETTLEMENT`, an index solely on `(created_at)` forces Postgres to scan millions of historical `SETTLED` rows backward.\n\n**Visual & Structural Flow:** Depicts Partial Index (3.2% rows) + INCLUDE → Index-Only Scan (<10ms) (merchant_id → created_at DESC → WHERE PENDING → INCLUDE); Index-Only Scan in shared_buffers + Bulkhead HikariCP Pools (Settlement Svc → shared_buffers → Visibility Map → 240GB Heap).\n\n**Trade-Offs & Production:** A naive fix runs `CREATE INDEX idx_merchant_status_created ON orders_ledger (merchant_id, status, created_at DESC);`: **Table Write Outage**: Without `CONCURRENTLY`, `CREATE. Production Postgres remediation combines online indexing with pool protection: **Partial Covering Index**: `CREATE INDEX CONCURRENTLY idx_orders_pending_merchant ON orders_ledger.\n\n**Failure Modes & Application:** Partial covering indexes are a high-leverage optimization across OLTP workloads: **Job Queues & Outbox Tables**: Indexing only `WHERE status = 'PENDING'` keeps queue polling `O(active)` instead of `O(history)`.",
+      "spark": {
+        "summary": "A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime.",
+        "keyTakeaway": "Build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks."
+      },
+      "summary": "A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks."
+    },
+    "advanced": {
+      "byteSummary": "**Internals & Invariants (Advanced):** A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime.\n\n**Production Trade-Offs:** A naive fix runs `CREATE INDEX idx_merchant_status_created ON orders_ledger (merchant_id, status, created_at DESC);`: **Table Write Outage**: Without `CONCURRENTLY`, `CREATE INDEX` blocks all `INSERT`/`UPDATE` traffic on the 240 GB table.\n\n**Failure Modes & Edge Cases:** Partial covering indexes are a high-leverage optimization across OLTP workloads: **Job Queues & Outbox Tables**: Indexing only `WHERE status = 'PENDING'` keeps queue polling `O(active)` instead of `O(history)`.\n\n**Principal Takeaway:** Build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks.",
+      "spark": {
+        "summary": "A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime.",
+        "keyTakeaway": "Build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why full/backward index scans thrash buffer pools at 2,400 QPS",
+          "eyebrow": "Advanced Path · Stage 01",
+          "purpose": "The mechanism: understand how Why full/backward index scans thrash buffer pools at 2,400 QPS works from first principles.",
+          "explanation": "On a `180M`-row (`240 GB`) PostgreSQL 16 `orders_ledger` table where only `3.2%` (`5.7M` rows) are `PENDING_SETTLEMENT`, an index solely on `(created_at)` forces Postgres to scan millions of historical `SETTLED` rows backward, pulling cold heap pages into the `32 GB` `shared_buffers`. At `2,400 QPS`, NVMe read IOPS saturate at `16,000`, p99 jumps from `12 ms` to `14.8 s`, and all `500` HikariCP connections block.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L4 · FUNDAMENTALS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "What happens without a partial covering index and lock-safe deployment",
+          "eyebrow": "Advanced Path · Stage 02",
+          "purpose": "The problem: see what breaks without What happens without a partial covering index and lock-safe deployment under real concurrency or scale.",
+          "explanation": "Two compounding mistakes turn a missing index into a production outage:\n\n1. **Buffer Pool Thrashing**: Scanning cold heap rows evicts hot working-set pages, causing every concurrent checkout query to stall on disk I/O.\n2. **Blocking DDL**: Running plain `CREATE INDEX` acquires a `SHARE` lock that blocks all `1,200 writes/sec` (`INSERT`/`UPDATE`) for 20+ minutes.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "tree-index",
+            "eyebrow": "Partial Covering B-Tree",
+            "title": "Partial Index (3.2% rows) + INCLUDE → Index-Only Scan (<10ms)",
+            "nodes": [
+              {
+                "label": "merchant_id",
+                "role": "Equality prefix"
+              },
+              {
+                "label": "created_at DESC",
+                "role": "Pre-sorted LIMIT 50"
+              },
+              {
+                "label": "WHERE PENDING",
+                "role": "Only 5.7M of 180M"
+              },
+              {
+                "label": "INCLUDE",
+                "role": "Index-Only Scan"
+              }
+            ],
+            "cards": [
+              {
+                "label": "Partial Predicate",
+                "detail": "WHERE status='PENDING_SETTLEMENT' shrinks index size by ~97%."
+              },
+              {
+                "label": "Column Order",
+                "detail": "(merchant_id, created_at DESC) satisfies filter + sort with zero sort node."
+              },
+              {
+                "label": "INCLUDE Columns",
+                "detail": "Covers SELECT fields so Postgres skips random heap page fetches."
+              },
+              {
+                "label": "CONCURRENTLY",
+                "detail": "Builds online without blocking 1,200 writes/sec on orders_ledger."
+              }
+            ],
+            "summary": "A 5.7M-row partial covering index fits entirely in shared_buffers and serves 2,400 QPS via Index-Only Scans in < 10 ms."
+          },
+          "level": "L5 · APPLIED DESIGN"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Naive solution (and why full composite indexes or plain CREATE INDEX fail)",
+          "eyebrow": "Advanced Path · Stage 03",
+          "purpose": "The problem: see what breaks without Naive solution under real concurrency or scale.",
+          "explanation": "A naive fix runs `CREATE INDEX idx_merchant_status_created ON orders_ledger (merchant_id, status, created_at DESC);`:\n\n- **Table Write Outage**: Without `CONCURRENTLY`, `CREATE INDEX` blocks all `INSERT`/`UPDATE` traffic on the 240 GB table.\n- **Bloated Index**: Indexing all `180M` rows wastes tens of GBs of RAM and write amplification for `96.8%` historical rows.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 · APPLIED DESIGN"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: CREATE INDEX CONCURRENTLY + Partial Covering Index + Guardrails",
+          "eyebrow": "Advanced Path · Stage 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Production Postgres remediation combines online indexing with pool protection:\n\n- **Partial Covering Index**: `CREATE INDEX CONCURRENTLY idx_orders_pending_merchant ON orders_ledger (merchant_id, created_at DESC) INCLUDE (order_id, amount_cents) WHERE status = 'PENDING_SETTLEMENT';` (with `lock_timeout = '2s'`).\n- **Query & Pool Guardrails**: Set `statement_timeout = '2000ms'` and isolate settlement reads onto a read replica or separate bulkhead HikariCP pool so checkout transactions are never starved.\n- **CI/CD Regression Check**: Enforce `EXPLAIN (ANALYZE, BUFFERS)` checks in CI against realistic stats.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "cache-tier",
+            "eyebrow": "Buffer Pool & Pool Isolation",
+            "title": "Index-Only Scan in shared_buffers + Bulkhead HikariCP Pools",
+            "nodes": [
+              {
+                "label": "Settlement Svc",
+                "role": "Separate pool + timeout"
+              },
+              {
+                "label": "shared_buffers",
+                "role": "Hot 5.7M-row B-Tree"
+              },
+              {
+                "label": "Visibility Map",
+                "role": "Skips heap fetch"
+              },
+              {
+                "label": "240GB Heap",
+                "role": "Zero cold-page thrash"
+              }
+            ],
+            "cards": [
+              {
+                "label": "Index-Only Scan",
+                "detail": "Visibility Map + INCLUDE columns avoid touching the 240 GB heap."
+              },
+              {
+                "label": "Statement Timeout",
+                "detail": "2s DB timeout prevents runaway queries from pinning HikariCP."
+              },
+              {
+                "label": "Pool Bulkhead",
+                "detail": "Separates settlement batch reads from checkout write connections."
+              },
+              {
+                "label": "pg_stat_statements",
+                "detail": "Alerts on mean_exec_time or shared_blks_read regressions."
+              }
+            ],
+            "summary": "Keeping the partial index hot in shared_buffers drops NVMe IOPS and brings p99 latency under 10 ms at 2,400 QPS."
+          },
+          "level": "L6 · SCALE & TRADE-OFFS"
+        },
+        {
+          "id": "05-system-design-applications",
+          "title": "Where Partial & Covering Indexes apply in System Design",
+          "eyebrow": "Advanced Path · Stage 05",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "Partial covering indexes are a high-leverage optimization across OLTP workloads:\n\n- **Job Queues & Outbox Tables**: Indexing only `WHERE status = 'PENDING'` keeps queue polling `O(active)` instead of `O(history)`.\n- **Payment & Ledger Dashboards**: Serving `LIMIT 50` merchant views via Index-Only Scans.\n- **Zero-Downtime Migrations**: Using `CONCURRENTLY` + `lock_timeout` in automated migration pipelines.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L7 · STAFF / PRINCIPAL"
+        }
+      ],
+      "finalSummary": "Build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks.",
+      "summary": "A 180M-row Postgres settlement query scanning cold pages thrashes shared_buffers and hits 14.8s p99; creating a Partial Covering Index CONCURRENTLY for status='PENDING_SETTLEMENT' cuts p99 below 10 ms with zero write downtime.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, build a Partial Covering Index (WHERE status='PENDING_SETTLEMENT' with INCLUDE) using CREATE INDEX CONCURRENTLY to shrink the index by 97%, enable Index-Only Scans, and avoid ACCESS EXCLUSIVE locks."
+    }
+  },
+  "prerequisites": [
+    {
+      "title": "RESHADED Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Eliminating Full Table Scans Under Concurrency before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ]
+}

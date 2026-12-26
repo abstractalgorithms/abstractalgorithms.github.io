@@ -1,0 +1,314 @@
+{
+  "id": "design-raft-snapshot-compaction-pipeline",
+  "slug": "design-raft-snapshot-compaction-pipeline",
+  "title": "Design a Zero-Stall Raft Log Compaction & Snapshot Streaming Engine",
+  "problemType": "system-design",
+  "postType": "system-design",
+  "journeyFormat": "RESHADED",
+  "pedagogicalFramework": "RESHADED",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "Design a Raft log compaction and snapshot streaming pipeline for a 50 GB replicated state machine (etcd/TiKV scale) that truncates unbounded logs without pausing foreground writes and streams snapshots cleanly to lagging followers.",
+  "spark": {
+    "summary": "A Raft write-ahead log grows forever unless compacted into snapshots. Naive stop-the-world snapshotting freezes consensus, triggers false leader elections, and floods network links when catching up a lagging follower.",
+    "keyTakeaway": "Take **non-blocking point-in-time snapshots** via **CoW / MVCC checkpoints**, truncate Raft logs **only below the snapshot index**, and catch up far-behind followers with **chunked, rate-limited `InstallSnapshot` RPCs**.",
+    "keyTakeawayByDepth": {
+      "beginner": "Instead of replaying a giant million-line diary from day one when a new replica joins, mail it a clean photo of the current notebook (snapshot) plus only the few pages written since the photo.",
+      "intermediate": "Trigger compaction once log size passes a threshold (e.g. 512 MB or 100k entries), build checkpoints asynchronously on a RocksDB/LMDB snapshot without holding the Raft apply mutex, and stream chunks with backpressure.",
+      "advanced": "Guard against election storms by isolating snapshot I/O from the Raft heartbeat loop, validate every chunk with CRC32, and atomically swap follower state machines only after `fsync`-ing the complete snapshot metadata."
+    },
+    "byteSummary": "**Why compact:** Unbounded Raft logs fill disks and make follower recovery take hours.\n\n**No stalls:** Take **MVCC/CoW snapshots asynchronously** off the consensus heartbeat thread.\n\n**Catch-up:** Stream **chunked, throttled `InstallSnapshot`** RPCs, then resume normal `AppendEntries`.",
+    "byteSummaryByDepth": {
+      "beginner": "**Photo + New Pages:** Mail a clean state snapshot plus recent log entries so lagging nodes catch up fast.",
+      "intermediate": "**Isolation:** Keep snapshot disk I/O separate from Raft heartbeats to prevent false leader elections.",
+      "advanced": "**Safety:** Never discard log entries above `lastIncludedIndex` or still needed by active `AppendEntries` streams."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "rft-01-req",
+      "key": "R",
+      "eyebrow": "RESHADED · R/E — REQUIREMENTS & FAILURE PRESSURE",
+      "title": "Why naive snapshotting causes false Raft elections",
+      "level": "L5 · CONSENSUS",
+      "blocks": [
+        {
+          "id": "rft-01-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Every Raft cluster eventually outgrows its write-ahead log. If you pause the Raft apply thread to serialize a **50 GB state machine** to disk, the leader stops sending heartbeats—causing healthy followers to assume the leader died and launch a **disruptive election storm**."
+          }
+        },
+        {
+          "id": "rft-01-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Updating a team scoreboard while someone takes a photo: use a **frozen copy** behind the scenes so the live game never pauses and fans never think the referee walked off the field."
+          }
+        },
+        {
+          "id": "rft-01-metrics",
+          "type": "metric-strip",
+          "depth": "intermediate",
+          "payload": {
+            "items": [
+              {
+                "label": "State size",
+                "value": "50 GB",
+                "detail": "MVCC / RocksDB store"
+              },
+              {
+                "label": "Heartbeat RTT",
+                "value": "50–100 ms",
+                "detail": "Must never stall"
+              },
+              {
+                "label": "Chunk size",
+                "value": "4 MB",
+                "detail": "InstallSnapshot stream"
+              },
+              {
+                "label": "Compaction gap",
+                "value": "100k entries",
+                "detail": "Truncate safely below"
+              }
+            ]
+          }
+        },
+        {
+          "id": "rft-01-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why should snapshot serialization NEVER run on the Raft heartbeat/election thread?",
+            "options": [
+              {
+                "id": "rftq1-a",
+                "text": "Disk stalls delay heartbeats past the election timeout, triggering unnecessary leader elections.",
+                "correct": true,
+                "feedback": "Isolate heavy snapshot I/O on a dedicated worker pool with rate limiting."
+              },
+              {
+                "id": "rftq1-b",
+                "text": "Because Raft logs cannot be read in parallel.",
+                "correct": false,
+                "feedback": "Snapshots read an immutable point-in-time checkpoint, freeing the live thread."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "rft-02-arch",
+      "key": "H",
+      "eyebrow": "RESHADED · H/D — SNAPSHOT STREAMING & SAFETY",
+      "title": "Async MVCC checkpoints & chunked InstallSnapshot",
+      "level": "L5 · ARCHITECTURE",
+      "blocks": [
+        {
+          "id": "rft-02-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Leaders capture an instantaneous **MVCC/CoW checkpoint** recording `(lastIncludedIndex, lastIncludedTerm)`. A background streamer reads the checkpoint in `4 MB` CRC-verified chunks, throttles bandwidth so live client traffic keeps priority, and sends `InstallSnapshot` to any follower whose `nextIndex` fell behind the truncated log prefix."
+          }
+        },
+        {
+          "id": "rft-02-diagram",
+          "type": "structured-diagram",
+          "title": "Zero-Stall Raft Snapshot Compaction Pipeline",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "graphNodes": [
+                {
+                  "id": "raft",
+                  "label": "Raft Core",
+                  "role": "Heartbeat / Apply",
+                  "icon": "service",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "snap",
+                  "label": "MVCC Snapshot",
+                  "role": "Zero-copy ckpt",
+                  "icon": "database",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                },
+                {
+                  "id": "stream",
+                  "label": "Chunk Streamer",
+                  "role": "4MB + Rate Limit",
+                  "icon": "queue",
+                  "col": 2,
+                  "row": 0,
+                  "tone": "amber"
+                },
+                {
+                  "id": "fol",
+                  "label": "Lagging Follower",
+                  "role": "Atomic swap",
+                  "icon": "database",
+                  "col": 2,
+                  "row": 2,
+                  "tone": "primary"
+                }
+              ],
+              "graphEdges": [
+                {
+                  "from": "raft",
+                  "to": "snap",
+                  "label": "Pin index",
+                  "tone": "green"
+                },
+                {
+                  "from": "snap",
+                  "to": "stream",
+                  "label": "Async read",
+                  "tone": "amber"
+                },
+                {
+                  "from": "stream",
+                  "to": "fol",
+                  "label": "InstallSnapshot",
+                  "tone": "green"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "rft-02-table",
+          "type": "table",
+          "depth": "intermediate",
+          "payload": {
+            "rows": [
+              [
+                "`AppendEntries`",
+                "Follower within retained WAL tail",
+                "Individual log entries"
+              ],
+              [
+                "`InstallSnapshot`",
+                "Follower behind `lastIncludedIndex`",
+                "Chunked 4 MB state checkpoint + CRC32"
+              ]
+            ],
+            "columns": [
+              "Catch-Up RPC",
+              "When Used",
+              "Payload"
+            ]
+          }
+        },
+        {
+          "id": "rft-02-code",
+          "type": "code",
+          "depth": "intermediate",
+          "payload": {
+            "language": "python",
+            "title": "Safe snapshot truncation guard (Python)",
+            "code": "def compact_log(raft_log, state_machine, threshold=100_000):\n    if len(raft_log) < threshold:\n        return\n    # Pin immutable MVCC checkpoint off the heartbeat thread\n    snap = state_machine.create_checkpoint()\n    snap.fsync()\n    # Truncate ONLY strictly at or below durable snapshot index\n    raft_log.truncate_up_to(snap.last_included_index, snap.last_included_term)"
+          }
+        },
+        {
+          "id": "rft-02-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Call out **follower atomic swap**: write incoming `InstallSnapshot` chunks to a **staging directory**, verify the final CRC checksum + `fsync`, then atomically rename over the live DB path so a mid-transfer crash never corrupts state."
+          }
+        },
+        {
+          "id": "rft-02-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "When does a Raft leader switch from `AppendEntries` to `InstallSnapshot` for a lagging follower?",
+            "options": [
+              {
+                "id": "rftq2-a",
+                "text": "When the follower's `nextIndex` has already been compacted and discarded from the leader's log.",
+                "correct": true,
+                "feedback": "Once log entries are gone, only a full checkpoint restores the follower safely."
+              },
+              {
+                "id": "rftq2-b",
+                "text": "On every single client write request.",
+                "correct": false,
+                "feedback": "Normal replication always uses lightweight `AppendEntries`."
+              }
+            ]
+          }
+        },
+        {
+          "id": "rft-02-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Deep-dive posts to read next",
+                "answer": "Problems: **[Linearizable Metadata Store](/problem/design-linearizable-metadata-store)** · **[B+Tree CoW Shadow Pages](/problem/bplus-tree-latch-contention-recovery)** · **[Design an LSM-Tree](/problem/design-lsm-tree)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "rft-02-summary",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "Keep consensus heartbeats strictly isolated from heavy snapshot disk and network I/O.",
+            "highlights": [
+              "Truncate Raft logs only up to the durable `lastIncludedIndex` recorded inside the snapshot.",
+              "Stream lagging followers via throttled, CRC-verified `InstallSnapshot` chunks before resuming `AppendEntries`."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "prompt": "What two metadata fields identify a Raft snapshot boundary?",
+        "answer": "`lastIncludedIndex` and `lastIncludedTerm`."
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "When does a Raft leader send `InstallSnapshot` instead of `AppendEntries`?",
+        "answer": "When the follower's `nextIndex` points to a log entry that has already been compacted and discarded."
+      }
+    ],
+    "exercises": [
+      {
+        "depth": "intermediate",
+        "prompt": "Design the atomic swap procedure on a follower receiving a 50 GB `InstallSnapshot` so a mid-transfer crash leaves zero corrupted state.",
+        "id": "ex-rft-swap",
+        "title": "Design a crash-safe follower InstallSnapshot atomic swap",
+        "reviewQuestions": [
+          "Why must incoming chunks stage and fsync before renaming over the live directory?",
+          "How do you isolate snapshot disk I/O from Raft heartbeat timeouts?"
+        ]
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": "Periodic full-file snapshot + log truncation.",
+    "intermediate": "Async MVCC/CoW checkpointing + throttled 4 MB `InstallSnapshot` streaming.",
+    "advanced": "Dedicated I/O thread pool, CRC32 chunk validation, and atomic follower SSTable ingestion."
+  }
+}

@@ -1,0 +1,953 @@
+{
+  "id": "grpc-http2-l7",
+  "slug": "grpc-http2-l7",
+  "title": "Load Balancing gRPC & HTTP/2 Across Kubernetes Pods",
+  "problemType": "engineering",
+  "postType": "engineering",
+  "journeyFormat": "PROD-PLAYBOOK",
+  "pedagogicalFramework": "PROD-PLAYBOOK",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "medium",
+  "prompt": "Your payment-ledger gRPC service runs on Kubernetes behind an AWS Network Load Balancer (L4). During a 10x traffic surge, HPA scales the backend from 4 to 24 pods, yet CPU stays at 98% on the original 4 pods while the 20 new pods sit at 3% CPU. Existing Java and Python gRPC clients keep sending 100% of their 45,000 RPS over their initial subchannels. Diagnose why L4 load balancing fails for HTTP/2 and design a zero-downtime fix.",
+  "spark": {
+    "summary": "gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin with MAX_CONNECTION_AGE balances all 24 pods in <30s.",
+    "keyTakeaway": "When a single bottleneck threatens end-to-end availability, never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY.",
+    "keyTakeawayByDepth": {
+      "beginner": "gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin with MAX_CONNECTION_AGE balances all 24 pods in <30s.",
+      "intermediate": "When a single bottleneck threatens end-to-end availability, never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY.",
+      "advanced": "When a single bottleneck threatens end-to-end availability, never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY."
+    },
+    "byteSummary": "**Core Mechanics:** Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP subchannel** per backend connection.\n\n**Visual & Structural Flow:** Depicts HPA Scale 4 → 24 Pods: L4 NLB Pinning vs. L7 Round-Robin + GOAWAY (gRPC Client (120x) → Envoy L7 / Headless → Orig 4 Pods → New 20 Pods); gRPC Client (round_robin) / Envoy L7 → 24 Pods w/ Jittered GOAWAY (120 gRPC Clients → L7 Envoy / DNS → 24 Backend Pods → GOAWAY Grace).\n\n**Trade-Offs & Production:** Using a standard Kubernetes `ClusterIP` (`kube-proxy` L4 iptables/IPVS) has the exact same TCP-pinning flaw as an AWS NLB—`kube-proxy` only picks a backend pod when the TCP socket is first established. Production gRPC platforms balance at **Layer 7 (per-RPC)** in one of two ways: **Option A — L7 Proxy / Service Mesh (Envoy / Linkerd / Istio)**: Route gRPC through Envoy L7.\n\n**Failure Modes & Application:** L7 HTTP/2 balancing and `GOAWAY` connection aging are essential across modern RPC meshes: **High-QPS Microservice Meshes**: Preventing HPA scale-out starvation in Envoy, Istio, or Linkerd.",
+    "byteSummaryByDepth": {
+      "beginner": "gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to…",
+      "intermediate": "**Core Mechanics:** Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP subchannel** per backend connection.",
+      "advanced": "**Core Mechanics:** Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP subchannel** per backend connection.\n\n**Visual & Structural Flow:** Depicts HPA Scale 4 → 24 Pods: L4 NLB Pinning vs. L7 Round-Robin + GOAWAY (gRPC Client (120x) → Envoy L7 / Headless → Orig 4 Pods → New 20 Pods); gRPC Client (round_robin) / Envoy L7 → 24 Pods w/ Jittered GOAWAY (120 gRPC Clients → L7 Envoy / DNS → 24 Backend Pods → GOAWAY Grace).\n\n**Trade-Offs & Production:** Using a standard Kubernetes `ClusterIP` (`kube-proxy` L4 iptables/IPVS) has the exact same TCP-pinning flaw as an AWS NLB—`kube-proxy` only picks a backend pod when the TCP socket is first established. Production gRPC platforms balance at **Layer 7 (per-RPC)** in one of two ways: **Option A — L7 Proxy / Service Mesh (Envoy / Linkerd / Istio)**: Route gRPC through Envoy L7.\n\n**Failure Modes & Application:** L7 HTTP/2 balancing and `GOAWAY` connection aging are essential across modern RPC meshes: **High-QPS Microservice Meshes**: Preventing HPA scale-out starvation in Envoy, Istio, or Linkerd."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "01-why-this-problem-matters",
+      "key": "01",
+      "eyebrow": "STAGE 01 · WHY IT MATTERS",
+      "title": "Why L4 load balancing fails for gRPC and HTTP/2",
+      "level": "L4 · FUNDAMENTALS",
+      "blocks": [
+        {
+          "id": "01-why-this-problem-matters-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "An AWS Network Load Balancer (L4) only load-balances **new TCP connections**."
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-2-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "When a single bottleneck threatens end-to-end availability, never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY."
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-3-diagram",
+          "type": "structured-diagram",
+          "title": "Why L4 load balancing fails for gRPC and HTTP/2",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "title": "Why L4 load balancing fails for gRPC and HTTP/2",
+              "graphNodes": [
+                {
+                  "id": "in",
+                  "label": "Ingress",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "core",
+                  "label": "Core Engine",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                }
+              ],
+              "imageUrl": "/diagrams/grpc-http2-l7/sections/01-why-this-problem-matters/medium.png",
+              "graphEdges": []
+            }
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "When HPA scales backend pods from `4` to `24` during a `10×` surge (`45,000 RPS`), the `120` client pods keep all RPCs pinned on their existing 4 TCP sockets—leaving the 20 new pods at 3% CPU."
+          }
+        }
+      ]
+    },
+    {
+      "id": "02-what-is-the-impact",
+      "key": "02",
+      "eyebrow": "STAGE 02 · IMPACT",
+      "title": "What happens when HTTP/2 subchannels pin to old pods",
+      "level": "L5 · APPLIED DESIGN",
+      "blocks": [
+        {
+          "id": "02-what-is-the-impact-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "The problem: see what breaks without What happens when HTTP/2 subchannels pin to old pods under real concurrency or scale."
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-2-diagram",
+          "type": "structured-diagram",
+          "title": "HPA Scale 4 → 24 Pods: L4 NLB Pinning vs. L7 Round-Robin + GOAWAY",
+          "payload": {
+            "spec": {
+              "kind": "sequence-timeline",
+              "eyebrow": "L4 Pinning vs. L7 Per-RPC Balancing",
+              "title": "HPA Scale 4 → 24 Pods: L4 NLB Pinning vs. L7 Round-Robin + GOAWAY",
+              "actors": [
+                {
+                  "id": "cli",
+                  "label": "gRPC Client (120x)"
+                },
+                {
+                  "id": "l7",
+                  "label": "Envoy L7 / Headless"
+                },
+                {
+                  "id": "p4",
+                  "label": "Orig 4 Pods"
+                },
+                {
+                  "id": "p20",
+                  "label": "New 20 Pods"
+                }
+              ],
+              "events": [
+                {
+                  "from": "cli",
+                  "to": "p4",
+                  "label": "L4 NLB: 100% of 45k RPS pinned!",
+                  "status": "fail"
+                },
+                {
+                  "from": "l7",
+                  "to": "p20",
+                  "label": "L7 / Client round_robin discovers 24 IPs",
+                  "status": "ok"
+                },
+                {
+                  "from": "p4",
+                  "to": "cli",
+                  "label": "MAX_CONNECTION_AGE (5m+jit) → GOAWAY",
+                  "status": "warn"
+                },
+                {
+                  "from": "cli",
+                  "to": "p20",
+                  "label": "Even ~1,875 RPS/pod (<10% skew)",
+                  "status": "ok"
+                }
+              ],
+              "summary": "L7 per-RPC balancing (or client-side round_robin on a K8s headless service) + jittered GOAWAY distributes 45k RPS evenly.",
+              "imageUrl": "/diagrams/grpc-http2-l7/sections/02-what-is-the-impact/medium.png"
+            }
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "1. **98% vs. 3% CPU Skew**: Original 4 pods saturate and drop requests while 20 newly scaled pods sit idle.\n2. **TLS 1.3 Reconnect Storms**: Naively closing connections every few seconds without jitter triggers expensive TLS 1.3 mTLS handshake bursts."
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Load Balancing gRPC & HTTP/2 Across Kubernetes Pods, watch how what happens when http/2 subchannels pin to old pods interacts with tail latency, retry amplification, and partial failures. gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin with MAX_CONNECTION_AGE balances all 24 pods in <30s."
+          }
+        }
+      ]
+    },
+    {
+      "id": "03-naive-solution",
+      "key": "03",
+      "eyebrow": "STAGE 03 · NAIVE SOLUTION",
+      "title": "Naive solution (and why ClusterIP or short client timeouts fail)",
+      "level": "L5 · APPLIED DESIGN",
+      "blocks": [
+        {
+          "id": "03-naive-solution-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "The problem: see what breaks without Naive solution under real concurrency or scale."
+          }
+        },
+        {
+          "id": "03-naive-solution-2-diagram",
+          "type": "structured-diagram",
+          "title": "Naive solution (and why ClusterIP or short client timeouts fail)",
+          "payload": {
+            "spec": {
+              "kind": "state-machine",
+              "eyebrow": "Lifecycle & Failure Recovery",
+              "title": "Naive solution (and why ClusterIP or short client timeouts fail)",
+              "states": [
+                {
+                  "id": "pending",
+                  "label": "Pending Schedule",
+                  "tone": "info"
+                },
+                {
+                  "id": "ready",
+                  "label": "Ready (Serving)",
+                  "tone": "good"
+                },
+                {
+                  "id": "throttled",
+                  "label": "CFS / OOM Risk",
+                  "tone": "warn"
+                },
+                {
+                  "id": "draining",
+                  "label": "Graceful Drain",
+                  "tone": "info"
+                }
+              ],
+              "transitions": [
+                {
+                  "from": "pending",
+                  "to": "ready",
+                  "label": "probe passes"
+                },
+                {
+                  "from": "ready",
+                  "to": "throttled",
+                  "label": "burst > limit"
+                },
+                {
+                  "from": "ready",
+                  "to": "draining",
+                  "label": "SIGTERM + preStop"
+                }
+              ],
+              "imageUrl": "/diagrams/grpc-http2-l7/sections/03-naive-solution/medium.png"
+            }
+          }
+        },
+        {
+          "id": "03-naive-solution-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Using a standard Kubernetes `ClusterIP` (`kube-proxy` L4 iptables/IPVS) has the exact same TCP-pinning flaw as an AWS NLB—`kube-proxy` only picks a backend pod when the TCP socket is first established."
+          }
+        },
+        {
+          "id": "03-naive-solution-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin with MAX_CONNECTION_AGE balances all 24 pods in <30s."
+          }
+        }
+      ]
+    },
+    {
+      "id": "04-enterprise-solution",
+      "key": "04",
+      "eyebrow": "STAGE 04 · ENTERPRISE SOLUTION",
+      "title": "Enterprise solution: Envoy / Headless Client round_robin + MAX_CONNECTION_AGE",
+      "level": "L6 · SCALE & TRADE-OFFS",
+      "blocks": [
+        {
+          "id": "04-enterprise-solution-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "```java\n// Java grpc-netty: client-side round_robin + server MAX_CONNECTION_AGE\nManagedChannel channel = ManagedChannelBuilder.forTarget(\"dns:///payment-ledger-headless.prod.svc.cluster.local:9090\").defaultLoadBalancingPolicy(\"round_robin\").build();\n\nServer server = NettyServerBuilder.forPort(9090).maxConnectionAge(300 + ThreadLocalRandom.current().nextInt(60), TimeUnit.SECONDS).maxConnectionAgeGrace(10, TimeUnit.SECONDS) // finishes 2s in-flight RPCs after GOAWAY.build();\n```"
+          }
+        },
+        {
+          "id": "04-enterprise-solution-2-diagram",
+          "type": "structured-diagram",
+          "title": "gRPC Client (round_robin) / Envoy L7 → 24 Pods w/ Jittered GOAWAY",
+          "payload": {
+            "spec": {
+              "kind": "sequence-timeline",
+              "eyebrow": "L7 Per-RPC Load Balancing",
+              "title": "gRPC Client (round_robin) / Envoy L7 → 24 Pods w/ Jittered GOAWAY",
+              "actors": [
+                {
+                  "id": "120 gRPC Clients",
+                  "label": "120 gRPC Clients"
+                },
+                {
+                  "id": "L7 Envoy / DNS",
+                  "label": "L7 Envoy / DNS"
+                },
+                {
+                  "id": "24 Backend Pods",
+                  "label": "24 Backend Pods"
+                },
+                {
+                  "id": "GOAWAY Grace",
+                  "label": "GOAWAY Grace"
+                }
+              ],
+              "events": [
+                {
+                  "from": "120 gRPC Clients",
+                  "to": "L7 Envoy / DNS",
+                  "label": "1. Java + Python"
+                },
+                {
+                  "from": "L7 Envoy / DNS",
+                  "to": "24 Backend Pods",
+                  "label": "2. Per-RPC round_robin"
+                },
+                {
+                  "from": "24 Backend Pods",
+                  "to": "GOAWAY Grace",
+                  "label": "3. ~1,875 RPS each"
+                }
+              ],
+              "cards": [
+                {
+                  "label": "Per-RPC Balancing",
+                  "detail": "Distributes individual HTTP/2 streams across all 24 pods (<10% skew)."
+                },
+                {
+                  "label": "Jittered Age",
+                  "detail": "Staggers MAX_CONNECTION_AGE so 120 clients don't TLS-handshake at once."
+                },
+                {
+                  "label": "GOAWAY Drain",
+                  "detail": "Finishes 2s in-flight unary RPCs cleanly before closing TCP sockets."
+                },
+                {
+                  "label": "mTLS Preserved",
+                  "detail": "Long-lived subchannels amortize TLS 1.3 handshakes over 5-minute windows."
+                }
+              ],
+              "summary": "L7 per-RPC balancing with jittered MAX_CONNECTION_AGE + GOAWAY achieves < 10% skew within 30s of HPA scale-out.",
+              "imageUrl": "/diagrams/grpc-http2-l7/sections/04-enterprise-solution/medium.png"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "05-system-design-applications",
+      "key": "05",
+      "eyebrow": "STAGE 05 · SYSTEM DESIGN APPLICATIONS",
+      "title": "Where gRPC Load Balancing applies in System Design",
+      "level": "L7 · STAFF / PRINCIPAL",
+      "blocks": [
+        {
+          "id": "05-system-design-applications-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win."
+          }
+        },
+        {
+          "id": "05-system-design-applications-2-diagram",
+          "type": "structured-diagram",
+          "title": "Where gRPC Load Balancing applies in System Design",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "title": "Where gRPC Load Balancing applies in System Design",
+              "graphNodes": [
+                {
+                  "id": "in",
+                  "label": "Ingress",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "core",
+                  "label": "Core Engine",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                }
+              ],
+              "imageUrl": "/diagrams/grpc-http2-l7/sections/05-system-design-applications/medium.png",
+              "graphEdges": []
+            }
+          }
+        },
+        {
+          "id": "05-system-design-applications-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- **High-QPS Microservice Meshes**: Preventing HPA scale-out starvation in Envoy, Istio, or Linkerd.\n- **ML Inference & Feature Stores**: Balancing heavy TensorFlow/Triton gRPC streams evenly across GPU replicas.\n- **Headless Kubernetes Services**: Client-side `round_robin` / `xDS` proxyless gRPC without sidecar overhead."
+          }
+        },
+        {
+          "id": "05-system-design-applications-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Load Balancing gRPC & HTTP/2 Across Kubernetes Pods, watch how where grpc l7 load balancing applies in system design interacts with tail latency, retry amplification, and partial failures. gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin with MAX_CONNECTION_AGE balances all 24 pods in <30s."
+          }
+        }
+      ]
+    },
+    {
+      "id": "stage-nfr-entity-api-alternatives-grpc-http2-l7",
+      "key": "06",
+      "eyebrow": "RESHADED SPECIFICATION · NFRS, ENTITY SCHEMA, APIS & ALTERNATIVE DESIGNS",
+      "title": "Non-Functional SLOs, Data Entities, API Contracts & Architectural Alternatives",
+      "level": "deepDive",
+      "blocks": [
+        {
+          "id": "stage-nfr-entity-api-alternatives-grpc-http2-l7-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Specify quantitative NFRs, storage entities/partition keys, idempotent API contracts, and alternative architectures with trade-offs."
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-grpc-http2-l7-2-diagram",
+          "type": "structured-diagram",
+          "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+          "payload": {
+            "spec": {
+              "kind": "behavior-transition",
+              "eyebrow": "API CONTRACT & IDEMPOTENT DATA PATH",
+              "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+              "before": {
+                "label": "Workload & Constraints",
+                "metrics": [
+                  "Bounds & SLOs",
+                  "Bounds & SLOs"
+                ],
+                "steps": [
+                  "Enforce availability, durability, and latency SLOs (e.g., 99.99% availability with bounded RPO/RTO)",
+                  "Traverse Workload & Constraints without isolation or pre-filtering"
+                ]
+              },
+              "after": {
+                "label": "Verified State",
+                "metrics": [
+                  "Bounded outcome",
+                  "Deterministic invariant enforcement"
+                ],
+                "steps": [
+                  "Route through Non-Functional SLOs & Data Entities (Invariant path)",
+                  "Route through Verified State (Bounded outcome)"
+                ]
+              },
+              "summary": "Explicit NFRs, entity keys, idempotent APIs, and alternative comparisons complete the RESHADED specification.",
+              "imageUrl": "/diagrams/grpc-http2-l7/sections/stage-nfr-entity-api-alternatives-grpc-http2-l7/medium.png"
+            }
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-grpc-http2-l7-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- `primary_entities` (`entity_id` PK / partition key, `tenant_id`, `state_version BIGINT`, `payload_json`, `updated_at_ms`, `expires_at_ms`): partitioned by `(tenant_id, entity_id)` so hot-path lookups and optimistic CAS updates stay local to a single shard.\n- `idempotency_ledger` (`idempotency_key` PK, `request_hash`, `status`, `response_blob`, `ttl_expires_at`): prevents duplicate side effects on client retries."
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-grpc-http2-l7-4-summary",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "When a single bottleneck threatens end-to-end availability, never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY.",
+            "highlights": [
+              "**Core Mechanics:** Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP subchannel** per backend connection."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeCheck": {
+      "question": "Why does an AWS Network Load Balancer (L4) fail to distribute gRPC traffic onto 20 newly scaled Kubernetes pods?",
+      "options": [
+        {
+          "id": "a",
+          "text": "L4 load balancers only balance new TCP connections, while gRPC multiplexes all RPCs over existing long-lived HTTP/2 TCP subchannels",
+          "correct": true,
+          "feedback": "Correct: because existing clients reuse their open HTTP/2 TCP connections, L4 NLBs never route those RPCs to new pods."
+        },
+        {
+          "id": "b",
+          "text": "Because gRPC forbids TLS 1.3 over L4 load balancers",
+          "correct": false,
+          "feedback": "TLS 1.3 works over L4, but long-lived connections still pin to old pods."
+        },
+        {
+          "id": "c",
+          "text": "Because Kubernetes HPA disables ClusterIP routing during scale-out",
+          "correct": false,
+          "feedback": "HPA updates endpoints, but existing TCP sockets remain pinned at L4."
+        }
+      ]
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-grpc-http2-l7-1",
+        "question": "Why does an AWS Network Load Balancer (L4) fail to distribute gRPC traffic onto 20 newly scaled Kubernetes pods?",
+        "options": [
+          {
+            "id": "a",
+            "text": "L4 load balancers only balance new TCP connections, while gRPC multiplexes all RPCs over existing long-lived HTTP/2 TCP subchannels",
+            "correct": true,
+            "feedback": "Correct: because existing clients reuse their open HTTP/2 TCP connections, L4 NLBs never route those RPCs to new pods."
+          },
+          {
+            "id": "b",
+            "text": "Because gRPC forbids TLS 1.3 over L4 load balancers",
+            "correct": false,
+            "feedback": "TLS 1.3 works over L4, but long-lived connections still pin to old pods."
+          },
+          {
+            "id": "c",
+            "text": "Because Kubernetes HPA disables ClusterIP routing during scale-out",
+            "correct": false,
+            "feedback": "HPA updates endpoints, but existing TCP sockets remain pinned at L4."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Load Balancing gRPC & HTTP/2 Across Kubernetes Pods."
+      },
+      {
+        "id": "kc-grpc-http2-l7-2",
+        "question": "Regarding 'Why L4 load balancing fails for gRPC and HTTP/2', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP…",
+            "correct": true,
+            "feedback": "Correct: Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP…"
+          },
+          {
+            "id": "b",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "c",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Load Balancing gRPC & HTTP/2 Across Kubernetes Pods."
+      },
+      {
+        "id": "kc-grpc-http2-l7-3",
+        "question": "Regarding 'What happens when HTTP/2 subchannels pin to old pods', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "L4 connection-level balancing under HTTP/2 causes severe skew: 1.",
+            "correct": true,
+            "feedback": "Correct: L4 connection-level balancing under HTTP/2 causes severe skew: 1."
+          },
+          {
+            "id": "b",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "c",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Load Balancing gRPC & HTTP/2 Across Kubernetes Pods."
+      },
+      {
+        "id": "kc-grpc-http2-l7-4",
+        "question": "In a Principal/Staff interview discussing Load Balancing gRPC & HTTP/2 Across Kubernetes Pods under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "**The Core Idea (Beginner):** Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP subchannel** per backend connection.\n\n**How It Flows:** Think of Load Balancing gRPC & HTTP/2 Across Kubernetes Pods as a clear step-by-step chain: gRPC Client (120x) → Envoy L7 / Headless → Orig 4 Pods → New 20 Pods → 120 gRPC Clients.\n\n**Why Beginners Should Care:** Never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY.",
+      "spark": {
+        "summary": "Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP subchannel** per backend connection.",
+        "keyTakeaway": "Never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why L4 load balancing fails for gRPC and HTTP/2",
+          "eyebrow": "Beginner Path · Step 01",
+          "purpose": "The mechanism: understand how Why L4 load balancing fails for gRPC and HTTP/2 works from first principles.",
+          "explanation": "Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP subchannel** per backend connection. An AWS Network Load Balancer (L4) only load-balances **new TCP connections**.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "What happens when HTTP/2 subchannels pin to old pods",
+          "eyebrow": "Beginner Path · Step 02",
+          "purpose": "The problem: see what breaks without What happens when HTTP/2 subchannels pin to old pods under real concurrency or scale.",
+          "explanation": "L4 connection-level balancing under HTTP/2 causes severe skew: 1. **98% vs. 3% CPU Skew**: Original 4 pods saturate and drop requests while 20 newly scaled pods sit idle.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "L4 Pinning vs. L7 Per-RPC Balancing",
+            "title": "HPA Scale 4 → 24 Pods: L4 NLB Pinning vs. L7 Round-Robin + GOAWAY",
+            "actors": [
+              {
+                "id": "cli",
+                "label": "gRPC Client (120x)"
+              },
+              {
+                "id": "l7",
+                "label": "Envoy L7 / Headless"
+              },
+              {
+                "id": "p4",
+                "label": "Orig 4 Pods"
+              },
+              {
+                "id": "p20",
+                "label": "New 20 Pods"
+              }
+            ],
+            "events": [
+              {
+                "from": "cli",
+                "to": "p4",
+                "label": "L4 NLB: 100% of 45k RPS pinned!",
+                "status": "fail"
+              },
+              {
+                "from": "l7",
+                "to": "p20",
+                "label": "L7 / Client round_robin discovers 24 IPs",
+                "status": "ok"
+              },
+              {
+                "from": "p4",
+                "to": "cli",
+                "label": "MAX_CONNECTION_AGE (5m+jit) → GOAWAY",
+                "status": "warn"
+              },
+              {
+                "from": "cli",
+                "to": "p20",
+                "label": "Even ~1,875 RPS/pod (<10% skew)",
+                "status": "ok"
+              }
+            ],
+            "summary": "L7 per-RPC balancing (or client-side round_robin on a K8s headless service) + jittered GOAWAY distributes 45k RPS evenly."
+          },
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Naive solution (and why ClusterIP or short client timeouts fail)",
+          "eyebrow": "Beginner Path · Step 03",
+          "purpose": "The problem: see what breaks without Naive solution under real concurrency or scale.",
+          "explanation": "Using a standard Kubernetes `ClusterIP` (`kube-proxy` L4 iptables/IPVS) has the exact same TCP-pinning flaw as an AWS NLB—`kube-proxy` only picks a backend pod when the TCP socket is first established.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: L7 Envoy / Headless Client round_robin + MAX_CONNECTION_AGE",
+          "eyebrow": "Beginner Path · Step 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Production gRPC platforms balance at **Layer 7 (per-RPC)** in one of two ways: **Option A — L7 Proxy / Service Mesh (Envoy / Linkerd / Istio)**: Route gRPC through Envoy L7 listeners that terminate HTTP/2 and multiplex per-RPC across all 24 dynamic `EndpointSlice` IPs.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "cache-tier",
+            "eyebrow": "L7 Per-RPC Load Balancing",
+            "title": "gRPC Client (round_robin) / Envoy L7 → 24 Pods w/ Jittered GOAWAY",
+            "nodes": [
+              {
+                "label": "120 gRPC Clients",
+                "role": "Java + Python"
+              },
+              {
+                "label": "L7 Envoy / DNS",
+                "role": "Per-RPC round_robin"
+              },
+              {
+                "label": "24 Backend Pods",
+                "role": "~1,875 RPS each"
+              },
+              {
+                "label": "GOAWAY Grace",
+                "role": "5m+jit, 10s drain"
+              }
+            ],
+            "cards": [
+              {
+                "label": "Per-RPC Balancing",
+                "detail": "Distributes individual HTTP/2 streams across all 24 pods (<10% skew)."
+              },
+              {
+                "label": "Jittered Age",
+                "detail": "Staggers MAX_CONNECTION_AGE so 120 clients don't TLS-handshake at once."
+              },
+              {
+                "label": "GOAWAY Drain",
+                "detail": "Finishes 2s in-flight unary RPCs cleanly before closing TCP sockets."
+              },
+              {
+                "label": "mTLS Preserved",
+                "detail": "Long-lived subchannels amortize TLS 1.3 handshakes over 5-minute windows."
+              }
+            ],
+            "summary": "L7 per-RPC balancing with jittered MAX_CONNECTION_AGE + GOAWAY achieves < 10% skew within 30s of HPA scale-out."
+          },
+          "level": "L3 · FOUNDATIONS"
+        }
+      ],
+      "finalSummary": "Never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY.",
+      "summary": "gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin with MAX_CONNECTION_AGE balances all 24 pods in <30s.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY."
+    },
+    "intermediate": {
+      "byteSummary": "**Core Mechanics:** Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP subchannel** per backend connection.\n\n**Visual & Structural Flow:** Depicts HPA Scale 4 → 24 Pods: L4 NLB Pinning vs. L7 Round-Robin + GOAWAY (gRPC Client (120x) → Envoy L7 / Headless → Orig 4 Pods → New 20 Pods); gRPC Client (round_robin) / Envoy L7 → 24 Pods w/ Jittered GOAWAY (120 gRPC Clients → L7 Envoy / DNS → 24 Backend Pods → GOAWAY Grace).\n\n**Trade-Offs & Production:** Using a standard Kubernetes `ClusterIP` (`kube-proxy` L4 iptables/IPVS) has the exact same TCP-pinning flaw as an AWS NLB—`kube-proxy` only picks a backend pod when the TCP socket is first established. Production gRPC platforms balance at **Layer 7 (per-RPC)** in one of two ways: **Option A — L7 Proxy / Service Mesh (Envoy / Linkerd / Istio)**: Route gRPC through Envoy L7.\n\n**Failure Modes & Application:** L7 HTTP/2 balancing and `GOAWAY` connection aging are essential across modern RPC meshes: **High-QPS Microservice Meshes**: Preventing HPA scale-out starvation in Envoy, Istio, or Linkerd.",
+      "spark": {
+        "summary": "gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin with MAX_CONNECTION_AGE balances all 24 pods in <30s.",
+        "keyTakeaway": "Never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY."
+      },
+      "summary": "gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin with MAX_CONNECTION_AGE balances all 24 pods in <30s.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY."
+    },
+    "advanced": {
+      "byteSummary": "**Internals & Invariants (Advanced):** gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin.\n\n**Production Trade-Offs:** Using a standard Kubernetes `ClusterIP` (`kube-proxy` L4 iptables/IPVS) has the exact same TCP-pinning flaw as an AWS NLB—`kube-proxy` only picks a backend pod when the TCP socket is first established.\n\n**Failure Modes & Edge Cases:** L7 HTTP/2 balancing and `GOAWAY` connection aging are essential across modern RPC meshes: **High-QPS Microservice Meshes**: Preventing HPA scale-out starvation in Envoy, Istio, or Linkerd.\n\n**Principal Takeaway:** Never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY.",
+      "spark": {
+        "summary": "gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin.",
+        "keyTakeaway": "Never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why L4 load balancing fails for gRPC and HTTP/2",
+          "eyebrow": "Advanced Path · Stage 01",
+          "purpose": "The mechanism: understand how Why L4 load balancing fails for gRPC and HTTP/2 works from first principles.",
+          "explanation": "Unlike HTTP/1.1 (which opens many short-lived TCP connections), gRPC over **HTTP/2** multiplexes thousands of concurrent RPC streams over a **single long-lived TCP subchannel** per backend connection. An AWS Network Load Balancer (L4) only load-balances **new TCP connections**. When HPA scales backend pods from `4` to `24` during a `10×` surge (`45,000 RPS`), the `120` client pods keep all RPCs pinned on their existing 4 TCP sockets—leaving the 20 new pods at 3% CPU.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L4 · FUNDAMENTALS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "What happens when HTTP/2 subchannels pin to old pods",
+          "eyebrow": "Advanced Path · Stage 02",
+          "purpose": "The problem: see what breaks without What happens when HTTP/2 subchannels pin to old pods under real concurrency or scale.",
+          "explanation": "L4 connection-level balancing under HTTP/2 causes severe skew:\n\n1. **98% vs. 3% CPU Skew**: Original 4 pods saturate and drop requests while 20 newly scaled pods sit idle.\n2. **TLS 1.3 Reconnect Storms**: Naively closing connections every few seconds without jitter triggers expensive TLS 1.3 mTLS handshake bursts.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "L4 Pinning vs. L7 Per-RPC Balancing",
+            "title": "HPA Scale 4 → 24 Pods: L4 NLB Pinning vs. L7 Round-Robin + GOAWAY",
+            "actors": [
+              {
+                "id": "cli",
+                "label": "gRPC Client (120x)"
+              },
+              {
+                "id": "l7",
+                "label": "Envoy L7 / Headless"
+              },
+              {
+                "id": "p4",
+                "label": "Orig 4 Pods"
+              },
+              {
+                "id": "p20",
+                "label": "New 20 Pods"
+              }
+            ],
+            "events": [
+              {
+                "from": "cli",
+                "to": "p4",
+                "label": "L4 NLB: 100% of 45k RPS pinned!",
+                "status": "fail"
+              },
+              {
+                "from": "l7",
+                "to": "p20",
+                "label": "L7 / Client round_robin discovers 24 IPs",
+                "status": "ok"
+              },
+              {
+                "from": "p4",
+                "to": "cli",
+                "label": "MAX_CONNECTION_AGE (5m+jit) → GOAWAY",
+                "status": "warn"
+              },
+              {
+                "from": "cli",
+                "to": "p20",
+                "label": "Even ~1,875 RPS/pod (<10% skew)",
+                "status": "ok"
+              }
+            ],
+            "summary": "L7 per-RPC balancing (or client-side round_robin on a K8s headless service) + jittered GOAWAY distributes 45k RPS evenly."
+          },
+          "level": "L5 · APPLIED DESIGN"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Naive solution (and why ClusterIP or short client timeouts fail)",
+          "eyebrow": "Advanced Path · Stage 03",
+          "purpose": "The problem: see what breaks without Naive solution under real concurrency or scale.",
+          "explanation": "Using a standard Kubernetes `ClusterIP` (`kube-proxy` L4 iptables/IPVS) has the exact same TCP-pinning flaw as an AWS NLB—`kube-proxy` only picks a backend pod when the TCP socket is first established.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 · APPLIED DESIGN"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: L7 Envoy / Headless Client round_robin + MAX_CONNECTION_AGE",
+          "eyebrow": "Advanced Path · Stage 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Production gRPC platforms balance at **Layer 7 (per-RPC)** in one of two ways:\n\n- **Option A — L7 Proxy / Service Mesh (Envoy / Linkerd / Istio)**: Route gRPC through Envoy L7 listeners that terminate HTTP/2 and multiplex per-RPC across all 24 dynamic `EndpointSlice` IPs.\n- **Option B — Client-Side Lookaside / Headless DNS `round_robin`**: Expose a Kubernetes `clusterIP: None` headless service and configure Java (`grpc-netty`) and Python (`grpcio`) with `defaultServiceConfig: {\"loadBalancingConfig\": [{\"round_robin\": {}}]}` + periodic DNS refresh (`30 s`).\n- **Jittered Server `MAX_CONNECTION_AGE`**: Configure gRPC servers with `maxConnectionAge = 5m` + `maxConnectionAgeGrace = 10s` + random jitter so servers emit HTTP/2 **`GOAWAY`** frames cleanly—draining 2s in-flight RPCs and forcing clients to rebalance onto new pods without TLS storms.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "cache-tier",
+            "eyebrow": "L7 Per-RPC Load Balancing",
+            "title": "gRPC Client (round_robin) / Envoy L7 → 24 Pods w/ Jittered GOAWAY",
+            "nodes": [
+              {
+                "label": "120 gRPC Clients",
+                "role": "Java + Python"
+              },
+              {
+                "label": "L7 Envoy / DNS",
+                "role": "Per-RPC round_robin"
+              },
+              {
+                "label": "24 Backend Pods",
+                "role": "~1,875 RPS each"
+              },
+              {
+                "label": "GOAWAY Grace",
+                "role": "5m+jit, 10s drain"
+              }
+            ],
+            "cards": [
+              {
+                "label": "Per-RPC Balancing",
+                "detail": "Distributes individual HTTP/2 streams across all 24 pods (<10% skew)."
+              },
+              {
+                "label": "Jittered Age",
+                "detail": "Staggers MAX_CONNECTION_AGE so 120 clients don't TLS-handshake at once."
+              },
+              {
+                "label": "GOAWAY Drain",
+                "detail": "Finishes 2s in-flight unary RPCs cleanly before closing TCP sockets."
+              },
+              {
+                "label": "mTLS Preserved",
+                "detail": "Long-lived subchannels amortize TLS 1.3 handshakes over 5-minute windows."
+              }
+            ],
+            "summary": "L7 per-RPC balancing with jittered MAX_CONNECTION_AGE + GOAWAY achieves < 10% skew within 30s of HPA scale-out."
+          },
+          "level": "L6 · SCALE & TRADE-OFFS"
+        },
+        {
+          "id": "05-system-design-applications",
+          "title": "Where gRPC L7 Load Balancing applies in System Design",
+          "eyebrow": "Advanced Path · Stage 05",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "L7 HTTP/2 balancing and `GOAWAY` connection aging are essential across modern RPC meshes:\n\n- **High-QPS Microservice Meshes**: Preventing HPA scale-out starvation in Envoy, Istio, or Linkerd.\n- **ML Inference & Feature Stores**: Balancing heavy TensorFlow/Triton gRPC streams evenly across GPU replicas.\n- **Headless Kubernetes Services**: Client-side `round_robin` / `xDS` proxyless gRPC without sidecar overhead.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L7 · STAFF / PRINCIPAL"
+        }
+      ],
+      "finalSummary": "Never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY.",
+      "summary": "gRPC multiplexes all 45,000 RPS over a single persistent HTTP/2 TCP subchannel per resolved IP, causing L4 AWS NLB to pin 100% of traffic on the original 4 pods after HPA scales to 24; switching to L7 Envoy/gRPC client-side round_robin with MAX_CONNECTION_AGE balances all 24 pods in <30s.",
+      "keyTakeaway": "When a single bottleneck threatens end-to-end availability, never rely on L4 load balancers for gRPC/HTTP2—use L7 per-RPC load balancing (Envoy or headless-service client round_robin) paired with jittered server MAX_CONNECTION_AGE + GOAWAY."
+    }
+  },
+  "prerequisites": [
+    {
+      "title": "RESHADED Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Load Balancing gRPC & HTTP/2 Across Kubernetes Pods before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ]
+}

@@ -1,0 +1,483 @@
+{
+  "id": "design-ride-hailing",
+  "slug": "design-ride-hailing",
+  "title": "Design a Ride-Hailing Geospatial Matching & Dispatch Engine (Uber Scale)",
+  "problemType": "system-design",
+  "postType": "system-design",
+  "journeyFormat": "RESHADED",
+  "pedagogicalFramework": "RESHADED",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "Design a real-time ride-hailing proximity and dispatch system (Uber/Lyft style) ingesting 100K+ driver GPS updates/sec, answering 'nearby drivers within 3 km' in milliseconds using H3/Geohash spatial indexing, and dispatching ride offers without double-booking drivers.",
+  "spark": {
+    "summary": "A ride-hailing backend balances **two completely different consistency zones**: **ephemeral, ultra-high-write driver GPS state** (spatial index in RAM, eventual consistency fine) and **strict atomic ride matching** (a driver can only hold one active offer/trip at a time).",
+    "keyTakeaway": "Index live drivers in **H3 hexagonal cells** inside a sharded in-memory location tier for sub-10 ms nearby queries, rank candidates by **real road ETA** (not straight-line distance), and enforce **atomic single-assignment dispatch** with short-TTL leases.",
+    "keyTakeawayByDepth": {
+      "beginner": "Divide the city map into small numbered honeycomb tiles (hexagons). As drivers move every few seconds, update their tile in fast memory; when a rider clicks Request, only search the rider's tile and its immediate neighbors.",
+      "intermediate": "Separate the ephemeral Location Index (100K+ GPS writes/sec in RAM) from the transactional Trip/Dispatch Service (strong single-driver locking with expiring ride offers).",
+      "advanced": "Compare H3 vs. Geohash vs. QuadTree for dynamic moving writes, account for city-level sharding + hot downtown cells, and prevent double-dispatch via atomic lease transitions (`AVAILABLE → OFFERED → ASSIGNED`)."
+    },
+    "byteSummary": "**Spatial Index:** **H3 hexagonal cells** in sharded RAM absorb 100K+ GPS pings/sec effortlessly.\n\n**Matching:** Query k-ring neighbors → rank top K by **routing ETA** → send expiring offer sequentially.\n\n**Invariant:** Atomic state machine prevents **double-booking** a driver across concurrent riders.",
+    "byteSummaryByDepth": {
+      "beginner": "**Map Tiles:** Group drivers into nearby cells so finding close cars takes milliseconds.",
+      "intermediate": "**Two Speeds:** Fast lossy GPS tracking in RAM; strict atomic locking for trip assignment.",
+      "advanced": "**Dispatch Bar:** Use H3 rings to avoid square-grid edge bias + short-TTL leases for auto-rematch."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "rh-r-requirements",
+      "key": "R",
+      "eyebrow": "RESHADED · R — REQUIREMENTS",
+      "title": "Separating ephemeral location updates from strict dispatch safety",
+      "level": "L5 · REQUIREMENTS",
+      "blocks": [
+        {
+          "id": "rh-r-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Updating driver GPS coordinates in a relational SQL database collapses instantly under 100,000+ writes/sec and triggers massive B+Tree index churn. The architectural key to ride-hailing is realizing that **stale location by 2 seconds is fine**, whereas **double-booking a driver onto two riders is a broken product invariant**."
+          }
+        },
+        {
+          "id": "rh-r-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "A dispatcher watching cars on a radio map doesn't engrave every second's location in stone (**RAM index**)—they only write into the official booking ledger (**Trip DB**) when a driver actually accepts a passenger."
+          }
+        },
+        {
+          "id": "rh-r-checklist",
+          "type": "checklist",
+          "title": "Core functional & SLO requirements",
+          "payload": {
+            "items": [
+              {
+                "id": "rh-chk-1",
+                "label": "Ingest live GPS pings from active drivers every 4–5 seconds with minimal latency."
+              },
+              {
+                "id": "rh-chk-2",
+                "label": "Return top nearby available drivers within 3–5 km in under 100 ms."
+              },
+              {
+                "id": "rh-chk-3",
+                "label": "Guarantee strict single-assignment: one driver never receives two overlapping accepted trips."
+              },
+              {
+                "id": "rh-chk-4",
+                "label": "Auto-expire unanswered offers (e.g., 15 seconds) and seamlessly re-offer to the next candidate."
+              }
+            ]
+          }
+        },
+        {
+          "id": "rh-r-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Contrast the two consistency zones explicitly: **\"A 2-second-stale GPS coordinate in RAM is totally acceptable, so we keep live H3 location cells ephemeral and lock-free. Double-booking a driver is unacceptable, so ride assignment uses an atomic conditional lease with a 15-second TTL.\"**"
+          }
+        },
+        {
+          "id": "rh-r-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why shouldn't every 4-second driver GPS ping write synchronously to a durable SQL table?",
+            "options": [
+              {
+                "id": "rh-r-q-a",
+                "text": "100K+ hot geospatial overwrites/sec thrash disk indexes for data that goes obsolete 4 seconds later—RAM cells fit perfectly.",
+                "correct": true,
+                "feedback": "Persist GPS trails asynchronously only for analytics/billing disputes, never on the hot matching path."
+              },
+              {
+                "id": "rh-r-q-b",
+                "text": "Because SQL cannot store floating-point latitude and longitude.",
+                "correct": false,
+                "feedback": "SQL stores coordinates fine; the bottleneck is write amplification on ephemeral state."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "rh-e-estimation",
+      "key": "E",
+      "eyebrow": "RESHADED · E — ESTIMATION",
+      "title": "Sizing GPS write QPS and in-memory city footprints",
+      "level": "L5 · ESTIMATION",
+      "blocks": [
+        {
+          "id": "rh-e-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Running the RAM math reveals a wonderful surprise: the entire global fleet of active drivers fits comfortably in **just a few gigabytes of RAM**. That insight lets us keep the live spatial index completely in memory for single-digit millisecond radius queries."
+          }
+        },
+        {
+          "id": "rh-e-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Tracking 1 million moving cars in RAM takes less memory than storing **a single short HD video clip**."
+          }
+        },
+        {
+          "id": "rh-e-metrics",
+          "type": "metric-strip",
+          "payload": {
+            "items": [
+              {
+                "value": "1M",
+                "label": "Active Drivers",
+                "note": "Online globally"
+              },
+              {
+                "value": "250K RPS",
+                "label": "GPS Write Rate",
+                "note": "1 ping every 4 sec"
+              },
+              {
+                "value": "~150 MB",
+                "label": "Raw Driver State",
+                "note": "1M × ~150 bytes"
+              },
+              {
+                "value": "< 15 ms",
+                "label": "k-Ring Lookup",
+                "note": "In-memory H3 shard"
+              }
+            ]
+          }
+        },
+        {
+          "id": "rh-e-formula",
+          "type": "formula",
+          "payload": {
+            "label": "Write Rate & Memory Footprint",
+            "expression": "GPS_QPS = 1,000,000 / 4 s = 250,000 writes/s   |   RAM ≈ 1M × 150 B ≈ 150 MB (+ index overhead ≈ 1 GB)",
+            "notes": "Shard by city/region so dense metros (NYC, London, Tokyo) scale independently with low cross-AZ latency."
+          }
+        },
+        {
+          "id": "rh-e-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "What is the **binding constraint** in the ride-hailing Location Service?",
+            "options": [
+              {
+                "id": "rh-e-q-a",
+                "text": "High-frequency write/update throughput (250K+ GPS updates/sec) rather than total RAM capacity (~1 GB).",
+                "correct": true,
+                "feedback": "Always name whether CPU/write-rate, RAM, or egress binds your design."
+              },
+              {
+                "id": "rh-e-q-b",
+                "text": "Running out of RAM to hold 1 million driver coordinates.",
+                "correct": false,
+                "feedback": "All active driver coordinates fit easily in a fraction of one modern server's RAM."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "rh-s-storage",
+      "key": "S",
+      "eyebrow": "RESHADED · S — SPATIAL INDEXING",
+      "title": "Comparing H3 hexagons, Geohash, and QuadTrees",
+      "level": "L6 · INDEXING",
+      "blocks": [
+        {
+          "id": "rh-s-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Every spatial index solves the same problem: turning a 2D `(lat, lng)` lookup into a fast 1D cell lookup. Choosing the right index depends on **update frequency** and **neighbor geometry**."
+          }
+        },
+        {
+          "id": "rh-s-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Square tiles have **corners farther from the center than edges**. **Hexagons (H3)** treat all 6 neighbors equally—making 'nearby' searches and surge pricing much smoother."
+          }
+        },
+        {
+          "id": "rh-s-table",
+          "type": "table",
+          "payload": {
+            "columns": [
+              "Spatial Index",
+              "Write Update Cost",
+              "Neighbor Symmetry",
+              "Best Fit"
+            ],
+            "rows": [
+              [
+                "QuadTree",
+                "High (tree rebalance/locking)",
+                "Good (adaptive zoom)",
+                "Static POIs (restaurants, ATMs)"
+              ],
+              [
+                "Geohash",
+                "Low (`O(1)` hash bucket move)",
+                "Uneven squares / edge seam",
+                "Simple nearby lookups"
+              ],
+              [
+                "Uber H3 (Hex)",
+                "Low (`O(1)` cell ID move)",
+                "Uniform 6-neighbor distance",
+                "Moving fleets, ETA, surge pricing"
+              ]
+            ]
+          }
+        },
+        {
+          "id": "rh-s-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why does **Uber H3** outperform a classic **QuadTree** for live moving drivers?",
+            "options": [
+              {
+                "id": "rh-s-q-a",
+                "text": "H3 updates are simple `O(1)` cell-set moves with zero tree rebalancing, and hexagons provide uniform distance to all 6 neighbors.",
+                "correct": true,
+                "feedback": "QuadTrees excel for static points; H3 excels for high-churn moving fleets."
+              },
+              {
+                "id": "rh-s-q-b",
+                "text": "Because QuadTrees cannot represent coordinates in the southern hemisphere.",
+                "correct": false,
+                "feedback": "Both cover the whole globe; the key difference is write churn and hexagon symmetry."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "rh-h-architecture",
+      "key": "H",
+      "eyebrow": "RESHADED · H — HIGH-LEVEL ARCHITECTURE",
+      "title": "Location pipeline + atomic dispatch workflow",
+      "level": "L6 · TOPOLOGY",
+      "blocks": [
+        {
+          "id": "rh-h-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Separate the **Location Ingestion Plane** (sharded RAM H3 index updated every 4 seconds) from the **Dispatch & Trip Control Plane** (strongly consistent state machine coordinating offers, driver acceptance, and cancellations)."
+          }
+        },
+        {
+          "id": "rh-h-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "First find the **10 closest cars**, ask the map service which **3 can drive there fastest** (bridges/one-way streets matter!), then ring **one driver at a time** with a 15-second timer."
+          }
+        },
+        {
+          "id": "rh-h-mermaid",
+          "type": "mermaid",
+          "title": "Ride-hailing location & dispatch topology",
+          "payload": {
+            "code": "flowchart LR\n  DR[\"Driver App\"] -->|\"GPS every 4s\"| LOC[\"Location Index (H3 in RAM)\"]\n  RD[\"Rider App\"] -->|\"Request Ride\"| DISP[\"Dispatch Service\"]\n  DISP -->|\"1. k-ring nearby\"| LOC\n  DISP -->|\"2. Rank by Road ETA\"| ETA[\"Routing / ETA Service\"]\n  DISP -->|\"3. Atomic lease & offer\"| TRIP[\"Trip State DB (Strong)\"]"
+          }
+        },
+        {
+          "id": "rh-h-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why rank nearby candidates using a **Routing / ETA service** instead of straight-line (haversine) distance?",
+            "options": [
+              {
+                "id": "rh-h-q-a",
+                "text": "A driver 400 m away across a river or one-way highway may take 12 minutes to arrive, while one 1 km away on the same road arrives in 3 minutes.",
+                "correct": true,
+                "feedback": "Pre-filter with H3 k-ring first, then call expensive road-ETA routing only for the top ~10–20 candidates."
+              },
+              {
+                "id": "rh-h-q-b",
+                "text": "Because H3 cannot compute coordinates.",
+                "correct": false,
+                "feedback": "Straight-line filtering narrows candidates fast; road ETA guarantees pickup accuracy."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "rh-d-detailed",
+      "key": "D",
+      "eyebrow": "RESHADED · D — DETAILED DESIGN & CONCURRENCY",
+      "title": "Preventing double-booking with atomic driver leases",
+      "level": "L6 · MECHANICS",
+      "blocks": [
+        {
+          "id": "rh-d-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "During rush hour, two nearby riders often trigger matching simultaneously and pick the exact same top-ranked driver. Without an atomic conditional transition on the driver's availability state, **both riders send an offer to one car**. An atomic conditional lock (`AVAILABLE → OFFERED` with a 15-second TTL) guarantees strict single assignment."
+          }
+        },
+        {
+          "id": "rh-d-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "When a driver gets an offer, put a **15-second 'ON HOLD' sticker** on their badge. No other dispatcher can tap them until they either accept (`ASSIGNED`) or the 15-second timer runs out."
+          }
+        },
+        {
+          "id": "rh-d-code",
+          "type": "code",
+          "title": "Atomic offer-lease state machine (Python)",
+          "payload": {
+            "language": "python",
+            "filename": "dispatch_lease.py",
+            "code": "def try_offer_driver(store, driver_id: str, trip_id: str, ttl_sec: int = 15) -> bool:\n    \"\"\"Single-atomic CAS: only reserve driver if AVAILABLE or previous offer expired.\"\"\"\n    return store.cas_transition(\n        key=f\"driver_state:{driver_id}\",\n        expected_states=(\"AVAILABLE\", \"EXPIRED\"),\n        new_state=\"OFFERED\",\n        trip_id=trip_id,\n        ttl_seconds=ttl_sec,\n    )\n\n# If Redis/DB returns False, immediately try the next ETA-ranked driver."
+          }
+        },
+        {
+          "id": "rh-d-pitfall",
+          "type": "callout",
+          "payload": {
+            "variant": "pitfall",
+            "label": "CELL-EXPIRATION & DEAD DRIVER GHOSTS",
+            "body": "If a driver's phone enters a tunnel or loses battery, stop showing them as 'available nearby' after **30–60 seconds of missed heartbeats** (TTL on the H3 cell entry). Otherwise riders wait for ghost cars that never respond."
+          }
+        },
+        {
+          "id": "rh-d-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "What guarantees that a driver who drops offline mid-offer doesn't stay locked in `OFFERED` state forever?",
+            "options": [
+              {
+                "id": "rh-d-q-a",
+                "text": "A short expiring TTL (e.g., 15 seconds) automatically releases the offer lease and triggers re-dispatch to the next candidate.",
+                "correct": true,
+                "feedback": "Always pair distributed locks/offers with bounded TTLs and state validation."
+              },
+              {
+                "id": "rh-d-q-b",
+                "text": "Waiting for an engineer to unlock the driver manually.",
+                "correct": false,
+                "feedback": "Automated TTL expiration keeps dispatch responsive at city scale."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "rh-e-discussion",
+      "key": "E",
+      "eyebrow": "RESHADED · D — EVALUATION & DISCUSSION",
+      "title": "Hot zones, batch matching, and interview wrap",
+      "level": "L6 · EVALUATION",
+      "blocks": [
+        {
+          "id": "rh-e-disc-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Close strong by mentioning **airport/stadium hot cells** (dynamic H3 resolution subdivision or bounded candidate sampling), **batch matching** (waiting 1–2 seconds to minimize total fleet ETA rather than greedy first-come matching), and async Kafka pipelines for surge pricing and trip replays."
+          }
+        },
+        {
+          "id": "rh-e-mental-2",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Waiting just **1 second** after a concert lets the dispatcher pair 10 riders with the **best 10 drivers overall** instead of randomly scattering cars across the block."
+          }
+        },
+        {
+          "id": "rh-e-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Explore adjacent distributed systems problems",
+                "answer": "Problems: **[CAP & PACELC Trade-Offs](/problem/cap-pacelc-tradeoffs)** · **[Design a Rate Limiter](/problem/design-rate-limiter)** · Hub: **[System Design Domain](/domain/system-design)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "rh-e-summary",
+          "type": "summary-card",
+          "payload": {
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "Keep live GPS tracking in sharded in-memory H3 cells, pre-filter candidates before calling road ETA, and protect driver uniqueness with atomic expiring offer leases.",
+            "highlights": [
+              "High write rate (250K GPS/s) is the binding constraint—not memory (~1 GB).",
+              "Expire silent drivers after 30–60 s TTL so ghost cars never pollute matching."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "prompt": "Why use hexagons (H3) instead of squares for nearby driver search?",
+        "answer": "All 6 neighboring hexagons share equal center-to-center distance, avoiding square-corner edge bias."
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "How do you reduce expensive routing/ETA API calls during peak rush hour?",
+        "answer": "Pre-filter to the closest ~10–20 available drivers via H3 k-ring in RAM first, then query road ETA only for that shortlist."
+      },
+      {
+        "depth": "advanced",
+        "prompt": "What is the advantage of 2-second batch matching over greedy instant dispatch?",
+        "answer": "Optimizing riders and drivers together (e.g., bipartite matching) lowers average pickup ETA across the whole zone compared to greedy FIFO matching."
+      }
+    ],
+    "exercises": [
+      {
+        "id": "ex-rh-surge",
+        "title": "Add real-time surge pricing per H3 cell",
+        "depth": "intermediate",
+        "prompt": "Sketch how an async stream aggregates supply (available drivers) and demand (ride requests) per H3 cell over 1-minute sliding windows without slowing down the dispatch path.",
+        "reviewQuestions": [
+          "How do you smooth sharp price cliffs between neighboring cells?",
+          "How does your design stay accurate if the streaming aggregator lags?"
+        ]
+      }
+    ]
+  }
+}

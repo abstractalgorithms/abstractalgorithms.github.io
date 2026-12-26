@@ -1,0 +1,349 @@
+{
+  "id": "design-nvme-lsm-kv-engine",
+  "slug": "design-nvme-lsm-kv-engine",
+  "title": "Design a High-Write NVMe LSM Key-Value Engine with Rate-Limited Compaction",
+  "problemType": "architecture",
+  "postType": "architecture",
+  "journeyFormat": "ARCH-BLUEPRINT",
+  "pedagogicalFramework": "ARCH-BLUEPRINT",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "Architect a high-write NVMe Log-Structured Merge-Tree (LSM) storage engine sustaining 500k random writes/sec without compaction-triggered write stalls, using MemTables, immutable SSTables, Bloom filters, and rate-limited background compaction.",
+  "spark": {
+    "summary": "Random writes thrash in-place B+Trees with 4 KB page read-modify-write amplification. LSM-Trees convert random writes into fast sequential appends—but unthrottled background compaction saturates NVMe bandwidth and triggers sudden write stalls.",
+    "keyTakeaway": "Buffer writes in an **in-memory MemTable + append-only WAL**, flush sorted **immutable SSTables** to `L0`, deflect negative reads with **Bloom filters**, and pace **Leveled/Tiered compaction** with a token-bucket I/O rate limiter.",
+    "keyTakeawayByDepth": {
+      "beginner": "Instead of constantly rewriting a messy binder on disk, jot new notes quickly onto a notepad (MemTable), copy full sorted pages into filing cabinets (SSTables), and tidy cabinets quietly in the background.",
+      "intermediate": "Use skip-list MemTables, group-committed WALs, immutable SSTables with sparse fence-pointer indexes + Bloom filters, and token-bucket rate-limited compaction so foreground writes never starve.",
+      "advanced": "Tune Leveled compaction (low space/read amp, higher write amp) vs. Size-Tiered (low write amp, higher space amp), enforce `L0` file-count soft/hard backpressure, and bypass OS page-cache double-buffering with `O_DIRECT`."
+    },
+    "byteSummary": "**Write path:** Append **WAL** + insert into **MemTable** (pure sequential speed).\n\n**Read path:** MemTable → `L0` → `L1..Ln` guarded by **Bloom filters**.\n\n**Stability:** **Rate-limit compaction I/O** so background merges never starve foreground writes or cause p99 cliffs.",
+    "byteSummaryByDepth": {
+      "beginner": "**Sequential Speed:** Write fast to memory + log, sort later into clean disk files, and pace cleanup gently.",
+      "intermediate": "**RUM Tuning:** Leveled = less disk & faster reads; Tiered = faster writes & more temporary disk space.",
+      "advanced": "**Stall Guard:** Use token-bucket compaction rate limiting + `O_DIRECT` + `L0` slow-down thresholds."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "lsm-01-pressure",
+      "key": "01",
+      "eyebrow": "ARCH-BLUEPRINT · 01 — CONTEXT & COMPACTION PRESSURE",
+      "title": "Why LSM-Trees trade compaction cliffs for write speed",
+      "level": "L5 · STORAGE",
+      "blocks": [
+        {
+          "id": "lsm-01-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "At **500k random writes/sec**, in-place B+Trees drown in random 4 KB page reads, splits, and dirty-page flushes. An **LSM-Tree** (like RocksDB/Pebble) turns every mutation into a fast sequential append to a **WAL** plus an in-memory **MemTable**. The hidden danger arrives minutes later: when background compaction merges dozens of overlapping **SSTables** at full disk speed, foreground writes hit catastrophic p99 latency cliffs."
+          }
+        },
+        {
+          "id": "lsm-01-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Keep incoming mail in a **desk tray** (MemTable) and log each arrival quickly on a **receipt roll** (WAL). When the tray fills, sort it neatly into a **sealed folder** (SSTable). Every so often, merge thin folders into thicker ones—but pace yourself so you never stop answering the door."
+          }
+        },
+        {
+          "id": "lsm-01-metrics",
+          "type": "metric-strip",
+          "depth": "intermediate",
+          "payload": {
+            "items": [
+              {
+                "label": "Write target",
+                "value": "500k OPS",
+                "detail": "Sequential WAL + MemTable"
+              },
+              {
+                "label": "Bloom FPR",
+                "value": "1% (~10 bits)",
+                "detail": "Skips missing SSTables"
+              },
+              {
+                "label": "Leveled ratio",
+                "value": "10× per level",
+                "detail": "L1 → L2 → L3..."
+              },
+              {
+                "label": "Compaction cap",
+                "value": "35% NVMe BW",
+                "detail": "Token-bucket limiter"
+              }
+            ]
+          }
+        },
+        {
+          "id": "lsm-01-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why does an LSM-Tree achieve dramatically higher write throughput than an in-place B+Tree?",
+            "options": [
+              {
+                "id": "lsmq1-a",
+                "text": "It converts random mutations into sequential WAL appends and sorted MemTable flushes instead of random page rewrites.",
+                "correct": true,
+                "feedback": "Sequential appends avoid random read-modify-write overhead on every update."
+              },
+              {
+                "id": "lsmq1-b",
+                "text": "It skips storing data on disk entirely.",
+                "correct": false,
+                "feedback": "Every write is durably logged in the WAL and flushed into immutable SSTables."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lsm-02-topology",
+      "key": "02",
+      "eyebrow": "ARCH-BLUEPRINT · 02 — ARCHITECTURE & I/O PACING",
+      "title": "MemTable, SSTable levels & rate-limited compaction",
+      "level": "L5 · TOPOLOGY",
+      "blocks": [
+        {
+          "id": "lsm-02-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Writes enter the **WAL** and active **MemTable**. Once full, the MemTable freezes as immutable and flushes to **Level 0 (`L0`)** where key ranges can overlap. Background workers merge `L0` into non-overlapping sorted runs across `L1..Ln`, paced by a **token-bucket I/O rate limiter** so compaction never crowds out foreground reads and WAL syncs."
+          }
+        },
+        {
+          "id": "lsm-02-diagram",
+          "type": "structured-diagram",
+          "title": "NVMe LSM-Tree Write, Read & Compaction Path",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "graphNodes": [
+                {
+                  "id": "write",
+                  "label": "Client Writes",
+                  "role": "500k OPS",
+                  "icon": "client",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "neutral"
+                },
+                {
+                  "id": "wal",
+                  "label": "Append WAL",
+                  "role": "Group commit",
+                  "icon": "database",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "amber"
+                },
+                {
+                  "id": "mem",
+                  "label": "MemTable",
+                  "role": "SkipList RAM",
+                  "icon": "cache",
+                  "col": 1,
+                  "row": 1,
+                  "tone": "primary"
+                },
+                {
+                  "id": "l0",
+                  "label": "L0 SSTables",
+                  "role": "Overlapping",
+                  "icon": "database",
+                  "col": 2,
+                  "row": 1,
+                  "tone": "tint"
+                },
+                {
+                  "id": "ln",
+                  "label": "L1..Ln Runs",
+                  "role": "Rate-limited",
+                  "icon": "database",
+                  "col": 2,
+                  "row": 2,
+                  "tone": "tint"
+                }
+              ],
+              "graphEdges": [
+                {
+                  "from": "write",
+                  "to": "wal",
+                  "label": "1. Log",
+                  "tone": "amber"
+                },
+                {
+                  "from": "write",
+                  "to": "mem",
+                  "label": "2. Insert",
+                  "tone": "green"
+                },
+                {
+                  "from": "mem",
+                  "to": "l0",
+                  "label": "Flush",
+                  "tone": "green"
+                },
+                {
+                  "from": "l0",
+                  "to": "ln",
+                  "label": "Paced compact",
+                  "style": "dashed",
+                  "tone": "muted"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "lsm-02-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Explain **Leveled vs. Size-Tiered compaction** directly through the RUM trade-off: **Leveled** (RocksDB default) keeps space overhead ~1.1× and reads fast at higher write amp; **Size-Tiered** (Cassandra default) keeps write amp low at up to 2× temporary disk space."
+          }
+        },
+        {
+          "id": "lsm-02-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why do LSM point lookups attach a **Bloom filter** to every SSTable?",
+            "options": [
+              {
+                "id": "lsmq2-a",
+                "text": "To skip disk reads on SSTables that definitely do not contain the requested key.",
+                "correct": true,
+                "feedback": "Without Bloom filters, reading a missing key checks every `L0` file and every lower level."
+              },
+              {
+                "id": "lsmq2-b",
+                "text": "To sort keys inside the MemTable faster.",
+                "correct": false,
+                "feedback": "MemTables use skip lists or trees; Bloom filters accelerate disk read skipping."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lsm-03-deep",
+      "key": "03",
+      "eyebrow": "ARCH-BLUEPRINT · 03 — TRADE-OFFS & DEEP DIVE",
+      "title": "Leveled vs. Tiered compaction & further reading",
+      "level": "L6 · INTERNALS",
+      "blocks": [
+        {
+          "id": "lsm-03-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Choose compaction strategy based on whether your bottleneck is NVMe write endurance, disk capacity, or point-read tail latency."
+          }
+        },
+        {
+          "id": "lsm-03-table",
+          "type": "table",
+          "depth": "intermediate",
+          "payload": {
+            "rows": [
+              [
+                "Leveled (RocksDB)",
+                "High (~10–30×)",
+                "Low (1 file per L1+)",
+                "Low (~1.1×)"
+              ],
+              [
+                "Size-Tiered (Cassandra)",
+                "Low (~4–10×)",
+                "Higher (multiple runs)",
+                "High (up to 2×)"
+              ]
+            ],
+            "columns": [
+              "Strategy",
+              "Write Amp",
+              "Read Amp",
+              "Space Amp"
+            ]
+          }
+        },
+        {
+          "id": "lsm-03-formula",
+          "type": "formula",
+          "depth": "intermediate",
+          "payload": {
+            "label": "Leveled Compaction Write Amplification",
+            "expression": "WA_leveled ≈ L × T   (e.g., 4 levels × 10× ratio ≈ ~40× worst case, ~10–25× typical)",
+            "notes": "Each key rewrites roughly T/2 times per level on average as L_i merges into non-overlapping sorted runs in L_{i+1}."
+          }
+        },
+        {
+          "id": "lsm-03-deep-qa",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Deep-dive posts to read next",
+                "answer": "Problems: **[Design an LSM-Tree](/problem/design-lsm-tree)** · **[B+Tree CoW Shadow Pages](/problem/bplus-tree-latch-contention-recovery)** · **[Broken B+Tree Indexes](/problem/broken-btree-indexes)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "lsm-03-summary",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "LSM-Trees convert random writes into sequential WAL + MemTable + immutable SSTable flushes.",
+            "highlights": [
+              "Attach per-SSTable Bloom filters so missing-key reads avoid checking every level on disk.",
+              "Rate-limit background compaction with a token bucket to prevent NVMe write stalls and p99 cliffs."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "prompt": "What are the three core structures of an LSM-Tree?",
+        "answer": "Append-only WAL, in-memory sorted MemTable, and immutable sorted SSTables on disk."
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "Why does unthrottled compaction trigger p99 latency spikes?",
+        "answer": "Background merge writes saturate NVMe bandwidth and starve foreground WAL syncs and point reads."
+      }
+    ],
+    "exercises": [
+      {
+        "depth": "intermediate",
+        "prompt": "Compare the space and write amplification of Leveled vs. Size-Tiered compaction for a 10 TB write-heavy telemetry store.",
+        "id": "ex-lsm-compaction",
+        "title": "Compare Leveled vs. Size-Tiered compaction on a 10 TB store",
+        "reviewQuestions": [
+          "Which strategy minimizes temporary disk space overhead?",
+          "How does rate-limited compaction prevent foreground p99 latency cliffs?"
+        ]
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": "MemTable + WAL + SSTable flush with Bloom filters.",
+    "intermediate": "Leveled compaction + token-bucket I/O rate limiter + `L0` soft backpressure.",
+    "advanced": "`O_DIRECT` block cache bypass, NVMe ZNS/stream hints, and delete-tombstone range compaction."
+  }
+}

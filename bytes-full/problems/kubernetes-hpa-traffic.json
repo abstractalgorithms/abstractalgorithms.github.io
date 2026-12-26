@@ -1,0 +1,991 @@
+{
+  "id": "kubernetes-hpa-traffic",
+  "slug": "kubernetes-hpa-traffic",
+  "title": "Tuning Kubernetes HPA for Sudden Traffic Surges",
+  "problemType": "engineering",
+  "postType": "engineering",
+  "journeyFormat": "PROD-PLAYBOOK",
+  "pedagogicalFramework": "PROD-PLAYBOOK",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "A ticketing API runs on Kubernetes (minReplicas=10, maxReplicas=120) with a standard CPU HPA targeting 70% utilization. When a concert ticket drop hits at 10:00:00, RPS jumps 10x (from 2,000 to 20,000 RPS) in 12 seconds. Pods saturate CPU and drop connections within 20 seconds, yet HPA does not trigger scale-up until 10:01:15. New pods then sit in Pending for 110 seconds waiting for Karpenter/Cluster Autoscaler to provision EC2 nodes, plus 35 seconds for JVM warmup and readinessProbe. By the time capacity arrives at 10:03:40 (~3.7 minutes late), 45% of checkout requests have timed out with HTTP 503. Redesign the autoscaling and surge-absorption architecture to handle 10x spikes in < 30 seconds.",
+  "spark": {
+    "summary": "Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning.",
+    "keyTakeaway": "When traffic spikes expose hidden coupling, switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding.",
+    "keyTakeawayByDepth": {
+      "beginner": "Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning.",
+      "intermediate": "When traffic spikes expose hidden coupling, switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding.",
+      "advanced": "When traffic spikes expose hidden coupling, switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding."
+    },
+    "byteSummary": "**Core Mechanics:** A ticketing API (`minReplicas=10`, `maxReplicas=120`, `200 RPS/pod` at 70% CPU) jumps from `2,000` to `20,000 RPS` in `12 seconds` during a concert drop.\n\n**Visual & Structural Flow:** Depicts 145s CPU+EC2 Lag vs. <15s Leading Metric & Warm Buffer (20k RPS Drop → KEDA (RPS/Queue) → Pause Pods (-10) → API Pods (10->100)); Leading Metric Trigger & Pause-Pod Preemption (STEADY (10 pods) → KEDA SURGE (<15s) → PREEMPT (<1s)).\n\n**Trade-Offs & Production:** Lowering the CPU HPA target from `70%` to `30%` wastes `2.3x` steady-state compute and **still** suffers `90–110 s` EC2 node provisioning delays when a 10x surge arrives, because new pods sit in `Pending` state. Detect surges in `< 15 s` and bring warm capacity online in `< 20 s`: **Leading Metrics via KEDA / Prometheus Adapter**: Scale on `envoy_http_rq_rate` / in-flight requests per pod.\n\n**Failure Modes & Application:** Leading-metric autoscaling + warm node buffers are essential for flash-traffic workloads: **Ticketing & Flash-Sale Drops**: Scales out ahead of queue saturation during scheduled on-sales.",
+    "byteSummaryByDepth": {
+      "beginner": "Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning.",
+      "intermediate": "**Core Mechanics:** A ticketing API (`minReplicas=10`, `maxReplicas=120`, `200 RPS/pod` at 70% CPU) jumps from `2,000` to `20,000 RPS` in `12 seconds` during a concert drop.",
+      "advanced": "**Core Mechanics:** A ticketing API (`minReplicas=10`, `maxReplicas=120`, `200 RPS/pod` at 70% CPU) jumps from `2,000` to `20,000 RPS` in `12 seconds` during a concert drop.\n\n**Visual & Structural Flow:** Depicts 145s CPU+EC2 Lag vs. <15s Leading Metric & Warm Buffer (20k RPS Drop → KEDA (RPS/Queue) → Pause Pods (-10) → API Pods (10->100)); Leading Metric Trigger & Pause-Pod Preemption (STEADY (10 pods) → KEDA SURGE (<15s) → PREEMPT (<1s)).\n\n**Trade-Offs & Production:** Lowering the CPU HPA target from `70%` to `30%` wastes `2.3x` steady-state compute and **still** suffers `90–110 s` EC2 node provisioning delays when a 10x surge arrives, because new pods sit in `Pending` state. Detect surges in `< 15 s` and bring warm capacity online in `< 20 s`: **Leading Metrics via KEDA / Prometheus Adapter**: Scale on `envoy_http_rq_rate` / in-flight requests per pod.\n\n**Failure Modes & Application:** Leading-metric autoscaling + warm node buffers are essential for flash-traffic workloads: **Ticketing & Flash-Sale Drops**: Scales out ahead of queue saturation during scheduled on-sales."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "01-why-this-problem-matters",
+      "key": "01",
+      "eyebrow": "STAGE 01 · WHY IT MATTERS",
+      "title": "Why default CPU HPA has a 3–5 minute blind spot on 10x traffic drops",
+      "level": "L4 · FUNDAMENTALS",
+      "blocks": [
+        {
+          "id": "01-why-this-problem-matters-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "A ticketing API (`minReplicas=10`, `maxReplicas=120`, `200 RPS/pod` at 70% CPU) jumps from `2,000` to `20,000 RPS` in `12 seconds` during a concert drop. Default CPU HPA does not even trigger until `10:01:15` (`75 s` late), and new pods wait `90–110 s` for EC2 nodes + `35 s` for JVM warmup (`145 s` total)—leaving 10 pods to drown in `503`s."
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-2-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "When traffic spikes expose hidden coupling, switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding."
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-3-diagram",
+          "type": "structured-diagram",
+          "title": "Why default CPU HPA has a 3–5 minute blind spot on 10x traffic drops",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "title": "Why default CPU HPA has a 3–5 minute blind spot on 10x traffic drops",
+              "graphNodes": [
+                {
+                  "id": "in",
+                  "label": "Ingress",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "core",
+                  "label": "Core Engine",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                }
+              ],
+              "imageUrl": "/diagrams/kubernetes-hpa-traffic/sections/01-why-this-problem-matters/medium.png",
+              "graphEdges": []
+            }
+          }
+        },
+        {
+          "id": "01-why-this-problem-matters-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning."
+          }
+        }
+      ]
+    },
+    {
+      "id": "02-what-is-the-impact",
+      "key": "02",
+      "eyebrow": "STAGE 02 · IMPACT",
+      "title": "145-second scale-out lag and cascading 503 drops on existing pods",
+      "level": "L5 · APPLIED DESIGN",
+      "blocks": [
+        {
+          "id": "02-what-is-the-impact-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "The problem: see what breaks without 145-second scale-out lag and cascading 503 drops on existing pods under real concurrency or scale."
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-2-diagram",
+          "type": "structured-diagram",
+          "title": "145s CPU+EC2 Lag vs. <15s Leading Metric & Warm Buffer",
+          "payload": {
+            "spec": {
+              "kind": "sequence-timeline",
+              "eyebrow": "HPA Blind Spot vs. KEDA + Pause Pods",
+              "title": "145s CPU+EC2 Lag vs. <15s Leading Metric & Warm Buffer",
+              "actors": [
+                {
+                  "id": "trf",
+                  "label": "20k RPS Drop"
+                },
+                {
+                  "id": "keda",
+                  "label": "KEDA (RPS/Queue)"
+                },
+                {
+                  "id": "pau",
+                  "label": "Pause Pods (-10)"
+                },
+                {
+                  "id": "pods",
+                  "label": "API Pods (10->100)"
+                }
+              ],
+              "events": [
+                {
+                  "from": "trf",
+                  "to": "pods",
+                  "label": "Naive: 10 pods drop 503s for 145s",
+                  "status": "fail"
+                },
+                {
+                  "from": "trf",
+                  "to": "keda",
+                  "label": "10x RPS spike detected in <10s",
+                  "status": "ok"
+                },
+                {
+                  "from": "keda",
+                  "to": "pau",
+                  "label": "Scale 10->100; evict pause in <1s",
+                  "status": "ok"
+                },
+                {
+                  "from": "pods",
+                  "to": "trf",
+                  "label": "Warm JVM + readiness gate → 0 503s",
+                  "status": "ok"
+                }
+              ],
+              "summary": "Leading RPS metrics (KEDA) + low-priority pause-pod node buffers cut scale-out time from 145s to <20s.",
+              "imageUrl": "/diagrams/kubernetes-hpa-traffic/sections/02-what-is-the-impact/medium.png"
+            }
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "1. **Metrics-Server + HPA Sync (`30–75 s`)**: Lagging 60s CPU averages hide sudden RPS spikes.\n2. **Node Boot + JVM Cold Start (`125–145 s`)**: Unschedulable pods wait for Cluster Autoscaler EC2 provisioning (`90–110 s`) plus Spring Boot startup (`35 s`)."
+          }
+        },
+        {
+          "id": "02-what-is-the-impact-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Tuning Kubernetes HPA for Sudden Traffic Surges, watch how 145-second scale-out lag and cascading 503 drops on existing pods interacts with tail latency, retry amplification, and partial failures. Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning."
+          }
+        }
+      ]
+    },
+    {
+      "id": "03-naive-solution",
+      "key": "03",
+      "eyebrow": "STAGE 03 · NAIVE SOLUTION",
+      "title": "Why lowering CPU target to 30% without warm nodes still fails",
+      "level": "L5 · APPLIED DESIGN",
+      "blocks": [
+        {
+          "id": "03-naive-solution-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "The problem: see what breaks without Why lowering CPU target to 30% without warm nodes still fails under real concurrency or scale."
+          }
+        },
+        {
+          "id": "03-naive-solution-2-diagram",
+          "type": "structured-diagram",
+          "title": "Why lowering CPU target to 30% without warm nodes still fails",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "eyebrow": "Component Topology",
+              "title": "Why lowering CPU target to 30% without warm nodes still fails",
+              "graphNodes": [
+                {
+                  "id": "ingress",
+                  "label": "Ingress / LB",
+                  "role": "ingress",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "ctrl",
+                  "label": "K8s Control",
+                  "role": "compute",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                },
+                {
+                  "id": "node",
+                  "label": "Worker Node",
+                  "role": "storage",
+                  "col": 2,
+                  "row": 0,
+                  "tone": "tint"
+                },
+                {
+                  "id": "pod",
+                  "label": "App Pods",
+                  "role": "control",
+                  "col": 0,
+                  "row": 1,
+                  "tone": "tint"
+                }
+              ],
+              "graphEdges": [
+                {
+                  "from": "ingress",
+                  "to": "pod",
+                  "label": "active traffic",
+                  "style": "solid",
+                  "tone": "green"
+                },
+                {
+                  "from": "ctrl",
+                  "to": "node",
+                  "label": "reconcile",
+                  "style": "solid",
+                  "tone": "green"
+                },
+                {
+                  "from": "node",
+                  "to": "pod",
+                  "label": "probe / SIGTERM",
+                  "style": "solid",
+                  "tone": "green"
+                }
+              ],
+              "imageUrl": "/diagrams/kubernetes-hpa-traffic/sections/03-naive-solution/medium.png"
+            }
+          }
+        },
+        {
+          "id": "03-naive-solution-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Lowering the CPU HPA target from `70%` to `30%` wastes `2.3x` steady-state compute and **still** suffers `90–110 s` EC2 node provisioning delays when a 10x surge arrives, because new pods sit in `Pending` state."
+          }
+        },
+        {
+          "id": "03-naive-solution-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning."
+          }
+        }
+      ]
+    },
+    {
+      "id": "04-enterprise-solution",
+      "key": "04",
+      "eyebrow": "STAGE 04 · ENTERPRISE SOLUTION",
+      "title": "Enterprise solution: KEDA Leading Metrics, Pause-Pod Buffer, and Surge Policies",
+      "level": "L6 · SCALE & TRADE-OFFS",
+      "blocks": [
+        {
+          "id": "04-enterprise-solution-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Operational control: configure bounds, failure handling, and safe production defaults."
+          }
+        },
+        {
+          "id": "04-enterprise-solution-2-diagram",
+          "type": "structured-diagram",
+          "title": "Leading Metric Trigger & Pause-Pod Preemption",
+          "payload": {
+            "spec": {
+              "kind": "state-machine",
+              "eyebrow": "Surge Scaling Pipeline",
+              "title": "Leading Metric Trigger & Pause-Pod Preemption",
+              "states": [
+                {
+                  "id": "steady",
+                  "label": "STEADY (10 pods)",
+                  "sublabel": "15% pause-pod warm buffer",
+                  "tone": "green"
+                },
+                {
+                  "id": "trigger",
+                  "label": "KEDA SURGE (<15s)",
+                  "sublabel": "RPS/pod >200 → +90 pods",
+                  "tone": "amber"
+                },
+                {
+                  "id": "preempt",
+                  "label": "PREEMPT (<1s)",
+                  "sublabel": "Evict pause → warm EC2s",
+                  "tone": "blue"
+                }
+              ],
+              "transitions": [
+                {
+                  "from": "steady",
+                  "to": "trigger",
+                  "label": "10x RPS spike"
+                },
+                {
+                  "from": "trigger",
+                  "to": "preempt",
+                  "label": "PriorityClass -10 evicted"
+                },
+                {
+                  "from": "preempt",
+                  "to": "steady",
+                  "label": "scaleDown 5m stabilize"
+                }
+              ],
+              "summary": "KEDA eliminates metric lag while low-priority pause pods eliminate the 90-110s EC2 node provisioning delay.",
+              "imageUrl": "/diagrams/kubernetes-hpa-traffic/sections/04-enterprise-solution/medium.png"
+            }
+          }
+        },
+        {
+          "id": "04-enterprise-solution-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- **Leading Metrics via KEDA / Prometheus Adapter**: Scale on `envoy_http_rq_rate` / in-flight requests per pod (15s scrape) instead of lagging CPU utilization, with aggressive `behavior.scaleUp` (`100%` or `+30 pods / 15s`, `stabilizationWindowSeconds: 0`).\n- **Over-Provisioning Pause Pods (`PriorityClass: -10`)**: Run a `15%` warm buffer of zero-CPU-work `pause` pods on pre-provisioned EC2 nodes; when real API pods scale up, Kubernetes preempts pause pods in `< 1 s` (zero 110s node boot wait!).\n- **Fast Image Pull + Readiness + Edge Shedding**: Pre-pull images (`DaemonSet`), use AppCDS/CRaC or GraalVM to cut JVM startup from `35 s` to `< 10 s`, and apply Envoy load shedding on existing 10 pods during the brief handoff."
+          }
+        },
+        {
+          "id": "04-enterprise-solution-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Tuning Kubernetes HPA for Sudden Traffic Surges, watch how enterprise solution: keda leading metrics, pause-pod buffer, and surge policies interacts with tail latency, retry amplification, and partial failures. Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning."
+          }
+        }
+      ]
+    },
+    {
+      "id": "05-system-design-applications",
+      "key": "05",
+      "eyebrow": "STAGE 05 · SYSTEM DESIGN APPLICATIONS",
+      "title": "Where surge-tuned autoscaling protects bursty platforms",
+      "level": "L7 · STAFF / PRINCIPAL",
+      "blocks": [
+        {
+          "id": "05-system-design-applications-1-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win."
+          }
+        },
+        {
+          "id": "05-system-design-applications-2-diagram",
+          "type": "structured-diagram",
+          "title": "Where surge-tuned autoscaling protects bursty platforms",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "title": "Where surge-tuned autoscaling protects bursty platforms",
+              "graphNodes": [
+                {
+                  "id": "in",
+                  "label": "Ingress",
+                  "col": 0,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "core",
+                  "label": "Core Engine",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "tint"
+                }
+              ],
+              "imageUrl": "/diagrams/kubernetes-hpa-traffic/sections/05-system-design-applications/medium.png",
+              "graphEdges": []
+            }
+          }
+        },
+        {
+          "id": "05-system-design-applications-3-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- **Ticketing & Flash-Sale Drops**: Scales out ahead of queue saturation during scheduled on-sales.\n- **Webhook & Push-Notification Spikes**: Scales KEDA consumers on SQS/Kafka lag rather than pod CPU.\n- **Scheduled Event Protection**: Combines KEDA cron triggers (`minReplicas` bump 5 min before drop) with reactive RPS scaling."
+          }
+        },
+        {
+          "id": "05-system-design-applications-4-body",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "In production deployments of Tuning Kubernetes HPA for Sudden Traffic Surges, watch how where surge-tuned autoscaling protects bursty platforms interacts with tail latency, retry amplification, and partial failures. Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning."
+          }
+        }
+      ]
+    },
+    {
+      "id": "stage-nfr-entity-api-alternatives-kubernetes-hpa-traffic",
+      "key": "06",
+      "eyebrow": "RESHADED SPECIFICATION · NFRS, ENTITY SCHEMA, APIS & ALTERNATIVE DESIGNS",
+      "title": "Non-Functional SLOs, Data Entities, API Contracts & Architectural Alternatives",
+      "level": "deepDive",
+      "blocks": [
+        {
+          "id": "stage-nfr-entity-api-alternatives-kubernetes-hpa-traffic-1-i",
+          "type": "markdown",
+          "payload": {
+            "content": "Specify quantitative NFRs, storage entities/partition keys, idempotent API contracts, and alternative architectures with trade-offs."
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-kubernetes-hpa-traffic-2-d",
+          "type": "structured-diagram",
+          "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+          "payload": {
+            "spec": {
+              "kind": "sequence-timeline",
+              "eyebrow": "API CONTRACT & IDEMPOTENT DATA PATH",
+              "title": "End-to-End Mutation & Read Contract With Idempotency & Cache-Aside",
+              "actors": [
+                {
+                  "id": "Client",
+                  "label": "Client"
+                },
+                {
+                  "id": "API Gateway",
+                  "label": "API Gateway"
+                },
+                {
+                  "id": "Primary Shard",
+                  "label": "Primary Shard"
+                },
+                {
+                  "id": "Async Log",
+                  "label": "Async Log"
+                }
+              ],
+              "events": [
+                {
+                  "from": "Client",
+                  "to": "API Gateway",
+                  "label": "1. POST /mutations (Idempotency-Key, expectedVersion)"
+                },
+                {
+                  "from": "API Gateway",
+                  "to": "Primary Shard",
+                  "label": "2. Atomic CAS write + outbox record"
+                },
+                {
+                  "from": "Primary Shard",
+                  "to": "Async Log",
+                  "label": "3. Publish domain event asynchronously"
+                },
+                {
+                  "from": "API Gateway",
+                  "to": "Client",
+                  "label": "4. Return 200 OK with ETag & stateVersion"
+                }
+              ],
+              "summary": "Explicit NFRs, entity keys, idempotent APIs, and alternative comparisons complete the RESHADED specification.",
+              "imageUrl": "/diagrams/kubernetes-hpa-traffic/sections/stage-nfr-entity-api-alternatives-kubernetes-hpa-traffic/medium.png"
+            }
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-kubernetes-hpa-traffic-3-b",
+          "type": "markdown",
+          "depth": "intermediate",
+          "payload": {
+            "content": "- `primary_entities` (`entity_id` PK / partition key, `tenant_id`, `state_version BIGINT`, `payload_json`, `updated_at_ms`, `expires_at_ms`): partitioned by `(tenant_id, entity_id)` so hot-path lookups and optimistic CAS updates stay local to a single shard.\n- `idempotency_ledger` (`idempotency_key` PK, `request_hash`, `status`, `response_blob`, `ttl_expires_at`): prevents duplicate side effects on client retries."
+          }
+        },
+        {
+          "id": "stage-nfr-entity-api-alternatives-kubernetes-hpa-traffic-4-s",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "When traffic spikes expose hidden coupling, switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding.",
+            "highlights": [
+              "**Core Mechanics:** A ticketing API (`minReplicas=10`, `maxReplicas=120`, `200 RPS/pod` at 70% CPU) jumps from `2,000` to `20,000 RPS` in `12 seconds` during a concert drop."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeCheck": {
+      "question": "How do low-priority `pause` pods (`PriorityClass: -10`) reduce Kubernetes scale-out latency during a 10x traffic surge?",
+      "options": [
+        {
+          "id": "a",
+          "text": "They keep spare EC2 nodes pre-provisioned and warm, then get evicted in <1s when higher-priority API pods schedule, avoiding the 90-110s node boot wait",
+          "correct": true,
+          "feedback": "Correct: pause pods absorb the node-provisioning delay before the spike even hits."
+        },
+        {
+          "id": "b",
+          "text": "They process HTTP traffic on behalf of the JVM pods",
+          "correct": false,
+          "feedback": "Pause pods are idle placeholder containers that hold node capacity."
+        },
+        {
+          "id": "c",
+          "text": "They disable metrics-server scrape intervals",
+          "correct": false,
+          "feedback": "Metric speed is solved by KEDA/leading RPS metrics; pause pods solve node-boot latency."
+        }
+      ]
+    },
+    "knowledgeChecks": [
+      {
+        "id": "kc-kubernetes-hpa-traffic-1",
+        "question": "How do low-priority `pause` pods (`PriorityClass: -10`) reduce Kubernetes scale-out latency during a 10x traffic surge?",
+        "options": [
+          {
+            "id": "a",
+            "text": "They keep spare EC2 nodes pre-provisioned and warm, then get evicted in <1s when higher-priority API pods schedule, avoiding the 90-110s node boot wait",
+            "correct": true,
+            "feedback": "Correct: pause pods absorb the node-provisioning delay before the spike even hits."
+          },
+          {
+            "id": "b",
+            "text": "They process HTTP traffic on behalf of the JVM pods",
+            "correct": false,
+            "feedback": "Pause pods are idle placeholder containers that hold node capacity."
+          },
+          {
+            "id": "c",
+            "text": "They disable metrics-server scrape intervals",
+            "correct": false,
+            "feedback": "Metric speed is solved by KEDA/leading RPS metrics; pause pods solve node-boot latency."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Tuning Kubernetes HPA for Sudden Traffic Surges."
+      },
+      {
+        "id": "kc-kubernetes-hpa-traffic-2",
+        "question": "Regarding 'Why default CPU HPA has a 3–5 minute blind spot on 10x traffic drops', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "A ticketing API (minReplicas=10, maxReplicas=120, 200 RPS/pod at 70% CPU) jumps from 2,000 to 20,000 RPS in 12 seconds during a concert drop.",
+            "correct": true,
+            "feedback": "Correct: A ticketing API (minReplicas=10, maxReplicas=120, 200 RPS/pod at 70% CPU) jumps from 2,000 to 20,000 RPS in 12 seconds during a concert drop."
+          },
+          {
+            "id": "b",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "c",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Tuning Kubernetes HPA for Sudden Traffic Surges."
+      },
+      {
+        "id": "kc-kubernetes-hpa-traffic-3",
+        "question": "Regarding '145-second scale-out lag and cascading 503 drops on existing pods', which statement accurately reflects the engineering principle?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Defer architectural invariants until after a major production incident occurs.",
+            "correct": false,
+            "feedback": "Incorrect: designing for failure modes and clear invariants upfront prevents silent data corruption and outages."
+          },
+          {
+            "id": "b",
+            "text": "Rely on default unbounded retries and wall-clock assumptions before measuring production bottlenecks.",
+            "correct": false,
+            "feedback": "Incorrect: unbounded retries and unverified assumptions amplify tail latency and cascading failures."
+          },
+          {
+            "id": "c",
+            "text": "Four serial delays create the 3–5 minute HPA blind spot: 1.",
+            "correct": true,
+            "feedback": "Correct: Four serial delays create the 3–5 minute HPA blind spot: 1."
+          }
+        ],
+        "explanation": "Grounded in RESHADED principles for Tuning Kubernetes HPA for Sudden Traffic Surges."
+      },
+      {
+        "id": "kc-kubernetes-hpa-traffic-4",
+        "question": "In a Principal/Staff interview discussing Tuning Kubernetes HPA for Sudden Traffic Surges under RESHADED, what should be established before selecting specific tools or optimizations?",
+        "options": [
+          {
+            "id": "a",
+            "text": "Quantify concrete constraints (throughput, latency SLOs, memory/concurrency bounds) and state the core invariant.",
+            "correct": true,
+            "feedback": "Correct: anchoring on constraints and invariants prevents premature or mismatched design choices."
+          },
+          {
+            "id": "b",
+            "text": "Choose the most complex distributed framework regardless of workload scale.",
+            "correct": false,
+            "feedback": "Over-engineering adds operational toil without solving unverified bottlenecks."
+          },
+          {
+            "id": "c",
+            "text": "Assume uniform traffic with zero partial failures or skewed keys.",
+            "correct": false,
+            "feedback": "Real production workloads exhibit skew, bursts, and partial failures."
+          },
+          {
+            "id": "d",
+            "text": "Skip edge-case validation and focus only on happy-path diagrams.",
+            "correct": false,
+            "feedback": "Failure modes and boundary conditions are primary evaluation criteria."
+          }
+        ],
+        "explanation": "RESHADED prioritizes concrete constraints, invariants, and failure boundaries before component selection."
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": {
+      "byteSummary": "**The Core Idea (Beginner):** A ticketing API (`minReplicas=10`, `maxReplicas=120`, `200 RPS/pod` at 70% CPU) jumps from `2,000` to `20,000 RPS` in `12 seconds` during a concert drop.\n\n**How It Flows:** Think of Tuning Kubernetes HPA for Sudden Traffic Surges as a clear step-by-step chain: 20k RPS Drop → KEDA (RPS/Queue) → Pause Pods (-10) → API Pods (10->100) → STEADY (10 pods).\n\n**Why Beginners Should Care:** Switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods.",
+      "spark": {
+        "summary": "A ticketing API (`minReplicas=10`, `maxReplicas=120`, `200 RPS/pod` at 70% CPU) jumps from `2,000` to `20,000 RPS` in `12 seconds` during a concert drop.",
+        "keyTakeaway": "Switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why default CPU HPA has a 3–5 minute blind spot on 10x traffic drops",
+          "eyebrow": "Beginner Path · Step 01",
+          "purpose": "The mechanism: understand how Why default CPU HPA has a 3–5 minute blind spot on 10x traffic drops works from first principles.",
+          "explanation": "A ticketing API (`minReplicas=10`, `maxReplicas=120`, `200 RPS/pod` at 70% CPU) jumps from `2,000` to `20,000 RPS` in `12 seconds` during a concert drop. Default CPU HPA does not even trigger until `10:01:15` (`75 s` late), and new pods wait `90–110 s` for EC2 nodes + `35 s` for JVM warmup (`145 s` total)—leaving 10 pods to drown in `503`s.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "145-second scale-out lag and cascading 503 drops on existing pods",
+          "eyebrow": "Beginner Path · Step 02",
+          "purpose": "The problem: see what breaks without 145-second scale-out lag and cascading 503 drops on existing pods under real concurrency or scale.",
+          "explanation": "Four serial delays create the 3–5 minute HPA blind spot: 1. **Metrics-Server + HPA Sync (`30–75 s`)**: Lagging 60s CPU averages hide sudden RPS spikes. 2.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "HPA Blind Spot vs. KEDA + Pause Pods",
+            "title": "145s CPU+EC2 Lag vs. <15s Leading Metric & Warm Buffer",
+            "actors": [
+              {
+                "id": "trf",
+                "label": "20k RPS Drop"
+              },
+              {
+                "id": "keda",
+                "label": "KEDA (RPS/Queue)"
+              },
+              {
+                "id": "pau",
+                "label": "Pause Pods (-10)"
+              },
+              {
+                "id": "pods",
+                "label": "API Pods (10->100)"
+              }
+            ],
+            "events": [
+              {
+                "from": "trf",
+                "to": "pods",
+                "label": "Naive: 10 pods drop 503s for 145s",
+                "status": "fail"
+              },
+              {
+                "from": "trf",
+                "to": "keda",
+                "label": "10x RPS spike detected in <10s",
+                "status": "ok"
+              },
+              {
+                "from": "keda",
+                "to": "pau",
+                "label": "Scale 10->100; evict pause in <1s",
+                "status": "ok"
+              },
+              {
+                "from": "pods",
+                "to": "trf",
+                "label": "Warm JVM + readiness gate → 0 503s",
+                "status": "ok"
+              }
+            ],
+            "summary": "Leading RPS metrics (KEDA) + low-priority pause-pod node buffers cut scale-out time from 145s to <20s."
+          },
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Why lowering CPU target to 30% without warm nodes still fails",
+          "eyebrow": "Beginner Path · Step 03",
+          "purpose": "The problem: see what breaks without Why lowering CPU target to 30% without warm nodes still fails under real concurrency or scale.",
+          "explanation": "Lowering the CPU HPA target from `70%` to `30%` wastes `2.3x` steady-state compute and **still** suffers `90–110 s` EC2 node provisioning delays when a 10x surge arrives, because new pods sit in `Pending` state.",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": null,
+          "level": "L3 · FOUNDATIONS"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: KEDA Leading Metrics, Pause-Pod Buffer, and Surge Policies",
+          "eyebrow": "Beginner Path · Step 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Detect surges in `< 15 s` and bring warm capacity online in `< 20 s`: **Leading Metrics via KEDA / Prometheus Adapter**: Scale on `envoy_http_rq_rate` / in-flight requests per pod (15s scrape) instead of lagging CPU utilization, with aggressive `behavior.scaleUp` (`100%` or `+30 pods / 15s`, `stabilizationWindowSeconds: 0`).",
+          "ideas": [],
+          "example": null,
+          "reflectionQuestions": [],
+          "sectionDiagram": {
+            "kind": "state-machine",
+            "eyebrow": "Surge Scaling Pipeline",
+            "title": "Leading Metric Trigger & Pause-Pod Preemption",
+            "states": [
+              {
+                "id": "steady",
+                "label": "STEADY (10 pods)",
+                "sublabel": "15% pause-pod warm buffer",
+                "tone": "green"
+              },
+              {
+                "id": "trigger",
+                "label": "KEDA SURGE (<15s)",
+                "sublabel": "RPS/pod >200 → +90 pods",
+                "tone": "amber"
+              },
+              {
+                "id": "preempt",
+                "label": "PREEMPT (<1s)",
+                "sublabel": "Evict pause → warm EC2s",
+                "tone": "blue"
+              }
+            ],
+            "transitions": [
+              {
+                "from": "steady",
+                "to": "trigger",
+                "label": "10x RPS spike"
+              },
+              {
+                "from": "trigger",
+                "to": "preempt",
+                "label": "PriorityClass -10 evicted"
+              },
+              {
+                "from": "preempt",
+                "to": "steady",
+                "label": "scaleDown 5m stabilize"
+              }
+            ],
+            "summary": "KEDA eliminates metric lag while low-priority pause pods eliminate the 90-110s EC2 node provisioning delay."
+          },
+          "level": "L3 · FOUNDATIONS"
+        }
+      ],
+      "finalSummary": "Switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods.",
+      "summary": "Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning.",
+      "keyTakeaway": "When traffic spikes expose hidden coupling, switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding."
+    },
+    "intermediate": {
+      "byteSummary": "**Core Mechanics:** A ticketing API (`minReplicas=10`, `maxReplicas=120`, `200 RPS/pod` at 70% CPU) jumps from `2,000` to `20,000 RPS` in `12 seconds` during a concert drop.\n\n**Visual & Structural Flow:** Depicts 145s CPU+EC2 Lag vs. <15s Leading Metric & Warm Buffer (20k RPS Drop → KEDA (RPS/Queue) → Pause Pods (-10) → API Pods (10->100)); Leading Metric Trigger & Pause-Pod Preemption (STEADY (10 pods) → KEDA SURGE (<15s) → PREEMPT (<1s)).\n\n**Trade-Offs & Production:** Lowering the CPU HPA target from `70%` to `30%` wastes `2.3x` steady-state compute and **still** suffers `90–110 s` EC2 node provisioning delays when a 10x surge arrives, because new pods sit in `Pending` state. Detect surges in `< 15 s` and bring warm capacity online in `< 20 s`: **Leading Metrics via KEDA / Prometheus Adapter**: Scale on `envoy_http_rq_rate` / in-flight requests per pod.\n\n**Failure Modes & Application:** Leading-metric autoscaling + warm node buffers are essential for flash-traffic workloads: **Ticketing & Flash-Sale Drops**: Scales out ahead of queue saturation during scheduled on-sales.",
+      "spark": {
+        "summary": "Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning.",
+        "keyTakeaway": "Switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding."
+      },
+      "summary": "Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning.",
+      "keyTakeaway": "When traffic spikes expose hidden coupling, switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding."
+    },
+    "advanced": {
+      "byteSummary": "**Internals & Invariants (Advanced):** Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning.\n\n**Production Trade-Offs:** Lowering the CPU HPA target from `70%` to `30%` wastes `2.3x` steady-state compute and **still** suffers `90–110 s` EC2 node provisioning delays when a 10x surge arrives, because new pods sit in `Pending` state.\n\n**Failure Modes & Edge Cases:** Leading-metric autoscaling + warm node buffers are essential for flash-traffic workloads: **Ticketing & Flash-Sale Drops**: Scales out ahead of queue saturation during scheduled on-sales.\n\n**Principal Takeaway:** Switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding.",
+      "spark": {
+        "summary": "Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning.",
+        "keyTakeaway": "Switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding."
+      },
+      "learningJourney": [
+        {
+          "id": "01-why-this-problem-matters",
+          "title": "Why default CPU HPA has a 3–5 minute blind spot on 10x traffic drops",
+          "eyebrow": "Advanced Path · Stage 01",
+          "purpose": "The mechanism: understand how Why default CPU HPA has a 3–5 minute blind spot on 10x traffic drops works from first principles.",
+          "explanation": "A ticketing API (`minReplicas=10`, `maxReplicas=120`, `200 RPS/pod` at 70% CPU) jumps from `2,000` to `20,000 RPS` in `12 seconds` during a concert drop. Default CPU HPA does not even trigger until `10:01:15` (`75 s` late), and new pods wait `90–110 s` for EC2 nodes + `35 s` for JVM warmup (`145 s` total)—leaving 10 pods to drown in `503`s.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L4 · FUNDAMENTALS"
+        },
+        {
+          "id": "02-what-is-the-impact",
+          "title": "145-second scale-out lag and cascading 503 drops on existing pods",
+          "eyebrow": "Advanced Path · Stage 02",
+          "purpose": "The problem: see what breaks without 145-second scale-out lag and cascading 503 drops on existing pods under real concurrency or scale.",
+          "explanation": "Four serial delays create the 3–5 minute HPA blind spot:\n\n1. **Metrics-Server + HPA Sync (`30–75 s`)**: Lagging 60s CPU averages hide sudden RPS spikes.\n2. **Node Boot + JVM Cold Start (`125–145 s`)**: Unschedulable pods wait for Cluster Autoscaler EC2 provisioning (`90–110 s`) plus Spring Boot startup (`35 s`).",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "sequence-timeline",
+            "eyebrow": "HPA Blind Spot vs. KEDA + Pause Pods",
+            "title": "145s CPU+EC2 Lag vs. <15s Leading Metric & Warm Buffer",
+            "actors": [
+              {
+                "id": "trf",
+                "label": "20k RPS Drop"
+              },
+              {
+                "id": "keda",
+                "label": "KEDA (RPS/Queue)"
+              },
+              {
+                "id": "pau",
+                "label": "Pause Pods (-10)"
+              },
+              {
+                "id": "pods",
+                "label": "API Pods (10->100)"
+              }
+            ],
+            "events": [
+              {
+                "from": "trf",
+                "to": "pods",
+                "label": "Naive: 10 pods drop 503s for 145s",
+                "status": "fail"
+              },
+              {
+                "from": "trf",
+                "to": "keda",
+                "label": "10x RPS spike detected in <10s",
+                "status": "ok"
+              },
+              {
+                "from": "keda",
+                "to": "pau",
+                "label": "Scale 10->100; evict pause in <1s",
+                "status": "ok"
+              },
+              {
+                "from": "pods",
+                "to": "trf",
+                "label": "Warm JVM + readiness gate → 0 503s",
+                "status": "ok"
+              }
+            ],
+            "summary": "Leading RPS metrics (KEDA) + low-priority pause-pod node buffers cut scale-out time from 145s to <20s."
+          },
+          "level": "L5 · APPLIED DESIGN"
+        },
+        {
+          "id": "03-naive-solution",
+          "title": "Why lowering CPU target to 30% without warm nodes still fails",
+          "eyebrow": "Advanced Path · Stage 03",
+          "purpose": "The problem: see what breaks without Why lowering CPU target to 30% without warm nodes still fails under real concurrency or scale.",
+          "explanation": "Lowering the CPU HPA target from `70%` to `30%` wastes `2.3x` steady-state compute and **still** suffers `90–110 s` EC2 node provisioning delays when a 10x surge arrives, because new pods sit in `Pending` state.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L5 · APPLIED DESIGN"
+        },
+        {
+          "id": "04-enterprise-solution",
+          "title": "Enterprise solution: KEDA Leading Metrics, Pause-Pod Buffer, and Surge Policies",
+          "eyebrow": "Advanced Path · Stage 04",
+          "purpose": "Operational control: configure bounds, failure handling, and safe production defaults.",
+          "explanation": "Detect surges in `< 15 s` and bring warm capacity online in `< 20 s`:\n\n- **Leading Metrics via KEDA / Prometheus Adapter**: Scale on `envoy_http_rq_rate` / in-flight requests per pod (15s scrape) instead of lagging CPU utilization, with aggressive `behavior.scaleUp` (`100%` or `+30 pods / 15s`, `stabilizationWindowSeconds: 0`).\n- **Over-Provisioning Pause Pods (`PriorityClass: -10`)**: Run a `15%` warm buffer of zero-CPU-work `pause` pods on pre-provisioned EC2 nodes; when real API pods scale up, Kubernetes preempts pause pods in `< 1 s` (zero 110s node boot wait!).\n- **Fast Image Pull + Readiness + Edge Shedding**: Pre-pull images (`DaemonSet`), use AppCDS/CRaC or GraalVM to cut JVM startup from `35 s` to `< 10 s`, and apply Envoy load shedding on existing 10 pods during the brief handoff.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": {
+            "kind": "state-machine",
+            "eyebrow": "Surge Scaling Pipeline",
+            "title": "Leading Metric Trigger & Pause-Pod Preemption",
+            "states": [
+              {
+                "id": "steady",
+                "label": "STEADY (10 pods)",
+                "sublabel": "15% pause-pod warm buffer",
+                "tone": "green"
+              },
+              {
+                "id": "trigger",
+                "label": "KEDA SURGE (<15s)",
+                "sublabel": "RPS/pod >200 → +90 pods",
+                "tone": "amber"
+              },
+              {
+                "id": "preempt",
+                "label": "PREEMPT (<1s)",
+                "sublabel": "Evict pause → warm EC2s",
+                "tone": "blue"
+              }
+            ],
+            "transitions": [
+              {
+                "from": "steady",
+                "to": "trigger",
+                "label": "10x RPS spike"
+              },
+              {
+                "from": "trigger",
+                "to": "preempt",
+                "label": "PriorityClass -10 evicted"
+              },
+              {
+                "from": "preempt",
+                "to": "steady",
+                "label": "scaleDown 5m stabilize"
+              }
+            ],
+            "summary": "KEDA eliminates metric lag while low-priority pause pods eliminate the 90-110s EC2 node provisioning delay."
+          },
+          "level": "L6 · SCALE & TRADE-OFFS"
+        },
+        {
+          "id": "05-system-design-applications",
+          "title": "Where surge-tuned autoscaling protects bursty platforms",
+          "eyebrow": "Advanced Path · Stage 05",
+          "purpose": "Scope boundary: identify where this pattern fits best and where simpler or async alternatives win.",
+          "explanation": "Leading-metric autoscaling + warm node buffers are essential for flash-traffic workloads:\n\n- **Ticketing & Flash-Sale Drops**: Scales out ahead of queue saturation during scheduled on-sales.\n- **Webhook & Push-Notification Spikes**: Scales KEDA consumers on SQS/Kafka lag rather than pod CPU.\n- **Scheduled Event Protection**: Combines KEDA cron triggers (`minReplicas` bump 5 min before drop) with reactive RPS scaling.",
+          "caveats": null,
+          "ideas": null,
+          "example": null,
+          "reflectionQuestions": null,
+          "sectionDiagram": null,
+          "level": "L7 · STAFF / PRINCIPAL"
+        }
+      ],
+      "finalSummary": "Switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding.",
+      "summary": "Default CPU-based HPA suffers a 3–5 minute blind spot during flash traffic surges due to metrics-server scrape intervals, HPA sync loops, container startup, and Cluster Autoscaler node provisioning.",
+      "keyTakeaway": "When traffic spikes expose hidden coupling, switch from lagging CPU utilization to leading request-rate/queue-depth metrics via KEDA/Prometheus Adapter, pre-warm capacity with over-provisioning pause pods, and protect pods during scale-up with readiness-aware load shedding."
+    }
+  },
+  "prerequisites": [
+    {
+      "title": "RESHADED Core Invariants & Workload Constraints",
+      "summary": "Establish concrete scale, latency, memory, and concurrency bounds for Tuning Kubernetes HPA for Sudden Traffic Surges before selecting data structures or storage components."
+    },
+    {
+      "title": "Failure Boundaries & Operational Trade-Offs",
+      "summary": "Identify hot-key skew, partial failures, resource leaks, and when simpler single-node or standard alternatives outperform complex designs."
+    }
+  ]
+}

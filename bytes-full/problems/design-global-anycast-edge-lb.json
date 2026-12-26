@@ -1,0 +1,340 @@
+{
+  "id": "design-global-anycast-edge-lb",
+  "slug": "design-global-anycast-edge-lb",
+  "title": "Design a Global Anycast L4/Edge Load Balancer with DSR & Zero-Drop PoP Drain",
+  "problemType": "architecture",
+  "postType": "architecture",
+  "journeyFormat": "ARCH-BLUEPRINT",
+  "pedagogicalFramework": "ARCH-BLUEPRINT",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "Architect a global Anycast L4/Edge load balancer spanning 40 PoPs sustaining 10M packets/sec per PoP with BGP ECMP routing, Maglev consistent hashing, Direct Server Return (DSR), and zero-drop connection draining during PoP maintenance.",
+  "spark": {
+    "summary": "Stateless BGP ECMP can rehash every TCP flow when a single L4 node joins or leaves, dropping millions of active connections. Pairing Maglev consistent hashing with Direct Server Return (DSR) preserves flow stickiness and removes return-bandwidth bottlenecks.",
+    "keyTakeaway": "Announce one **Anycast VIP** across PoPs, hash 5-tuples through **Maglev lookup tables** for minimal disruption, return responses straight to clients via **DSR**, and drain PoPs gracefully via **BGP route withdrawal + peer forwarding**.",
+    "keyTakeawayByDepth": {
+      "beginner": "Anycast directs every user to the closest data center using the exact same IP address. Maglev acts like a smart seating chart so adding or removing one balancer barely moves any existing user connections.",
+      "intermediate": "Use BGP ECMP at the edge router, XDP/eBPF Maglev L4 muxes with fixed-size lookup tables (`M = 65537`), IPIP/GRE encapsulation for DSR, and local conntrack sync during planned drains.",
+      "advanced": "Eliminate asymmetric ECMP reset storms by combining BGP graceful shutdown (RFC 8326 community `65535:0`), dual-generation Maglev tables with connection-table fallback, and SYN-cookie flood protection at XDP line rate."
+    },
+    "byteSummary": "**Ingress:** BGP Anycast pulls users to the nearest PoP.\n\n**Stickiness:** **Maglev consistent hashing** keeps `5-tuple → backend` stable when nodes churn.\n\n**Return path:** **Direct Server Return (DSR)** lets backends reply straight to clients — bypassing L4 egress limits.",
+    "byteSummaryByDepth": {
+      "beginner": "**Nearest Door:** Anycast routes to the closest PoP; DSR sends big downloads straight back to the user.",
+      "intermediate": "**Stack:** BGP ECMP → XDP Maglev L4 Mux → IPIP/GRE DSR → Graceful drain via `65535:0`.",
+      "advanced": "**Churn Defense:** Dual-table lookup + bounded conntrack ring preserves established TCP flows across backend resizes."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "any-01-pressure",
+      "key": "01",
+      "eyebrow": "ARCH-BLUEPRINT · 01 — CONTEXT & FAILURE PRESSURE",
+      "title": "Why naive ECMP drops active TCP connections during churn",
+      "level": "L5 · NETWORKING",
+      "blocks": [
+        {
+          "id": "any-01-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Every Point of Presence (PoP) advertises the same **Anycast VIP** via BGP so users hit the topologically closest edge. Inside the PoP, routers distribute packets across L4 load balancer nodes using **Equal-Cost Multi-Path (ECMP)** hashing. The trap hits on node failure or scaling: standard modulo ECMP remaps nearly **100% of active TCP flows** to different backends, triggering instant `TCP RST` storms."
+          }
+        },
+        {
+          "id": "any-01-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Anycast is like a franchise phone number that rings the **nearest store**. Inside that store, **DSR** is like placing your order at the drive-thru window but having the warehouse ship the heavy TV straight to your house instead of stuffing it back through the drive-thru lane."
+          }
+        },
+        {
+          "id": "any-01-metrics",
+          "type": "metric-strip",
+          "depth": "intermediate",
+          "payload": {
+            "items": [
+              {
+                "label": "PoP footprint",
+                "value": "40 PoPs",
+                "detail": "Shared Anycast VIP"
+              },
+              {
+                "label": "Per-PoP ingress",
+                "value": "10M PPS",
+                "detail": "XDP/eBPF line rate"
+              },
+              {
+                "label": "Maglev table",
+                "value": "65,537 slots",
+                "detail": "Prime lookup array"
+              },
+              {
+                "label": "Churn disruption",
+                "value": "< 1%",
+                "detail": "vs ~99% modulo hash"
+              }
+            ]
+          }
+        },
+        {
+          "id": "any-01-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why does standard `hash(5-tuple) % N` ECMP break active TCP sessions when one backend crashes?",
+            "options": [
+              {
+                "id": "anyq1-a",
+                "text": "Changing `N` remaps nearly every connection to a new backend that lacks its TCP state, triggering `RST`s.",
+                "correct": true,
+                "feedback": "Consistent hashing (Maglev) limits reassignment strictly to the removed node's slots."
+              },
+              {
+                "id": "anyq1-b",
+                "text": "It resets BGP ASN numbers globally.",
+                "correct": false,
+                "feedback": "ECMP reshuffling happens purely in the packet hash table."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "any-02-topology",
+      "key": "02",
+      "eyebrow": "ARCH-BLUEPRINT · 02 — TOPOLOGY & DSR PATH",
+      "title": "Asymmetric Direct Server Return (DSR) & Maglev lookup",
+      "level": "L5 · TOPOLOGY",
+      "blocks": [
+        {
+          "id": "any-02-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Response traffic (video, HTML, JSON) is typically **10×–50× larger** than incoming HTTP requests. With **Direct Server Return (DSR)**, the L4 mux encapsulates only the tiny inbound packet (IPIP/GRE) to an L7 proxy backend, which decapsulates it and writes the large reply **directly back to the client** with the VIP as source IP."
+          }
+        },
+        {
+          "id": "any-02-diagram",
+          "type": "structured-diagram",
+          "title": "Global Anycast + Maglev + DSR Data Path",
+          "payload": {
+            "spec": {
+              "kind": "architecture-graph",
+              "graphNodes": [
+                {
+                  "id": "client",
+                  "label": "End User",
+                  "role": "Anycast VIP",
+                  "icon": "client",
+                  "col": 0,
+                  "row": 1,
+                  "tone": "neutral"
+                },
+                {
+                  "id": "bgp",
+                  "label": "Edge Router",
+                  "role": "BGP ECMP",
+                  "icon": "gateway",
+                  "col": 1,
+                  "row": 0,
+                  "tone": "primary"
+                },
+                {
+                  "id": "maglev",
+                  "label": "XDP L4 Mux",
+                  "role": "Maglev Table",
+                  "icon": "service",
+                  "col": 2,
+                  "row": 0,
+                  "tone": "tint"
+                },
+                {
+                  "id": "l7",
+                  "label": "L7 Backend",
+                  "role": "VIP Loopback",
+                  "icon": "service",
+                  "col": 2,
+                  "row": 2,
+                  "tone": "amber"
+                }
+              ],
+              "graphEdges": [
+                {
+                  "from": "client",
+                  "to": "bgp",
+                  "label": "Small REQ",
+                  "tone": "green"
+                },
+                {
+                  "from": "bgp",
+                  "to": "maglev",
+                  "label": "ECMP hash",
+                  "tone": "green"
+                },
+                {
+                  "from": "maglev",
+                  "to": "l7",
+                  "label": "IPIP/GRE",
+                  "tone": "amber"
+                },
+                {
+                  "from": "l7",
+                  "to": "client",
+                  "label": "Large RESP (DSR)",
+                  "style": "dashed",
+                  "tone": "green"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "id": "any-02-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Call out **zero-drop PoP draining**: advertise the BGP `GRACEFUL_SHUTDOWN` community (`65535:0`) first so new flows leave naturally while existing flows finish through local conntrack forwarding."
+          }
+        },
+        {
+          "id": "any-02-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "What is the primary bandwidth win of **Direct Server Return (DSR)**?",
+            "options": [
+              {
+                "id": "anyq2-a",
+                "text": "Large outbound responses skip the L4 load balancer completely, avoiding egress bottlenecks at the mux tier.",
+                "correct": true,
+                "feedback": "The L4 mux only processes small inbound packets while backends transmit heavy payloads directly."
+              },
+              {
+                "id": "anyq2-b",
+                "text": "It eliminates TLS encryption on client connections.",
+                "correct": false,
+                "feedback": "TLS terminates at the L7 backend; DSR optimizes packet routing symmetry."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "any-03-defense",
+      "key": "03",
+      "eyebrow": "ARCH-BLUEPRINT · 03 — DEFENSE & DEEP DIVE",
+      "title": "Maglev trade-offs & related edge concepts",
+      "level": "L6 · INTERNALS",
+      "blocks": [
+        {
+          "id": "any-03-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Every layer in an edge network defends a different invariant: BGP protects geographic locality, Maglev protects connection stability during backend churn, and DSR protects egress capacity."
+          }
+        },
+        {
+          "id": "any-03-formula",
+          "type": "formula",
+          "depth": "intermediate",
+          "payload": {
+            "label": "Maglev Consistent Hashing Slot Disruption",
+            "expression": "Disrupted flows on 1-node loss ≈ 1 / N   (vs. (N - 1) / N for modulo ECMP)",
+            "notes": "With N = 100 backends and prime table M = 65,537, losing 1 host disrupts ~1% of flows instead of ~99%."
+          }
+        },
+        {
+          "id": "any-03-table",
+          "type": "table",
+          "depth": "intermediate",
+          "payload": {
+            "rows": [
+              [
+                "Modulo ECMP + NAT",
+                "~99%",
+                "Through L4 Mux",
+                "High (bottleneck)"
+              ],
+              [
+                "Maglev + DSR (IPIP/GRE)",
+                "~1%",
+                "Direct Backend → Client",
+                "None (bypassed)"
+              ]
+            ],
+            "columns": [
+              "Approach",
+              "Flow Disruption (100 → 99)",
+              "Return Path",
+              "L4 Egress Limit"
+            ]
+          }
+        },
+        {
+          "id": "any-03-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Deep-dive posts to read next",
+                "answer": "Concepts: **[Anycast & ECMP Edge Routing](/concept/anycast-ecmp-edge-routing)** · **[Consistent Hashing](/concept/consistent-hashing)** · **[CDN Edge Caching](/concept/cdn-edge-caching)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "any-03-summary",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "Route users to the nearest PoP with BGP Anycast; balance internally with Maglev consistent hashing.",
+            "highlights": [
+              "Bypass L4 egress saturation using Direct Server Return (IPIP/GRE encapsulation).",
+              "Drain PoPs cleanly with BGP graceful shutdown (`65535:0`) and peer conntrack forwarding."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "prompt": "What does DSR stand for and why is it used?",
+        "answer": "Direct Server Return — backends send large responses directly to clients instead of routing back through the L4 load balancer."
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "Why does Maglev pick a prime lookup table size `M` (like 65537)?",
+        "answer": "To minimize hash collisions and guarantee balanced slot distribution across backends during permutation sweeps."
+      }
+    ],
+    "exercises": [
+      {
+        "depth": "intermediate",
+        "prompt": "Trace the step-by-step packet headers for an inbound HTTPS GET and outbound 5 MB response in an IPIP-encapsulated DSR cluster.",
+        "id": "ex-any-headers",
+        "title": "Trace packet headers through IPIP-encapsulated DSR",
+        "reviewQuestions": [
+          "Which hop decapsulates the outer IP header on the inbound request?",
+          "Why does the backend reply straight to the client using the Anycast VIP as source IP?"
+        ]
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": "Anycast VIP + L4 proxy pool.",
+    "intermediate": "BGP ECMP + Maglev L4 mux + IPIP DSR.",
+    "advanced": "XDP/eBPF line-rate Maglev, dual-generation conntrack fallback, and BGP `65535:0` graceful PoP draining."
+  }
+}

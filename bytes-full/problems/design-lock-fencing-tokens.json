@@ -1,0 +1,458 @@
+{
+  "id": "design-lock-fencing-tokens",
+  "slug": "design-lock-fencing-tokens",
+  "title": "Design a Distributed Lock with Fencing Tokens",
+  "problemType": "low-level-design",
+  "postType": "low-level-design",
+  "journeyFormat": "DOMAIN-API",
+  "pedagogicalFramework": "DOMAIN-API",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "Design a safe distributed lock client and storage contract using monotonic fencing tokens so paused or slow lock holders (GC stop-the-world, network stalls) can never corrupt shared resources after their lease expires.",
+  "spark": {
+    "summary": "A plain TTL-based distributed lock (`SET key val NX PX 10000`) is **unsafe for mutual exclusion** whenever a client pauses past its lease (GC pause, OS scheduling, packet delay). True safety requires **monotonic fencing tokens verified by the storage server itself** on every write.",
+    "keyTakeaway": "Pair a **consensus-backed lease store (etcd/ZooKeeper)** minting **strictly increasing fencing tokens** with a **storage-side conditional check (`token >= last_seen_token`)** so zombies are always rejected cleanly.",
+    "keyTakeawayByDepth": {
+      "beginner": "Give every lock holder a higher ticket number (token #33, then token #34). If Worker #33 wakes up late from a nap and tries to save, the storage vault sees ticket #34 already arrived and politely turns #33 away.",
+      "intermediate": "Separate **efficiency locks** (TTL Redis lock to save duplicate work) from **correctness locks** (consensus lease + storage-enforced fencing token) and always check ownership with an atomic token compare-and-delete on unlock.",
+      "advanced": "Explain Martin Kleppmann's GC-pause counterexample against Redlock, push fencing checks strictly to the authoritative write path (DB conditional update or object version), and handle renewal races cleanly."
+    },
+    "byteSummary": "**Fatal Flaw:** Client-side lease checks **fail** if a worker GC-pauses *between* checking the clock and sending the write.\n\n**True Fix:** Lock store issues **monotonic fencing tokens** (`33, 34, ...`); **storage server rejects stale tokens (`token < max_token`)**.\n\n**Rule:** Unlock via atomic **compare-and-delete** so zombies never delete the new owner's lock.",
+    "byteSummaryByDepth": {
+      "beginner": "**Higher Ticket Wins:** Storage only accepts writes carrying a ticket number as high or higher than the newest one seen.",
+      "intermediate": "**Two Kinds of Locks:** Efficiency locks tolerate rare races; correctness locks require storage-side fencing tokens.",
+      "advanced": "**Unlock Safety:** Never run plain `DEL lock_key`—use atomic Lua compare-and-delete matching your exact lease token."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "lf-01-requirements",
+      "key": "01",
+      "eyebrow": "DOMAIN-API · 01 — REQUIREMENTS & INVARIANTS",
+      "title": "Why plain TTL locks break under process pauses",
+      "level": "L5 · REQUIREMENTS",
+      "blocks": [
+        {
+          "id": "lf-01-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Every distributed lock must answer one ruthless question: **what happens when Worker A acquires the lock, pauses for 15 seconds during a JVM GC stop-the-world, and wakes up thinking it still owns the lock after Worker B already took over?** Without server-enforced fencing tokens, both workers write concurrently and silently corrupt shared state."
+          }
+        },
+        {
+          "id": "lf-01-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "A hotel room key without a re-keyed lock lets an **expired guest** walk back in after a new family checks in. A **fencing token** changes the door lock code (`#33 → #34`) every time someone new checks in."
+          }
+        },
+        {
+          "id": "lf-01-checklist",
+          "type": "checklist",
+          "title": "Core safety invariants",
+          "payload": {
+            "items": [
+              {
+                "id": "lf-chk-1",
+                "label": "Every lock acquisition returns a strictly monotonically increasing `fencingToken` (`long`)."
+              },
+              {
+                "id": "lf-chk-2",
+                "label": "The protected storage engine rejects any write carrying `token < currentMaxToken`."
+              },
+              {
+                "id": "lf-chk-3",
+                "label": "Release (`unlock`) verifies the caller still owns the exact `fencingToken` atomically before deleting."
+              },
+              {
+                "id": "lf-chk-4",
+                "label": "Unresponsive crashed holders automatically expire after a bounded lease TTL."
+              }
+            ]
+          }
+        },
+        {
+          "id": "lf-01-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Ask upfront whether the lock is for **efficiency** (avoiding duplicate cron runs) or **correctness** (preventing data corruption): *\"Correctness locks require monotonic fencing tokens enforced by the storage layer itself—not just client-side lease checks.\"*"
+          }
+        },
+        {
+          "id": "lf-01-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why can't a worker simply check `if (now < leaseExpiresAt)` right before writing to storage?",
+            "options": [
+              {
+                "id": "lf-01-q-a",
+                "text": "The worker can stall (GC pause or network packet delay) *between* the check and the packet arriving at storage, executing after the lease expired.",
+                "correct": true,
+                "feedback": "Only the authoritative storage server can atomically reject stale writes using the fencing token."
+              },
+              {
+                "id": "lf-01-q-b",
+                "text": "Because clocks do not exist inside worker containers.",
+                "correct": false,
+                "feedback": "Even accurate local clocks cannot stop arbitrary pauses after the check line executes."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lf-02-domain",
+      "key": "02",
+      "eyebrow": "DOMAIN-API · 02 — DOMAIN MODEL",
+      "title": "Separating Lease Authority from Fenced Storage",
+      "level": "L5 · MODEL",
+      "blocks": [
+        {
+          "id": "lf-02-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Safety emerges from **three clean contracts** working together: the `LeaseAuthority` (linearizable CP store like etcd/ZooKeeper that mints monotonic tokens), the `LockHandle` (immutable value carrying `resourceId`, `fencingToken`, `expiresAt`), and the `FencedStorage` (the target database or file store verifying the token atomically)."
+          }
+        },
+        {
+          "id": "lf-02-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "The **front desk (`LeaseAuthority`)** hands out sequentially numbered keycards; the **vault door (`FencedStorage`)** remembers the highest keycard used and blocks every lower number forever."
+          }
+        },
+        {
+          "id": "lf-02-mermaid",
+          "type": "mermaid",
+          "title": "Fencing token rejecting a paused zombie client",
+          "payload": {
+            "code": "sequenceDiagram\n  participant A as Client A (GC Pause)\n  participant L as Lease Store (etcd)\n  participant B as Client B\n  participant S as Fenced Storage\n  A->>L: tryAcquire(res) -> token 33\n  Note over A: GC Pause past TTL!\n  B->>L: tryAcquire(res) -> token 34\n  B->>S: write(dataB, token=34) -> OK (max=34)\n  A->>S: write(dataA, token=33) -> REJECTED (33 < 34)"
+          }
+        },
+        {
+          "id": "lf-02-table",
+          "type": "table",
+          "payload": {
+            "columns": [
+              "Type",
+              "Responsibility",
+              "Key Fields / Guarantee"
+            ],
+            "rows": [
+              [
+                "`LeaseHandle`",
+                "Immutable proof of lock ownership",
+                "`resourceKey`, `ownerId`, `fencingToken`, `ttl`"
+              ],
+              [
+                "`LeaseAuthority`",
+                "Linearizable lock + monotonic counter",
+                "`tryAcquire`, `renew`, `release` (atomic CAS)"
+              ],
+              [
+                "`FencedStorage`",
+                "Enforces mutual exclusion at write time",
+                "Accepts write iff `token >= lastToken`"
+              ]
+            ]
+          }
+        },
+        {
+          "id": "lf-02-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "If Client A holds `token=33` and pauses while Client B writes with `token=34`, what happens when Client A finally reaches `FencedStorage`?",
+            "options": [
+              {
+                "id": "lf-02-q-a",
+                "text": "Storage sees `33 < 34` and atomically rejects Client A's stale write, preserving Client B's state completely.",
+                "correct": true,
+                "feedback": "Server-side comparison makes mutual exclusion hold even under arbitrary client pauses."
+              },
+              {
+                "id": "lf-02-q-b",
+                "text": "Storage merges both writes automatically.",
+                "correct": false,
+                "feedback": "Stale zombie tokens are rejected explicitly with a conflict/fenced error."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lf-03-contracts",
+      "key": "03",
+      "eyebrow": "DOMAIN-API · 03 — INTERFACES & IMPLEMENTATION",
+      "title": "Clean fenced lock & storage contracts (Java)",
+      "level": "L6 · CODE",
+      "blocks": [
+        {
+          "id": "lf-03-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Keeping the `fencingToken` explicit in the storage API makes it **impossible for callers to forget** passing ownership proof on writes. Compare-and-delete on `release()` ensures an expired zombie can never accidentally unlock a newer owner."
+          }
+        },
+        {
+          "id": "lf-03-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Always pass your **ticket number (`fencingToken`)** to both the vault write *and* the checkout desk when returning the lock—never say \"delete whatever lock is there.\""
+          }
+        },
+        {
+          "id": "lf-03-code",
+          "type": "code",
+          "title": "Fenced lock handle and storage-side conditional write (Java)",
+          "payload": {
+            "language": "java",
+            "filename": "FencedLockContract.java",
+            "code": "public record LeaseHandle(String resourceKey, String ownerId, long fencingToken, long expiresAtMs) {}\n\npublic interface LeaseAuthority {\n    Optional<LeaseHandle> tryAcquire(String resourceKey, String ownerId, Duration ttl);\n    boolean renew(LeaseHandle handle, Duration ttl);   // succeeds only if token still current\n    boolean release(LeaseHandle handle);                 // atomic compare-and-delete on token\n}\n\npublic final class FencedRecordStore {\n    private final ConcurrentHashMap<String, StampedValue> rows = new ConcurrentHashMap<>();\n\n    public boolean writeIfFenced(String key, String payload, long fencingToken) {\n        AtomicBoolean accepted = new AtomicBoolean(false);\n        rows.compute(key, (k, existing) -> {\n            if (existing == null || fencingToken >= existing.token()) {\n                accepted.set(true);\n                return new StampedValue(payload, fencingToken);\n            }\n            return existing; // reject stale zombie write!\n        });\n        return accepted.get();\n    }\n\n    private record StampedValue(String payload, long token) {}\n}"
+          }
+        },
+        {
+          "id": "lf-03-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why does `release(LeaseHandle)` require the exact **`LeaseHandle` (token)** instead of just `release(String resourceKey)`?",
+            "options": [
+              {
+                "id": "lf-03-q-a",
+                "text": "If Client A's lease expired and Client B now holds the lock, a blind `release(key)` from Client A would delete Client B's active lock!",
+                "correct": true,
+                "feedback": "Always release locks with atomic compare-and-delete matching your exact owner/fencing token."
+              },
+              {
+                "id": "lf-03-q-b",
+                "text": "Because Java records cannot hold a single string.",
+                "correct": false,
+                "feedback": "Token-checked release prevents accidental cross-client unlocks."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lf-04-concurrency",
+      "key": "04",
+      "eyebrow": "DOMAIN-API · 04 — CONCURRENCY & EDGE CASES",
+      "title": "Non-monotonic counters, lease renewal, and pitfalls",
+      "level": "L6 · SAFETY",
+      "blocks": [
+        {
+          "id": "lf-04-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Fencing tokens only guarantee correctness if they **never reset backward** after a lock-store restart or failover. Backing the sequence with a CP consensus log (`etcd` revision ID, ZooKeeper `zxid`, or SQL sequence) ensures strict monotonicity across crashes."
+          }
+        },
+        {
+          "id": "lf-04-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "If the ticket machine **restarts back at `#1`**, old zombie workers carrying `#33` look newer than everyone else! Keep the ticket counter in a **crash-safe ledger**."
+          }
+        },
+        {
+          "id": "lf-04-pitfall",
+          "type": "callout",
+          "payload": {
+            "variant": "pitfall",
+            "label": "NEVER USE WALL-CLOCK TIMESTAMPS AS FENCING TOKENS",
+            "body": "NTP clock skew between nodes can emit lower timestamps after a higher one—violating monotonicity silently. Always use a **consensus-backed logical counter** (e.g., etcd `mod_revision` or Postgres `BIGSERIAL`)."
+          }
+        },
+        {
+          "id": "lf-04-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why are wall-clock timestamps **unsafe** as fencing tokens across distributed lock servers?",
+            "options": [
+              {
+                "id": "lf-04-q-a",
+                "text": "Clock skew or NTP steps can produce a smaller timestamp for a newer lock acquisition, letting stale writes beat fresh ones.",
+                "correct": true,
+                "feedback": "Use consensus log revisions (`zxid`, `mod_revision`) for guaranteed monotonicity."
+              },
+              {
+                "id": "lf-04-q-b",
+                "text": "Because timestamps cannot fit inside 64-bit longs.",
+                "correct": false,
+                "feedback": "The failure is non-monotonicity under clock skew."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lf-05-defense",
+      "key": "05",
+      "eyebrow": "DOMAIN-API · 05 — EXTENSIBILITY & DEFENSE",
+      "title": "Choosing Redis vs. consensus leases in interviews",
+      "level": "L6 · DEFENSE",
+      "blocks": [
+        {
+          "id": "lf-05-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Close strong by showing pragmatic judgment: Redis locks remain great for **best-effort efficiency** (avoiding redundant background jobs), while **consensus leases + storage fencing tokens** belong wherever double-execution corrupts money or authoritative state."
+          }
+        },
+        {
+          "id": "lf-05-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Use a **light door latch (Redis)** to stop coworkers from accidentally duplicating a harmless email digest; use a **numbered bank vault (etcd + fencing token)** for moving money."
+          }
+        },
+        {
+          "id": "lf-05-cards",
+          "type": "decision-cards",
+          "payload": {
+            "items": [
+              {
+                "scenario": "Deduplicating a harmless periodic cache warm-up",
+                "decision": "Use simple TTL lock in Redis with atomic compare-and-delete",
+                "rationale": "Lowest latency and zero extra infrastructure if a rare duplicate runs.",
+                "tradeOff": "Not safe for strict mutual exclusion under pauses/failover.",
+                "tone": "positive"
+              },
+              {
+                "scenario": "Single-writer leader election updating billing state",
+                "decision": "Use etcd/ZooKeeper lease + storage-enforced fencing token",
+                "rationale": "Guarantees strict safety even through GC pauses and network partitions.",
+                "tradeOff": "Higher write RTT (~2–5 ms) and consensus cluster operations.",
+                "tone": "positive"
+              }
+            ]
+          }
+        },
+        {
+          "id": "lf-05-checklist",
+          "type": "checklist",
+          "title": "Distributed lock production checklist",
+          "payload": {
+            "items": [
+              {
+                "id": "lf-launch-1",
+                "label": "Lock store persists monotonic fencing tokens across leader failovers and restarts."
+              },
+              {
+                "id": "lf-launch-2",
+                "label": "Every protected storage write verifies `incoming_token >= stored_token` atomically."
+              },
+              {
+                "id": "lf-launch-3",
+                "label": "Unlock executes atomic compare-and-delete matching the caller's exact lease token."
+              },
+              {
+                "id": "lf-launch-4",
+                "label": "Lease TTL exceeds p99 GC pause + normal work duration with safe renewal margins."
+              }
+            ]
+          }
+        },
+        {
+          "id": "lf-05-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Explore consistency & atomic state machines next",
+                "answer": "Problem: **[CAP & PACELC Trade-Offs](/problem/cap-pacelc-tradeoffs)** · Problem: **[Double-Entry Payment Ledger](/problem/design-payment-ledger)** · Hub: **[System Design Domain](/domain/system-design)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "lf-05-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "When is a **Redis TTL lock** acceptable without full consensus-backed fencing tokens?",
+            "options": [
+              {
+                "id": "lf-05-q-a",
+                "text": "Efficiency locks where a rare duplicate execution is completely harmless (e.g., warming a read cache).",
+                "correct": true,
+                "feedback": "Use Redis for low-latency efficiency; use consensus leases + storage fencing tokens whenever correctness matters."
+              },
+              {
+                "id": "lf-05-q-b",
+                "text": "Single-writer financial balance transfers where double execution corrupts money.",
+                "correct": false,
+                "feedback": "Correctness-critical locks strictly require storage-enforced fencing tokens."
+              }
+            ]
+          }
+        },
+        {
+          "id": "lf-05-summary",
+          "type": "summary-card",
+          "payload": {
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "TTL locks alone cannot guarantee safety under process pauses—issue monotonic fencing tokens from a consensus store, verify them atomically inside storage, and always unlock via compare-and-delete.",
+            "highlights": [
+              "Never use wall-clock timestamps as fencing tokens; use consensus revisions.",
+              "Match lock rigor to business risk: Redis for efficiency, fencing tokens for correctness."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "prompt": "What problem does a fencing token solve in a distributed lock?",
+        "answer": "It lets the storage server reject stale writes from a paused zombie client whose lock lease already expired."
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "Why is plain `DEL lock_key` unsafe when unlocking?",
+        "answer": "If your lease already expired, deleting blindly removes the *new* owner's active lock—use atomic compare-and-delete on your token."
+      }
+    ],
+    "exercises": [
+      {
+        "id": "ex-lf-sql",
+        "title": "Implement fencing token check in SQL",
+        "depth": "intermediate",
+        "prompt": "Write one atomic PostgreSQL `UPDATE` statement that only applies `payload` when the incoming `:token` is greater than or equal to the row's stored `fence_token`.",
+        "reviewQuestions": [
+          "What does `rowcount == 0` signify to the caller?",
+          "Why does this avoid needing a second round-trip?"
+        ]
+      }
+    ]
+  }
+}

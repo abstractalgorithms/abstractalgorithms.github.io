@@ -1,0 +1,484 @@
+{
+  "id": "lld-extensible-rate-limiter",
+  "slug": "lld-extensible-rate-limiter",
+  "title": "Design an Extensible Thread-Safe Rate Limiter Library (LLD)",
+  "problemType": "low-level-design",
+  "postType": "low-level-design",
+  "journeyFormat": "DOMAIN-API",
+  "pedagogicalFramework": "DOMAIN-API",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "medium",
+  "prompt": "Design a thread-safe, extensible in-process rate limiter library in Java/Python supporting multiple algorithms (Token Bucket, Sliding Window Log) behind a clean strategy interface, with O(1) lock-free or minimal-contention per-key state.",
+  "spark": {
+    "summary": "A clean in-process rate limiter separates **policy lookup** (which rule applies to `user_id` or `api_key`) from **quota accounting** (`TokenBucket`, `SlidingWindowLog`, `SlidingWindowCounter`) behind a narrow `RateLimitStrategy` interface—keeping hot-path checks atomic per key and bounding memory with idle-key eviction.",
+    "keyTakeaway": "Isolate algorithms behind **`RateLimitStrategy`**, use **`ConcurrentHashMap.compute(key, ...)`** for per-key atomicity without a global lock, inject a **`Clock`** for deterministic unit tests, and **evict idle keys** so random bot IPs never leak RAM.",
+    "keyTakeawayByDepth": {
+      "beginner": "Put each rate-limiting algorithm in its own small class implementing the same `allowRequest(key)` method so you can swap rules without rewriting your app.",
+      "intermediate": "Use Strategy + injectable `Clock` + fine-grained per-key locking (`compute()`) and return a rich `RateLimitDecision(allowed, remaining, retryAfterMs)` value object.",
+      "advanced": "Prevent memory leaks under spoofed IPs via bounded TTL caches (e.g., Caffeine `expireAfterAccess`), avoid floating-point clock drift using monotonic nanoseconds (`System.nanoTime()`), and handle lock-free atomic CAS where latency is ultra-tight."
+    },
+    "byteSummary": "**Clean Architecture:** `RateLimiter` coordinates rules; **`RateLimitStrategy`** swaps algorithms (Token Bucket / Sliding Window).\n\n**Concurrency:** `ConcurrentHashMap.compute(key, ...)` gives atomic per-key checks with zero global bottleneck.\n\n**Memory Trap:** Raw maps leak forever under random IPs—wrap in a **bounded TTL cache**.",
+    "byteSummaryByDepth": {
+      "beginner": "**Swap Easily:** One shared interface lets you switch Token Bucket ↔ Sliding Window cleanly.",
+      "intermediate": "**Testable Design:** Inject a fake `Clock` so unit tests run in 1 ms with zero `Thread.sleep()`.",
+      "advanced": "**Production Bar:** Monotonic clock + per-key atomicity + bounded idle-key eviction + rich decision tuple."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "lrl-01-requirements",
+      "key": "01",
+      "eyebrow": "DOMAIN-API · 01 — REQUIREMENTS & BOUNDARIES",
+      "title": "Scoping library invariants, API output, and testability",
+      "level": "L5 · REQUIREMENTS",
+      "blocks": [
+        {
+          "id": "lrl-01-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Unlike the distributed HLD rate limiter, this LLD problem focuses on **one process handling tens of thousands of concurrent threads cleanly**. Callers need a tiny, zero-surprise API that accepts a caller key, swaps algorithms without modifying client code, runs deterministically in unit tests without `sleep()`, and never leaks unbounded memory under random key floods."
+          }
+        },
+        {
+          "id": "lrl-01-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Build the rate limiter like a **universal power strip**: the wall socket (`RateLimiter`) stays identical whether you plug in a **Token Bucket**, **Sliding Window**, or **Fixed Window** rule."
+          }
+        },
+        {
+          "id": "lrl-01-checklist",
+          "type": "checklist",
+          "title": "Library invariants & non-goals",
+          "payload": {
+            "items": [
+              {
+                "id": "lrl-chk-1",
+                "label": "Thread-safe under heavy multi-core contention with zero global lock bottleneck."
+              },
+              {
+                "id": "lrl-chk-2",
+                "label": "Adding a new algorithm requires creating one class—zero edits to `RateLimiter`."
+              },
+              {
+                "id": "lrl-chk-3",
+                "label": "Returns rich `Decision(allowed, remaining, retryAfterMillis)` for HTTP `429` headers."
+              },
+              {
+                "id": "lrl-chk-4",
+                "label": "Idle keys are evicted safely so memory stays strictly bounded."
+              }
+            ]
+          }
+        },
+        {
+          "id": "lrl-01-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Always mention **idle-key eviction**: *\"A raw `ConcurrentHashMap<String, Bucket>` leaks memory forever under bot attacks with random IPs. Wrap it in a bounded TTL cache (e.g., Caffeine `expireAfterAccess`).\"*"
+          }
+        },
+        {
+          "id": "lrl-01-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why return a **`RateLimitDecision` object** instead of a plain `boolean` from `allowRequest(key)`?",
+            "options": [
+              {
+                "id": "lrl-01-q-a",
+                "text": "Callers need `remaining` quota and `retryAfterMillis` to populate `X-RateLimit-*` and `Retry-After` HTTP headers cleanly.",
+                "correct": true,
+                "feedback": "Rich immutable return values make API gateways much easier to integrate."
+              },
+              {
+                "id": "lrl-01-q-b",
+                "text": "Because Java forbids returning `boolean` from concurrent methods.",
+                "correct": false,
+                "feedback": "It exposes essential feedback metadata atomically in one call."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lrl-02-model",
+      "key": "02",
+      "eyebrow": "DOMAIN-API · 02 — DOMAIN MODEL",
+      "title": "Minimal class hierarchy and ownership boundaries",
+      "level": "L5 · MODEL",
+      "blocks": [
+        {
+          "id": "lrl-02-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Avoid over-engineering factories or deep inheritance trees. Four cohesive types cover the entire library cleanly: `RateLimiter` (public facade), `RateLimitStrategy` (algorithm contract), `RateLimitRule` (immutable config), and `RateLimitDecision` (immutable result)."
+          }
+        },
+        {
+          "id": "lrl-02-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Keep the class diagram **small enough to draw on a napkin**: one coordinator, one rule record, one result record, and one swappable algorithm plug."
+          }
+        },
+        {
+          "id": "lrl-02-mermaid",
+          "type": "mermaid",
+          "title": "Extensible rate limiter class diagram",
+          "payload": {
+            "code": "classDiagram\n  class RateLimiter {\n    -RateLimitStrategy strategy\n    +allow(String key) RateLimitDecision\n  }\n  class RateLimitStrategy {\n    <<interface>>\n    +tryConsume(String key) RateLimitDecision\n  }\n  class TokenBucketStrategy\n  class SlidingWindowCounterStrategy\n  RateLimiter --> RateLimitStrategy\n  RateLimitStrategy <|.. TokenBucketStrategy\n  RateLimitStrategy <|.. SlidingWindowCounterStrategy"
+          }
+        },
+        {
+          "id": "lrl-02-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Which object-oriented principle lets us add `LeakyBucketStrategy` tomorrow **without editing `RateLimiter`**?",
+            "options": [
+              {
+                "id": "lrl-02-q-a",
+                "text": "The Open/Closed Principle enabled by the `RateLimitStrategy` interface.",
+                "correct": true,
+                "feedback": "Closed for modification, open for extension via new strategy classes."
+              },
+              {
+                "id": "lrl-02-q-b",
+                "text": "Making all bucket fields `public static`.",
+                "correct": false,
+                "feedback": "Static mutable state destroys both encapsulation and thread safety."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lrl-03-patterns",
+      "key": "03",
+      "eyebrow": "DOMAIN-API · 03 — PATTERNS & TRADE-OFFS",
+      "title": "Comparing Token Bucket vs. Sliding Window Counter state",
+      "level": "L5 · COMPARISON",
+      "blocks": [
+        {
+          "id": "lrl-03-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Both algorithms run in **`O(1)` time and `O(1)` memory per key**, yet they behave differently at window edges and during sudden bursts. Putting both behind one interface lets each tenant or endpoint select the exact curve it wants."
+          }
+        },
+        {
+          "id": "lrl-03-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "**Token Bucket** saves up a small burst allowance when idle; **Sliding Window Counter** smoothly blends the previous minute and current minute to avoid double-burst glitches."
+          }
+        },
+        {
+          "id": "lrl-03-table",
+          "type": "table",
+          "payload": {
+            "columns": [
+              "Strategy",
+              "Per-Key State",
+              "Burst Profile",
+              "Complexity"
+            ],
+            "rows": [
+              [
+                "`TokenBucketStrategy`",
+                "`tokens` + `lastRefillNanos`",
+                "Allows smooth burst up to `capacity`",
+                "`O(1)` time / `O(1)` space"
+              ],
+              [
+                "`SlidingWindowCounterStrategy`",
+                "`prevCount` + `currCount` + `windowStart`",
+                "Weighted blend eliminates 2× edge spikes",
+                "`O(1)` time / `O(1)` space"
+              ],
+              [
+                "`SlidingWindowLogStrategy`",
+                "`Deque<Long>` timestamps",
+                "Exact strict enforcement",
+                "`O(k)` space per key"
+              ]
+            ]
+          }
+        },
+        {
+          "id": "lrl-03-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why does `SlidingWindowCounterStrategy` use dramatically less memory than `SlidingWindowLogStrategy`?",
+            "options": [
+              {
+                "id": "lrl-03-q-a",
+                "text": "It keeps only two integer counters and a window timestamp (`O(1)`), rather than storing every individual request timestamp.",
+                "correct": true,
+                "feedback": "Constant memory per key keeps RAM flat even at 100K req/min limits."
+              },
+              {
+                "id": "lrl-03-q-b",
+                "text": "It stores timestamps on disk instead of RAM.",
+                "correct": false,
+                "feedback": "It trades tiny approximation error at window boundaries for `O(1)` memory."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lrl-04-code",
+      "key": "04",
+      "eyebrow": "DOMAIN-API · 04 — REFERENCE IMPLEMENTATION",
+      "title": "Thread-safe TokenBucketStrategy with injected Clock (Java)",
+      "level": "L6 · CODE",
+      "blocks": [
+        {
+          "id": "lrl-04-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Using `ConcurrentHashMap.compute(key, ...)` executes the entire refill-check-decrement cycle atomically **per hash bucket**—so User A and User B never block each other. Passing a `LongSupplier nanoClock` makes unit tests 100% deterministic with zero `Thread.sleep()`."
+          }
+        },
+        {
+          "id": "lrl-04-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Instead of locking the entire building while checking **Alice's** pass, only lock **Alice's little locker** for a few nanoseconds while Bob breezes right through."
+          }
+        },
+        {
+          "id": "lrl-04-code",
+          "type": "code",
+          "title": "TokenBucketStrategy.java",
+          "payload": {
+            "language": "java",
+            "filename": "TokenBucketStrategy.java",
+            "code": "public record RateLimitDecision(boolean allowed, long remaining, long retryAfterMs) {}\n\npublic final class TokenBucketStrategy implements RateLimitStrategy {\n    private final ConcurrentHashMap<String, Bucket> buckets = new ConcurrentHashMap<>();\n    private final double capacity;\n    private final double refillPerNano;\n    private final LongSupplier nanoClock;\n\n    public TokenBucketStrategy(long capacity, double tokensPerSecond, LongSupplier nanoClock) {\n        this.capacity = capacity;\n        this.refillPerNano = tokensPerSecond / 1_000_000_000.0;\n        this.nanoClock = nanoClock;\n    }\n\n    @Override\n    public RateLimitDecision tryConsume(String key) {\n        long now = nanoClock.getAsLong();\n        AtomicReference<RateLimitDecision> out = new AtomicReference<>();\n        buckets.compute(key, (k, existing) -> {\n            double tokens = (existing == null) ? capacity\n                : Math.min(capacity, existing.tokens() + Math.max(0L, now - existing.lastNanos()) * refillPerNano);\n            if (tokens >= 1.0) {\n                out.set(new RateLimitDecision(true, (long) (tokens - 1.0), 0L));\n                return new Bucket(tokens - 1.0, now);\n            }\n            long waitMs = (long) Math.ceil(((1.0 - tokens) / refillPerNano) / 1_000_000.0);\n            out.set(new RateLimitDecision(false, 0L, waitMs));\n            return new Bucket(tokens, now);\n        });\n        return out.get();\n    }\n\n    private record Bucket(double tokens, long lastNanos) {}\n}"
+          }
+        },
+        {
+          "id": "lrl-04-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why does `TokenBucketStrategy` inject a **`nanoClock`** instead of calling `System.currentTimeMillis()` directly?",
+            "options": [
+              {
+                "id": "lrl-04-q-a",
+                "text": "Monotonic nanoseconds avoid NTP wall-clock jumps, and injecting the supplier lets unit tests advance time instantly with zero `Thread.sleep()`.",
+                "correct": true,
+                "feedback": "Injectable monotonic clocks eliminate both clock-jump bugs and flaky tests."
+              },
+              {
+                "id": "lrl-04-q-b",
+                "text": "Because `System.currentTimeMillis()` returns negative numbers on Linux.",
+                "correct": false,
+                "feedback": "It is strictly for monotonicity and deterministic unit testing."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "lrl-05-defense",
+      "key": "05",
+      "eyebrow": "DOMAIN-API · 05 — CONCURRENCY & DEFENSE",
+      "title": "Eviction, clock safety, and extensibility wrap",
+      "level": "L6 · DEFENSE",
+      "blocks": [
+        {
+          "id": "lrl-05-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Close the LLD interview by demonstrating how cleanly the library scales into production: swapping `ConcurrentHashMap` for a bounded TTL cache (`Caffeine`), supporting weighted token costs (e.g., `tryConsume(key, cost)` for heavy export APIs), and noting when to graduate to the distributed Redis Lua version."
+          }
+        },
+        {
+          "id": "lrl-05-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "If an API key hasn't called in for an hour, **forget its bucket**—its jar would be completely full anyway if it ever comes back!"
+          }
+        },
+        {
+          "id": "lrl-05-cards",
+          "type": "decision-cards",
+          "payload": {
+            "items": [
+              {
+                "scenario": "Bot flood sends millions of unique random IP keys",
+                "decision": "Back buckets with a bounded `expireAfterAccess` cache",
+                "rationale": "Bounds heap memory safely and automatically discards idle full buckets.",
+                "tradeOff": "Tiny extra cache metadata overhead per active entry.",
+                "tone": "positive"
+              },
+              {
+                "scenario": "Multi-node fleet scales to 20 API gateways",
+                "decision": "Implement a `RedisLuaRateLimitStrategy` behind the same interface",
+                "rationale": "Callers stay unchanged while quotas become globally atomic across nodes.",
+                "tradeOff": "Adds ~0.5 ms same-AZ network RTT per check.",
+                "tone": "positive"
+              }
+            ]
+          }
+        },
+        {
+          "id": "lrl-05-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why is it completely safe to **evict an idle `TokenBucket` entry** after its full refill duration has elapsed?",
+            "options": [
+              {
+                "id": "lrl-05-q-a",
+                "text": "When that caller eventually returns, a fresh bucket initializes at full `capacity`—exact same state it would have had anyway.",
+                "correct": true,
+                "feedback": "Idle eviction frees RAM with zero accuracy loss."
+              },
+              {
+                "id": "lrl-05-q-b",
+                "text": "Because evicted users are permanently banned from the API.",
+                "correct": false,
+                "feedback": "Only the full-capacity bucket record is dropped."
+              }
+            ]
+          }
+        },
+        {
+          "id": "lrl-05-checklist",
+          "type": "checklist",
+          "title": "Rate limiter library readiness checklist",
+          "payload": {
+            "items": [
+              {
+                "id": "lrl-launch-1",
+                "label": "New algorithms implement `RateLimitStrategy` with zero changes to `RateLimiter`."
+              },
+              {
+                "id": "lrl-launch-2",
+                "label": "Unit tests inject a fake monotonic `Clock` and run deterministically with zero `sleep()`."
+              },
+              {
+                "id": "lrl-launch-3",
+                "label": "Bucket storage enforces bounded capacity and idle-key TTL eviction."
+              },
+              {
+                "id": "lrl-launch-4",
+                "label": "Per-key updates execute atomically via `compute()` without a global lock."
+              }
+            ]
+          }
+        },
+        {
+          "id": "lrl-05-pitfall",
+          "type": "callout",
+          "payload": {
+            "variant": "pitfall",
+            "label": "WATCH OUT FOR `System.currentTimeMillis()` JUMPS",
+            "body": "If NTP steps wall-clock time backward by 200 ms, a naive refill calculation produces negative elapsed time and steals tokens from callers. Always clamp `Math.max(0L, now - last)` or prefer monotonic `System.nanoTime()`."
+          }
+        },
+        {
+          "id": "lrl-05-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Explore distributed rate limiting & concepts next",
+                "answer": "HLD: **[Design a Distributed Rate Limiter](/problem/design-rate-limiter)** · Concept: **[Rate Limiting Algorithms](/concept/rate-limiting)** · Hub: **[System Design Domain](/domain/system-design)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "lrl-disc-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "How can you cleanly evolve this in-process Java library into a **cluster-wide distributed rate limiter** without breaking callers?",
+            "options": [
+              {
+                "id": "lrl-disc-q-a",
+                "text": "Implement a `RedisLuaRateLimitStrategy` behind the exact same `RateLimitStrategy` interface and swap it via configuration.",
+                "correct": true,
+                "feedback": "Clean interfaces isolate deployment topology changes from application callers."
+              },
+              {
+                "id": "lrl-disc-q-b",
+                "text": "Rewrite every controller method to call Redis sockets directly.",
+                "correct": false,
+                "feedback": "Leaking Redis calls everywhere violates encapsulation and Open/Closed design."
+              }
+            ]
+          }
+        },
+        {
+          "id": "lrl-05-summary",
+          "type": "summary-card",
+          "payload": {
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "Keep algorithms swappable behind `RateLimitStrategy`, scope atomicity per key with `ConcurrentHashMap.compute()`, inject a monotonic clock for fast tests, and bound memory with idle-key eviction.",
+            "highlights": [
+              "Return rich `RateLimitDecision(allowed, remaining, retryAfterMs)` value objects.",
+              "Never leave an unbounded map of caller keys exposed to spoofed-IP traffic."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "prompt": "Why does `ConcurrentHashMap.compute(key, ...)` outperform a single `synchronized` method?",
+        "answer": "Locking is scoped per hash bucket, so concurrent requests for different keys run in parallel without contending."
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "Why inject a monotonic `nanoClock` instead of calling `System.currentTimeMillis()` inside `TokenBucketStrategy`?",
+        "answer": "Monotonic clocks ignore NTP backward jumps and enable instant, deterministic unit tests without `Thread.sleep()`."
+      }
+    ],
+    "exercises": [
+      {
+        "id": "ex-lrl-sliding",
+        "title": "Implement SlidingWindowCounterStrategy",
+        "depth": "intermediate",
+        "prompt": "Implement `SlidingWindowCounterStrategy` conforming to the same `RateLimitStrategy` interface using `prevCount`, `currCount`, and weighted overlap.",
+        "reviewQuestions": [
+          "Does it run in `O(1)` time and `O(1)` space per key?",
+          "How do you handle a caller returning after being idle for more than 2 full windows?"
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,539 @@
+{
+  "id": "design-webhook-delivery-engine",
+  "slug": "design-webhook-delivery-engine",
+  "title": "Design a Reliable Multi-Tenant Webhook Delivery Engine",
+  "problemType": "system-design",
+  "postType": "system-design",
+  "journeyFormat": "RESHADED",
+  "pedagogicalFramework": "RESHADED",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "Design a multi-tenant outbound webhook delivery engine reliably sending millions of signed HTTP callbacks per day to external customer URLs — guaranteeing at-least-once delivery via transactional outbox, exponential backoff with jitter, dead-letter queues, per-tenant bulkhead isolation, and SSRF defense.",
+  "spark": {
+    "summary": "Outbound webhooks flip the usual server model upside down: **your fleet calls thousands of slow, flaky, untrusted customer URLs**. Without strict timeouts, per-tenant isolation, exponential backoff, HMAC signatures, and SSRF blocking, one broken customer endpoint can stall your entire delivery pipeline.",
+    "keyTakeaway": "Publish events via **transactional outbox → Kafka/SQS**, isolate slow tenants with **per-endpoint concurrency limits & circuit breakers**, sign payloads with **HMAC-SHA256 + timestamp**, and block **SSRF private IP ranges** on every outbound hop.",
+    "keyTakeawayByDepth": {
+      "beginner": "Deliver webhooks asynchronously from a queue—if a customer's server is down, try again later with longer waits, never block your own API, and sign every message so receivers trust it really came from you.",
+      "intermediate": "Use exponential backoff with jitter, distinguish retryable (`429`/`5xx`/timeout) from permanent (`400`/`404`) errors, and auto-disable dead endpoints after repeated failures with a DLQ.",
+      "advanced": "Prevent **noisy-neighbor queue starvation** using per-tenant fair scheduling / slow-lane queues, defend strictly against **DNS-rebinding SSRF** at connect time (not just URL validation), and allow manual replay from retention logs."
+    },
+    "byteSummary": "**Delivery Guarantee:** **At-least-once** via outbox + queue; include unique **`event_id`** so receivers deduplicate.\n\n**Resilience:** Exponential backoff + jitter, **per-tenant bulkheads**, auto-pause dead endpoints.\n\n**Security:** **HMAC-SHA256 + timestamp** signatures + strict **SSRF IP blocking** at dial time.",
+    "byteSummaryByDepth": {
+      "beginner": "**Async & Signed:** Queue outbound calls, retry politely on failures, and sign every payload.",
+      "intermediate": "**Isolate Slow Customers:** One timing-out tenant URL must never delay healthy tenants.",
+      "advanced": "**Production Bar:** Block RFC-1918/metadata IPs after DNS resolution + enforce timestamp replay windows."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "wh-r-requirements",
+      "key": "R",
+      "eyebrow": "RESHADED · R — REQUIREMENTS",
+      "title": "Scoping reliability, isolation, and outbound security",
+      "level": "L5 · REQUIREMENTS",
+      "blocks": [
+        {
+          "id": "wh-r-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Calling external customer servers over the public Internet guarantees three failures every single day: **slow endpoints hanging for 30 seconds**, **complete multi-hour outages**, and **malicious URLs trying to hit your internal VPC metadata service**. Requirements must lock down isolation and security from minute one."
+          }
+        },
+        {
+          "id": "wh-r-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Webhooks are like a **mail courier delivering packages to 10,000 houses**: if one customer's gate is locked, leave a note, try again later, and **keep delivering to every other house on time**."
+          }
+        },
+        {
+          "id": "wh-r-checklist",
+          "type": "checklist",
+          "title": "Core webhook engine requirements",
+          "payload": {
+            "items": [
+              {
+                "id": "wh-chk-1",
+                "label": "At-least-once delivery with unique immutable `event_id` for customer deduplication."
+              },
+              {
+                "id": "wh-chk-2",
+                "label": "Exponential backoff with jitter over 24–72 hours before routing to DLQ / pausing endpoint."
+              },
+              {
+                "id": "wh-chk-3",
+                "label": "Strict per-tenant isolation: one slow endpoint cannot starve healthy tenants' deliveries."
+              },
+              {
+                "id": "wh-chk-4",
+                "label": "HMAC-SHA256 payload signatures + timestamp replay defense + outbound SSRF protection."
+              }
+            ]
+          }
+        },
+        {
+          "id": "wh-r-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Proactively volunteer **SSRF defense at socket dial time**: *\"Checking the URL string isn't enough—attackers use DNS rebinding to resolve `evil.com` to `169.254.169.254`. We block private/link-local IPs inside the egress proxy/resolver right before connecting.\"*"
+          }
+        },
+        {
+          "id": "wh-r-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why include a stable `event_id` inside every webhook payload and retry?",
+            "options": [
+              {
+                "id": "wh-r-q-a",
+                "text": "Because at-least-once delivery can send duplicates after network timeouts—receivers use `event_id` to process each event idempotently.",
+                "correct": true,
+                "feedback": "Always document at-least-once semantics clearly for webhook consumers."
+              },
+              {
+                "id": "wh-r-q-b",
+                "text": "To make retries generate a brand-new payload every attempt.",
+                "correct": false,
+                "feedback": "Payloads and `event_id` stay identical across retries."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "wh-e-estimation",
+      "key": "E",
+      "eyebrow": "RESHADED · E — ESTIMATION",
+      "title": "Sizing outbound throughput, worker concurrency, and retries",
+      "level": "L5 · ESTIMATION",
+      "blocks": [
+        {
+          "id": "wh-e-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Even moderate event volume ties up surprising numbers of HTTP sockets when external endpoints average 500 ms–3 s latency. Applying Little's Law (`concurrency = RPS × latency`) prevents massive under-provisioning."
+          }
+        },
+        {
+          "id": "wh-e-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "If 100 deliveries start per second and each customer takes **5 seconds to answer**, your fleet must hold **500 open phone calls** at the same time."
+          }
+        },
+        {
+          "id": "wh-e-metrics",
+          "type": "metric-strip",
+          "payload": {
+            "items": [
+              {
+                "value": "50M / day",
+                "label": "Webhook Deliveries",
+                "note": "~500 avg, ~2.5K peak RPS"
+              },
+              {
+                "value": "5 s",
+                "label": "Strict Timeout",
+                "note": "Hard socket cap"
+              },
+              {
+                "value": "~2 KB",
+                "label": "Avg JSON Payload",
+                "note": "With HMAC header"
+              },
+              {
+                "value": "< 2 s",
+                "label": "Initial Dispatch SLO",
+                "note": "Commit → 1st attempt"
+              }
+            ]
+          }
+        },
+        {
+          "id": "wh-e-formula",
+          "type": "formula",
+          "payload": {
+            "label": "Concurrent Outbound Socket Sizing",
+            "expression": "In-Flight Sockets = 2,500 RPS × 0.5 s avg_rtt = 1,250 sockets  (spikes to 12,500 if avg hits 5 s timeout)",
+            "notes": "Non-blocking async IO (Netty/Go/epoll) easily handles 10K+ open sockets far better than thread-per-request pools."
+          }
+        },
+        {
+          "id": "wh-e-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why enforce a strict **5-second outbound timeout** on webhook HTTP calls?",
+            "options": [
+              {
+                "id": "wh-e-q-a",
+                "text": "Slow customer servers otherwise pin thousands of worker sockets open, inflating latency and starving healthy deliveries.",
+                "correct": true,
+                "feedback": "Always document that receivers must ACK `2xx` quickly and process heavy work asynchronously."
+              },
+              {
+                "id": "wh-e-q-b",
+                "text": "Because HTTPS closes automatically after 5 seconds by RFC.",
+                "correct": false,
+                "feedback": "Strict timeouts protect your worker fleet from external brownouts."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "wh-s-storage",
+      "key": "S",
+      "eyebrow": "RESHADED · S — DATA MODEL",
+      "title": "Endpoints, delivery attempts, and replay logs",
+      "level": "L6 · STORAGE",
+      "blocks": [
+        {
+          "id": "wh-s-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Separate **configuration state** (subscriptions, signing secrets, circuit status) from **append-heavy delivery attempt logs** (partitioned by time with 14–30 day retention for customer debugging and replay)."
+          }
+        },
+        {
+          "id": "wh-s-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Keep the **customer address book** small and cached in RAM, and archive **every stamped delivery receipt** in a time-sorted log so customers can replay missed events anytime."
+          }
+        },
+        {
+          "id": "wh-s-table",
+          "type": "table",
+          "payload": {
+            "columns": [
+              "Table / Store",
+              "Contents",
+              "Retention / Policy"
+            ],
+            "rows": [
+              [
+                "`webhook_endpoints`",
+                "`tenant_id`, `url`, `secret_ref`, `status`",
+                "Small; cached at dispatcher"
+              ],
+              [
+                "`outbox_events`",
+                "`event_id`, `tenant_id`, `event_type`, `payload`",
+                "Short; relayed via CDC to queue"
+              ],
+              [
+                "`delivery_attempts`",
+                "`attempt_id`, `event_id`, `http_status`, `latency_ms`",
+                "Partitioned daily (30d TTL)"
+              ]
+            ]
+          }
+        },
+        {
+          "id": "wh-s-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why store a **`secret_ref`** (or encrypted secret) per tenant endpoint instead of one global signing key?",
+            "options": [
+              {
+                "id": "wh-s-q-a",
+                "text": "Each tenant verifies signatures independently and can rotate their secret cleanly without exposing every other customer.",
+                "correct": true,
+                "feedback": "Per-endpoint keys isolate compromise and support zero-downtime key rotation."
+              },
+              {
+                "id": "wh-s-q-b",
+                "text": "Because HMAC-SHA256 only works once per key.",
+                "correct": false,
+                "feedback": "Tenant isolation is the core security reason."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "wh-h-architecture",
+      "key": "H",
+      "eyebrow": "RESHADED · H — HIGH-LEVEL ARCHITECTURE",
+      "title": "Fast-lane vs. retry-lane architecture",
+      "level": "L6 · TOPOLOGY",
+      "blocks": [
+        {
+          "id": "wh-h-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Separate **fresh first-attempt webhooks** (**Fast Lane**) from **failing retries** (**Slow/Retry Lane**). That single architectural split guarantees a customer outage generating 100,000 retries never delays brand-new events for healthy tenants."
+          }
+        },
+        {
+          "id": "wh-h-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Put **express deliveries** and **problem redeliveries** in two separate lanes so a stubborn locked gate never backs up the whole post office."
+          }
+        },
+        {
+          "id": "wh-h-mermaid",
+          "type": "mermaid",
+          "title": "Isolated multi-tenant webhook delivery pipeline",
+          "payload": {
+            "code": "flowchart LR\n  APP[\"Core API + Outbox\"] --> Q[\"Fast Lane Queue\"] --> W[\"Async Egress Workers (SSRF Guard)\"]\n  W -->|\"2xx\"| LOG[\"Attempt Log\"]\n  W -->|\"429/5xx/Timeout\"| R[\"Delay / Retry Scheduler\"] --> Q2[\"Slow Retry Queue\"]\n  R -.->|\"Max Retries\"| DLQ[\"DLQ + Auto-Pause Endpoint\"]"
+          }
+        },
+        {
+          "id": "wh-h-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why route retrying deliveries into a **separate Slow Retry Queue** instead of pushing them back into the Fast Lane?",
+            "options": [
+              {
+                "id": "wh-h-q-a",
+                "text": "One customer experiencing a multi-hour outage would otherwise flood the main queue and delay fresh webhooks for every healthy customer.",
+                "correct": true,
+                "feedback": "Lane isolation protects p99 delivery latency across tenants."
+              },
+              {
+                "id": "wh-h-q-b",
+                "text": "Because queues cannot deliver the same message twice.",
+                "correct": false,
+                "feedback": "It strictly prevents head-of-line blocking and noisy-neighbor starvation."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "wh-d-detailed",
+      "key": "D",
+      "eyebrow": "RESHADED · D — DETAILED DESIGN & SECURITY",
+      "title": "HMAC signing with timestamp replay defense (Python)",
+      "level": "L6 · MECHANICS",
+      "blocks": [
+        {
+          "id": "wh-d-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Sign **`f\"{timestamp}.{raw_body}\"`** with HMAC-SHA256—not just the body alone. Receivers verify both the constant-time digest and that `abs(now - timestamp) < 300s`, blocking captured replay attacks."
+          }
+        },
+        {
+          "id": "wh-d-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Wax-sealing a letter **together with today's date** proves both *who sent it* and *that an eavesdropper didn't mail an old copy a week later*."
+          }
+        },
+        {
+          "id": "wh-d-code",
+          "type": "code",
+          "title": "HMAC-SHA256 webhook signer & constant-time verifier (Python)",
+          "payload": {
+            "language": "python",
+            "filename": "webhook_signer.py",
+            "code": "import hashlib, hmac, time\n\ndef sign_payload(secret: str, raw_body: bytes, ts: int | None = None) -> tuple[int, str]:\n    ts = ts or int(time.time())\n    msg = f\"{ts}.\".encode() + raw_body\n    sig = hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()\n    return ts, sig\n\ndef verify_signature(secret: str, raw_body: bytes, ts: int, sig: str, max_skew: int = 300) -> bool:\n    if abs(int(time.time()) - ts) > max_skew:\n        return False\n    _, expected = sign_payload(secret, raw_body, ts)\n    return hmac.compare_digest(expected, sig)  # constant-time comparison"
+          }
+        },
+        {
+          "id": "wh-d-pitfall",
+          "type": "callout",
+          "payload": {
+            "variant": "pitfall",
+            "label": "BLOCK SSRF & REDIRECTS ON EGRESS",
+            "body": "Disable automatic HTTP `302` redirects inside the webhook sender (or re-validate the target IP on every hop) and reject RFC-1918, loopback (`127.0.0.0/8`), IPv6 local, and cloud metadata (`169.254.169.254`) addresses at socket dial time."
+          }
+        },
+        {
+          "id": "wh-d-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why use `hmac.compare_digest()` instead of `expected == sig` when verifying webhook signatures?",
+            "options": [
+              {
+                "id": "wh-d-q-a",
+                "text": "Standard string equality short-circuits on the first mismatched byte, leaking timing side-channel clues to attackers.",
+                "correct": true,
+                "feedback": "Always use constant-time digest comparison for MAC/signature checks."
+              },
+              {
+                "id": "wh-d-q-b",
+                "text": "Because `==` fails on hexadecimal strings in Python.",
+                "correct": false,
+                "feedback": "Constant-time comparison prevents timing attacks."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "wh-e-discussion",
+      "key": "E",
+      "eyebrow": "RESHADED · D — EVALUATION & DISCUSSION",
+      "title": "Retry policy, auto-pausing, and interview wrap",
+      "level": "L6 · EVALUATION",
+      "blocks": [
+        {
+          "id": "wh-e-disc-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Close strong by naming **smart retry classification** (do not retry permanent `400`/`404` or `410 Gone` endlessly), **endpoint auto-pause notifications** with one-click customer replay, and dedicated **egress NAT static IPs** so enterprise customers can allowlist your webhooks."
+          }
+        },
+        {
+          "id": "wh-e-mental-2",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "If a house returns **'Wrong address — nobody lives here'** (`404`/`410`), stop knocking after a couple checks and email the owner to update their URL."
+          }
+        },
+        {
+          "id": "wh-e-cards",
+          "type": "decision-cards",
+          "payload": {
+            "items": [
+              {
+                "scenario": "Tenant endpoint returns `503` for 6 straight hours",
+                "decision": "Auto-pause endpoint after retry budget and alert tenant owner",
+                "rationale": "Stops wasting worker sockets on dead URLs while keeping failed events safe in DLQ for one-click replay.",
+                "tradeOff": "Customer must re-enable or click Replay after fixing their server.",
+                "tone": "warning"
+              },
+              {
+                "scenario": "Endpoint returns `400` or `410 Gone`",
+                "decision": "Stop retrying immediately as a permanent failure",
+                "rationale": "Retrying deleted URLs wastes bandwidth and pollutes retry queues.",
+                "tradeOff": "None — misconfigured URLs require owner intervention.",
+                "tone": "positive"
+              }
+            ]
+          }
+        },
+        {
+          "id": "wh-e-checklist",
+          "type": "checklist",
+          "title": "Webhook engine launch checklist",
+          "payload": {
+            "items": [
+              {
+                "id": "wh-launch-1",
+                "label": "Fast Lane and Slow Retry Lane run on isolated queues and worker pools."
+              },
+              {
+                "id": "wh-launch-2",
+                "label": "HMAC signatures cover `timestamp.raw_body` with constant-time verification."
+              },
+              {
+                "id": "wh-launch-3",
+                "label": "Egress proxy blocks RFC-1918, loopback, and metadata IPs at connect time."
+              }
+            ]
+          }
+        },
+        {
+          "id": "wh-e-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Explore queuing & CDC pipelines next",
+                "answer": "Concept: **[Message Queues & DLQ](/concept/message-queues)** · Concept: **[Change Data Capture](/concept/change-data-capture)** · Hub: **[System Design Domain](/domain/system-design)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "wh-disc-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why should a webhook engine **never follow blind HTTP `302` redirects** without re-checking the target IP?",
+            "options": [
+              {
+                "id": "wh-e-q-a",
+                "text": "An attacker's public URL can redirect your worker straight into an internal cloud metadata IP (`169.254.169.254`), triggering SSRF.",
+                "correct": true,
+                "feedback": "Either disable redirects or re-run the SSRF IP blocklist check on every redirect hop."
+              },
+              {
+                "id": "wh-e-q-b",
+                "text": "Because `302` responses erase HMAC headers automatically.",
+                "correct": false,
+                "feedback": "Open redirects are a classic SSRF bypass vector."
+              }
+            ]
+          }
+        },
+        {
+          "id": "wh-e-summary",
+          "type": "summary-card",
+          "payload": {
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "Separate Fast and Retry lanes with per-tenant concurrency caps, sign `timestamp.body` with HMAC-SHA256, verify IPs against SSRF blocklists at dial time, and let customers replay DLQ events safely.",
+            "highlights": [
+              "Always publish via transactional outbox so DB commits and webhooks never drift.",
+              "Disable blind redirects and block private/metadata IPs after DNS resolution."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "prompt": "Why shouldn't a web API send outbound webhooks synchronously before returning to the user?",
+        "answer": "Customer URLs are slow and unreliable; sending synchronously adds seconds of latency and fails core API requests whenever a receiver is down."
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "How do receivers prevent replay attacks on verified webhooks?",
+        "answer": "Sign `timestamp.raw_body`, reject timestamps older than a short window (e.g., 5 minutes), and deduplicate processed `event_id`s."
+      }
+    ],
+    "exercises": [
+      {
+        "id": "ex-wh-backoff",
+        "title": "Design a 24-hour exponential backoff + jitter schedule",
+        "depth": "intermediate",
+        "prompt": "Pick retry delays, max attempt count, permanent vs. retryable HTTP codes, and customer alert triggers for a SaaS billing webhook engine.",
+        "reviewQuestions": [
+          "Why add random jitter to every retry delay?",
+          "Which HTTP codes stop retries immediately?"
+        ]
+      }
+    ]
+  }
+}

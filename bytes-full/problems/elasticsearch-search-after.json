@@ -1,0 +1,228 @@
+{
+  "id": "elasticsearch-search-after",
+  "slug": "elasticsearch-search-after",
+  "title": "Fixing Elasticsearch Deep Pagination with search_after",
+  "problemType": "architecture",
+  "postType": "architecture",
+  "journeyFormat": "ARCH-BLUEPRINT",
+  "pedagogicalFramework": "ARCH-BLUEPRINT",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "A 50-shard Elasticsearch cluster experiences coordinator JVM heap spikes and OOM kills whenever users paginate past page 500 (`from: 50000, size: 100`). Redesign deep pagination using `search_after` cursor keys and Point-in-Time (PIT) snapshots.",
+  "spark": {
+    "summary": "Distributed offset pagination (`from + size`) forces **every shard** to fetch and sort `from + size` documents and ship them to the coordinator node, causing `O(shards × (from + size))` memory explosions and unstable duplicates when docs change.",
+    "keyTakeaway": "Replace offset `from + size` with **`search_after`** (keyset cursor over the last document's sort tuple + unique tie-breaker ID) pinned to a **Point-in-Time (PIT)** snapshot for **constant memory** and **consistent ordering**.",
+    "keyTakeawayByDepth": {
+      "beginner": "Instead of saying 'skip the first 50,000 results and give me 100,' pass a bookmark of the last item you saw and ask for 'the next 100 items after this bookmark.'",
+      "intermediate": "Keep a deterministic sort order ending in a unique tie-breaker (e.g., `[created_at, _shard_doc]`), pass the previous page's final `sort` array into `search_after`, and pin the index view with a short-lived PIT ID.",
+      "advanced": "Bound coordinator heap strictly by capping `index.max_result_window` (default 10,000), expiring idle PITs promptly to release Lucene segment references, and refusing arbitrary page-jump UX on unbounded datasets."
+    },
+    "byteSummary": "**Why `from` dies:** `from: 50000, size: 100` on 50 shards sorts **2.5M docs** just to return 100.\n\n**Fix:** Pass last doc's sort tuple into **`search_after`** → each shard returns only **`size` (100)** docs.\n\n**Stability:** Pair with **Point-in-Time (PIT)** + a unique tie-breaker field so live writes never skip or duplicate rows.",
+    "byteSummaryByDepth": {
+      "beginner": "**Bookmark, Don't Skip:** Ask for the next 100 items after your last seen item instead of recounting from #1.",
+      "intermediate": "**Formula:** Offset = `O(S × (from+size))`; `search_after` = `O(S × size)` with PIT snapshot consistency.",
+      "advanced": "**Cleanup:** Always close PIT handles after pagination finishes to avoid pinning old merged Lucene segments."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "esa-01-pressure",
+      "key": "01",
+      "eyebrow": "ARCH-BLUEPRINT · 01 — SCATTER-GATHER EXPLOSION",
+      "title": "Why `from + size` melts the coordinator JVM heap",
+      "level": "L5 · SEARCH",
+      "blocks": [
+        {
+          "id": "esa-01-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "In a 50-shard Elasticsearch cluster, requesting **`from: 50000, size: 100`** does NOT fetch 100 documents. Because any shard might hold top-ranked hits, **all 50 shards** must materialize and sort their top **50,100** results—sending up to **2.5 million sort entries** to the single coordinator node to throw away 99.99% of them."
+          }
+        },
+        {
+          "id": "esa-01-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Offset pagination is like counting 50,000 steps from the front door every time you turn a page. **`search_after`** is a **bookmark**: open right to where you stopped and read the next 100 lines."
+          }
+        },
+        {
+          "id": "esa-01-table",
+          "type": "table",
+          "depth": "intermediate",
+          "payload": {
+            "rows": [
+              [
+                "`from: 50000, size: 100`",
+                "2,505,000",
+                "No (shifts/duplicates)",
+                "No (JVM OOM risk)"
+              ],
+              [
+                "`search_after` + `PIT`",
+                "5,000 (`50 × 100`)",
+                "Yes (frozen snapshot)",
+                "Yes (O(1) page cost)"
+              ]
+            ],
+            "columns": [
+              "Method",
+              "Docs Sorted (50 Shards)",
+              "Consistent on Live Writes?",
+              "Deep Page Safe?"
+            ]
+          }
+        },
+        {
+          "id": "esa-01-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why does `search_after` require a **unique tie-breaker** field (like `_shard_doc` or `id`) at the end of the `sort` array?",
+            "options": [
+              {
+                "id": "esaq1-a",
+                "text": "When two documents share the exact same timestamp, the tie-breaker guarantees a strict total order so pages never skip or repeat docs.",
+                "correct": true,
+                "feedback": "Without a unique tie-breaker, equal timestamps become ambiguous across page boundaries."
+              },
+              {
+                "id": "esaq1-b",
+                "text": "To disable Lucene inverted indexes.",
+                "correct": false,
+                "feedback": "Sorting runs over doc values alongside the inverted index."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "esa-02-solution",
+      "key": "02",
+      "eyebrow": "ARCH-BLUEPRINT · 02 — CURSOR QUERY & PIT LIFECYCLE",
+      "title": "Implementing `search_after` with Point-in-Time (PIT)",
+      "level": "L5 · IMPLEMENTATION",
+      "blocks": [
+        {
+          "id": "esa-02-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Open a **Point-in-Time (PIT)** handle before page 1 so background index refreshes and new writes cannot shift result positions while the user scrolls. Pass each page's last hit `sort` tuple into the next request's `search_after`, and explicitly close the PIT handle when finished so Lucene can reclaim old segments."
+          }
+        },
+        {
+          "id": "esa-02-code",
+          "type": "code",
+          "depth": "intermediate",
+          "payload": {
+            "language": "python",
+            "title": "Elasticsearch search_after + PIT loop",
+            "code": "pit_id = es.open_point_in_time(index=\"orders\", keep_alive=\"2m\")[\"id\"]\nsearch_after = None\ntry:\n    while True:\n        body = {\n            \"size\": 100,\n            \"pit\": {\"id\": pit_id, \"keep_alive\": \"2m\"},\n            \"sort\": [{\"created_at\": \"desc\"}, {\"_shard_doc\": \"asc\"}],\n        }\n        if search_after:\n            body[\"search_after\"] = search_after\n        hits = es.search(body=body)[\"hits\"][\"hits\"]\n        if not hits:\n            break\n        yield hits\n        search_after = hits[-1][\"sort\"]\nfinally:\n    es.close_point_in_time(id=pit_id)"
+          }
+        },
+        {
+          "id": "esa-02-mermaid",
+          "type": "mermaid",
+          "title": "PIT + search_after cursor pagination flow",
+          "payload": {
+            "code": "flowchart LR\n  O[\"Open PIT Snapshot\"] --> S[\"Search size=100 + sort tie-breaker\"]\n  S --> C[\"Emit page & save last sort tuple\"]\n  C -->|\"More hits\"| S\n  C -->|\"Done\"| CL[\"Close PIT (release segments)\"]"
+          }
+        },
+        {
+          "id": "esa-02-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Always note the **Lucene segment leak risk**: open PIT handles pin merged segments on disk. Set a tight `keep_alive` (e.g., `2m`) and close PITs in a `finally` block so disk usage stays bounded."
+          }
+        },
+        {
+          "id": "esa-02-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "What happens if clients forget to close open **Point-in-Time (PIT)** snapshots after pagination completes?",
+            "options": [
+              {
+                "id": "esaq2-a",
+                "text": "Old merged Lucene segments stay pinned on disk until `keep_alive` expires, inflating storage and memory pressure.",
+                "correct": true,
+                "feedback": "Always close PIT handles explicitly in a `finally` block."
+              },
+              {
+                "id": "esaq2-b",
+                "text": "Elasticsearch deletes the entire index immediately.",
+                "correct": false,
+                "feedback": "The index stays intact; old segments simply cannot be reclaimed until the PIT closes."
+              }
+            ]
+          }
+        },
+        {
+          "id": "esa-02-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Deep-dive posts to read next",
+                "answer": "Problems: **[Search & Learning-to-Rank Engine](/problem/design-search-ranking-engine)** · **[Database Sharding](/concept/database-sharding)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "esa-02-summary",
+          "type": "summary-card",
+          "payload": {
+            "title": "Takeaways to keep with you",
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "Offset pagination costs `O(shards × (from + size))` and causes coordinator JVM heap spikes.",
+            "highlights": [
+              "`search_after` reduces each page to `O(shards × size)` using the last hit's deterministic sort cursor.",
+              "Always pair with a Point-in-Time (PIT) snapshot and close it promptly to release Lucene segments."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "prompt": "How many sort entries do 50 shards send to the coordinator for `from: 10000, size: 100`?",
+        "answer": "50 × 10,100 = 505,000 entries just to return 100 documents."
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "Why must you close a PIT handle after finishing pagination?",
+        "answer": "Open PITs pin old Lucene segments on disk, preventing merges from reclaiming deleted documents."
+      }
+    ],
+    "exercises": [
+      {
+        "depth": "intermediate",
+        "prompt": "Explain the trade-off between allowing random 'jump to page 400' buttons versus cursor-based Next/Previous infinite scroll.",
+        "id": "ex-esa-ux",
+        "title": "Evaluate jump-to-page UX vs. cursor-based infinite scroll",
+        "reviewQuestions": [
+          "Why does \from: 50000 multiply sorting work across all 50 shards?",
+          "Why must every PIT handle be closed promptly in a \finally block?"
+        ]
+      }
+    ]
+  },
+  "complexityVariants": {
+    "beginner": "Cap `from + size` at 10,000 and switch to Next-page cursor.",
+    "intermediate": "`search_after` with deterministic tie-breaker + short-lived PIT.",
+    "advanced": "Signed opaque cursor tokens, PIT pool limits, and index-sort pre-ordering for hot scans."
+  }
+}

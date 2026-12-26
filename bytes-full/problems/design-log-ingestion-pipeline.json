@@ -1,0 +1,540 @@
+{
+  "id": "design-log-ingestion-pipeline",
+  "slug": "design-log-ingestion-pipeline",
+  "title": "Design a High-Throughput Distributed Log Ingestion & Tail Pipeline",
+  "problemType": "system-design",
+  "postType": "system-design",
+  "journeyFormat": "RESHADED",
+  "pedagogicalFramework": "RESHADED",
+  "schemaVersion": "blocks-v1",
+  "difficulty": "hard",
+  "prompt": "Design a distributed log ingestion pipeline handling 1M+ log events/sec across thousands of hosts — supporting compressed batched shipping, partitioned Kafka buffering, hot/cold storage tiering (searchable index + S3 archive), and real-time live tailing with backpressure.",
+  "spark": {
+    "summary": "Sending 1M logs/sec synchronously over HTTP overwhelms both app servers and search clusters. High-throughput observability pipelines **batch & compress locally on each host**, buffer spikes in **partitioned Kafka**, tier storage across **Hot Search (7–14d) + Cold S3 Parquet (1yr+)**, and fan out **live tail streams** independently.",
+    "keyTakeaway": "Decouple ingestion from indexing: **local agent (batch + zstd + disk buffer) → stateless collectors → Kafka → Hot/Cold tiering** (7d indexed search, 1yr compressed S3 Parquet), with strict **cardinality & quota backpressure**.",
+    "keyTakeawayByDepth": {
+      "beginner": "Bundle thousands of log lines into compressed zip batches on each server before sending them, drop them into a sturdy conveyor belt (**Kafka**) to absorb spikes, keep recent logs searchable, and pack older logs cheaply in cloud storage.",
+      "intermediate": "Separate the **Ingestion Path** (never block app request threads) from **Indexing** (write-heavy LSM/inverted index) and **Live Tailing** (Kafka consumer stream to WebSocket filters).",
+      "advanced": "Cut storage costs 10× with **columnar compression (Parquet/ClickHouse) + hot/warm/cold ILM**, enforce **per-service ingestion quotas + dynamic sampling** during noisy debug loops, and avoid high-cardinality label explosions."
+    },
+    "byteSummary": "**Scale Math:** 1M logs/s × 500 B = **500 MB/s raw** → **~80–120 MB/s compressed** (`zstd`).\n\n**Pipeline:** Host Agent (batch+disk spool) → Collector → **Kafka** → **Hot Search (7d) + Cold S3 Parquet (1yr)**.\n\n**Safety:** Never let logging backpressure **block app traffic**; enforce per-tenant ingestion caps.",
+    "byteSummaryByDepth": {
+      "beginner": "**Batch & Compress:** Group logs into compressed bundles off the main request thread.",
+      "intermediate": "**Hot vs. Cold:** Fast searchable index for last week; ultra-cheap S3 archive for last year.",
+      "advanced": "**Cost & Resilience:** Per-service quotas, high-cardinality guards, and zero-block local ring buffers."
+    }
+  },
+  "learningJourney": [
+    {
+      "id": "log-r-requirements",
+      "key": "R",
+      "eyebrow": "RESHADED · R — REQUIREMENTS",
+      "title": "Non-blocking ingestion, retention tiers, and backpressure",
+      "level": "L5 · REQUIREMENTS",
+      "blocks": [
+        {
+          "id": "log-r-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "The cardinal rule of logging infrastructure is **observability must never take down the production app it observes**. When a sudden bug flips a service into emitting 50× debug logs—or the search cluster slows down—ingestion must absorb spikes, apply bounded shedding, and keep serving live searches for on-call engineers."
+          }
+        },
+        {
+          "id": "log-r-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "A **security camera system** should never trip the breaker and shut off the store lights—write logs into a **safe side buffer** so apps stay fast even if analytics lag."
+          }
+        },
+        {
+          "id": "log-r-checklist",
+          "type": "checklist",
+          "title": "Core pipeline requirements",
+          "payload": {
+            "items": [
+              {
+                "id": "log-chk-1",
+                "label": "Ingest 1M+ structured log events/sec across thousands of hosts with zero impact on app p99."
+              },
+              {
+                "id": "log-chk-2",
+                "label": "Full-text / field search across recent hot window (7–14 days) in seconds."
+              },
+              {
+                "id": "log-chk-3",
+                "label": "Cost-efficient cold archive (180–365 days) for compliance and postmortem replay."
+              },
+              {
+                "id": "log-chk-4",
+                "label": "Real-time live tail (`tail -f` stream) filtered by `service`, `env`, or `level`."
+              }
+            ]
+          }
+        },
+        {
+          "id": "log-r-tip",
+          "type": "callout",
+          "depth": "intermediate",
+          "payload": {
+            "variant": "say-this",
+            "label": "INTERVIEW TIP",
+            "body": "Always quantify **compression + tiering savings** upfront: *\"500 MB/s raw equals 43 TB/day. Compressing with `zstd` cuts ingress ~5×, and moving data older than 7 days to S3 Parquet cuts storage cost by another order of magnitude.\"*"
+          }
+        },
+        {
+          "id": "log-r-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why must application loggers write to a **local non-blocking buffer/file** instead of posting each line synchronously to Kafka?",
+            "options": [
+              {
+                "id": "log-r-q-a",
+                "text": "Network hiccups or collector slowdowns would otherwise stall live user requests and exhaust app threads over observability data.",
+                "correct": true,
+                "feedback": "Always decouple app execution from remote log shipping."
+              },
+              {
+                "id": "log-r-q-b",
+                "text": "Because Kafka rejects single JSON strings.",
+                "correct": false,
+                "feedback": "Batching + decoupling protects latency, throughput, and reliability."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "log-e-estimation",
+      "key": "E",
+      "eyebrow": "RESHADED · E — ESTIMATION",
+      "title": "Sizing bandwidth, daily terabytes, and compression",
+      "level": "L5 · ESTIMATION",
+      "blocks": [
+        {
+          "id": "log-e-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Log storage explodes faster than almost any other workload in engineering. Running the exact daily terabyte math immediately proves why **keeping 1 year of logs inside Elasticsearch/OpenSearch is financially ruinous**."
+          }
+        },
+        {
+          "id": "log-e-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Storing a whole year of raw logs in hot RAM/SSD search is like **renting downtown skyscraper space to store old paper boxes**—keep last week downtown (**Hot**), and ship older boxes to a cheap rural warehouse (**Cold S3**)."
+          }
+        },
+        {
+          "id": "log-e-metrics",
+          "type": "metric-strip",
+          "payload": {
+            "items": [
+              {
+                "value": "1M / s",
+                "label": "Log Ingestion Rate",
+                "note": "~500 B avg JSON event"
+              },
+              {
+                "value": "43 TB/day",
+                "label": "Raw Volume",
+                "note": "Before compression"
+              },
+              {
+                "value": "~8 TB/day",
+                "label": "Compressed (`zstd`)",
+                "note": "~5× text ratio"
+              },
+              {
+                "value": "7d / 1yr",
+                "label": "Hot / Cold Tiers",
+                "note": "Search vs. S3 Parquet"
+              }
+            ]
+          }
+        },
+        {
+          "id": "log-e-formula",
+          "type": "formula",
+          "payload": {
+            "label": "Daily Log Volume Formula",
+            "expression": "Raw/day = 10^6/s × 500 B × 86,400 s ≈ 43.2 TB/day   |   Compressed (5×) ≈ ~8.6 TB/day",
+            "notes": "1 year raw ≈ 15.8 PB vs. ~3.1 PB compressed in S3 Glacier/Parquet—a massive cost cliff."
+          }
+        },
+        {
+          "id": "log-e-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why do structured JSON logs compress roughly **5×–8×** with `zstd` or `gzip`?",
+            "options": [
+              {
+                "id": "log-e-q-a",
+                "text": "Batches repeat the exact same field names, service labels, hostnames, and error templates thousands of times consecutively.",
+                "correct": true,
+                "feedback": "Batching boosts dictionary reuse dramatically compared to compressing single lines."
+              },
+              {
+                "id": "log-e-q-b",
+                "text": "Because `zstd` randomly deletes 80% of log messages.",
+                "correct": false,
+                "feedback": "`zstd` is strictly lossless compression."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "log-s-storage",
+      "key": "S",
+      "eyebrow": "RESHADED · S — STORAGE TIERING",
+      "title": "Hot search index vs. warm columnar vs. cold S3 archive",
+      "level": "L6 · STORAGE",
+      "blocks": [
+        {
+          "id": "log-s-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Matching query latency to data age unlocks 10× cheaper storage without slowing incident response: 95% of on-call debugging queries inspect the **last 24–72 hours**, while compliance and quarterly trend queries tolerate seconds of S3 scan time."
+          }
+        },
+        {
+          "id": "log-s-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Keep **today's mail on your desk** (Hot), **this month's in a filing cabinet** (Warm), and **last year's in labeled storage boxes** (Cold S3)."
+          }
+        },
+        {
+          "id": "log-s-table",
+          "type": "table",
+          "payload": {
+            "columns": [
+              "Tier",
+              "Store",
+              "Retention",
+              "Query Speed",
+              "Relative Cost"
+            ],
+            "rows": [
+              [
+                "Hot",
+                "OpenSearch / ClickHouse (NVMe)",
+                "7–14 days",
+                "Sub-second",
+                "High ($$$)"
+              ],
+              [
+                "Warm",
+                "Compressed columnar / Object-backed",
+                "30 days",
+                "Few seconds",
+                "Medium ($$)"
+              ],
+              [
+                "Cold",
+                "S3 Parquet (partitioned by `date/svc`)",
+                "365 days",
+                "10–60 s (Trino/Athena)",
+                "Ultra-low ($)"
+              ]
+            ]
+          }
+        },
+        {
+          "id": "log-s-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why partition Cold S3 Parquet files by **`dt=YYYY-MM-DD/service=<name>`**?",
+            "options": [
+              {
+                "id": "log-s-q-a",
+                "text": "Query engines prune irrelevant folders automatically, scanning 100× fewer bytes and cutting query latency and S3 scan bills.",
+                "correct": true,
+                "feedback": "Partition pruning makes ad-hoc historical forensics fast and cheap."
+              },
+              {
+                "id": "log-s-q-b",
+                "text": "Because S3 forbids storing more than 100 files in one bucket.",
+                "correct": false,
+                "feedback": "Partitioning accelerates selective analytical reads."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "log-h-architecture",
+      "key": "H",
+      "eyebrow": "RESHADED · H — HIGH-LEVEL ARCHITECTURE",
+      "title": "Decoupled ingestion, dual sinks, and live tail fan-out",
+      "level": "L6 · TOPOLOGY",
+      "blocks": [
+        {
+          "id": "log-h-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Using **Kafka as the central durable shock absorber** lets three completely independent consumers read the exact same stream at their own pace: Hot Search Indexers, S3 Parquet Archivers, and Real-Time Live-Tail WebSocket servers."
+          }
+        },
+        {
+          "id": "log-h-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "If the **Search Indexer falls behind**, **Live Tail** and **S3 Backup** keep running smoothly at full speed without losing a single event."
+          }
+        },
+        {
+          "id": "log-h-mermaid",
+          "type": "mermaid",
+          "title": "1M logs/sec ingestion & multi-sink pipeline",
+          "payload": {
+            "code": "flowchart LR\n  AG[\"Host Agents (Batch + zstd)\"] --> COL[\"Stateless Collectors\"] --> K[\"Kafka Buffer\"]\n  K --> HOT[\"Hot Indexer (OpenSearch/ClickHouse)\"]\n  K --> COLD[\"S3 Parquet Archiver\"]\n  K --> TAIL[\"Live-Tail Stream (WS)\"]"
+          }
+        },
+        {
+          "id": "log-h-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why does **Live Tail** consume straight from **Kafka** instead of polling the Search Index every second?",
+            "options": [
+              {
+                "id": "log-h-q-a",
+                "text": "Reading the stream delivers sub-second latency with zero expensive polling load on the search cluster during incidents.",
+                "correct": true,
+                "feedback": "Search indexing adds 2–10 s lag and shouldn't carry streaming tail traffic."
+              },
+              {
+                "id": "log-h-q-b",
+                "text": "Because search indexes delete logs immediately after reading.",
+                "correct": false,
+                "feedback": "Bypassing the indexer keeps live tail fast and protects search CPU."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "log-d-detailed",
+      "key": "D",
+      "eyebrow": "RESHADED · D — DETAILED DESIGN & CODE",
+      "title": "Bounded host shipper with batching & drop policy (Python)",
+      "level": "L6 · CODE",
+      "blocks": [
+        {
+          "id": "log-d-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Every host agent enforces **two flush triggers** (`batch_size` reached OR `flush_interval` elapsed) and drops lowest-severity (`DEBUG`) logs first if the local buffer hits its hard memory cap."
+          }
+        },
+        {
+          "id": "log-d-mental",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "When the mail truck is full, **always keep the `ERROR` emergency letters** and drop the noisy `DEBUG` flyers first."
+          }
+        },
+        {
+          "id": "log-d-code",
+          "type": "code",
+          "title": "Priority-aware bounded log buffer (Python)",
+          "payload": {
+            "language": "python",
+            "filename": "log_shipper.py",
+            "code": "from collections import deque\n\nclass BoundedLogBuffer:\n    def __init__(self, max_events: int = 10_000):\n        self.max_events = max_events\n        self.buf = deque()\n        self.dropped = 0\n\n    def enqueue(self, event: dict) -> None:\n        if len(self.buf) >= self.max_events:\n            if event.get(\"level\") == \"DEBUG\":\n                self.dropped += 1\n                return  # shed low-value DEBUG first during storms\n            self.buf.popleft()\n            self.dropped += 1\n        self.buf.append(event)"
+          }
+        },
+        {
+          "id": "log-d-pitfall",
+          "type": "callout",
+          "payload": {
+            "variant": "pitfall",
+            "label": "ENFORCE PER-SERVICE INGESTION QUOTAS",
+            "body": "One engineer shipping `logger.info(full_payload)` inside a tight loop can 20× your daily log bill in an hour. Enforce per-service token buckets at the collector and alert instantly on sudden byte-rate spikes."
+          }
+        },
+        {
+          "id": "log-d-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "When a log buffer hits 100% capacity during a production outage, which events should be **dropped first**?",
+            "options": [
+              {
+                "id": "log-d-q-a",
+                "text": "`DEBUG` / verbose `INFO` events—preserving critical `ERROR` and `WARN` logs needed for root-cause debugging.",
+                "correct": true,
+                "feedback": "Always emit a `dropped_logs_total` counter so gaps remain visible."
+              },
+              {
+                "id": "log-d-q-b",
+                "text": "`ERROR` events first because they are longer.",
+                "correct": false,
+                "feedback": "Dropping errors blinds on-call engineers right when they need signal most."
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "log-e-discussion",
+      "key": "E",
+      "eyebrow": "RESHADED · D — EVALUATION & DISCUSSION",
+      "title": "High-cardinality traps, sampling, and wrap",
+      "level": "L6 · EVALUATION",
+      "blocks": [
+        {
+          "id": "log-e-disc-intro",
+          "type": "markdown",
+          "payload": {
+            "content": "Close strong by noting how **logs pair with traces** (storing `trace_id` on every log line for one-click jump into tail-sampled traces) and warning against indexing unbounded dynamic keys (like embedding random UUIDs as JSON field names) that explode Lucene mappings."
+          }
+        },
+        {
+          "id": "log-e-mental-2",
+          "type": "callout",
+          "depth": "beginner",
+          "payload": {
+            "variant": "tip",
+            "label": "PLAIN-ENGLISH MENTAL MODEL",
+            "body": "Keep your **log field names fixed** (`user_id: \"42\"`), never dynamic (`user_42: true`)—or your search index runs out of memory building millions of tiny columns."
+          }
+        },
+        {
+          "id": "log-e-cards",
+          "type": "decision-cards",
+          "payload": {
+            "items": [
+              {
+                "scenario": "A noisy deploy spikes one service from 5 MB/s to 200 MB/s",
+                "decision": "Enforce per-service ingestion quotas and shed `DEBUG`/`INFO` first",
+                "rationale": "Preserves cluster stability and critical `ERROR` visibility for every other team.",
+                "tradeOff": "Verbose low-priority logs from the offending service are sampled during the spike.",
+                "tone": "warning"
+              }
+            ]
+          }
+        },
+        {
+          "id": "log-e-checklist",
+          "type": "checklist",
+          "title": "Log pipeline launch checklist",
+          "payload": {
+            "items": [
+              {
+                "id": "log-launch-1",
+                "label": "Host agents batch and `zstd`-compress logs asynchronously off app request threads."
+              },
+              {
+                "id": "log-launch-2",
+                "label": "Cold Parquet archives partition by `dt/service` for cheap selective forensics."
+              },
+              {
+                "id": "log-launch-3",
+                "label": "Dynamic JSON field names are disallowed or flattened to prevent mapping explosions."
+              }
+            ]
+          }
+        },
+        {
+          "id": "log-e-deep",
+          "type": "qa",
+          "title": "Learn more — deep dive",
+          "payload": {
+            "items": [
+              {
+                "tag": "Related Posts",
+                "question": "Explore distributed tracing & queues next",
+                "answer": "Problem: **[Tail-Sampling Trace Pipeline](/problem/design-tail-sampling-trace)** · Concept: **[Message Queues & DLQ](/concept/message-queues)** · Hub: **[System Design Domain](/domain/system-design)**"
+              }
+            ]
+          }
+        },
+        {
+          "id": "log-disc-quiz",
+          "type": "quiz",
+          "title": "Check what you learned in this section",
+          "payload": {
+            "prompt": "Why should every structured log line include a **`trace_id`** field alongside fixed keys?",
+            "options": [
+              {
+                "id": "log-disc-q-a",
+                "text": "On-call engineers can pivot straight from a noisy error log into the full distributed trace timeline without slow timestamp guessing.",
+                "correct": true,
+                "feedback": "Correlating logs and traces slashes mean-time-to-resolution during incidents."
+              },
+              {
+                "id": "log-disc-q-b",
+                "text": "Because Kafka requires every message to contain a UUID field.",
+                "correct": false,
+                "feedback": "Correlation unlocks fast end-to-end root-cause investigation."
+              }
+            ]
+          }
+        },
+        {
+          "id": "log-e-summary",
+          "type": "summary-card",
+          "payload": {
+            "eyebrow": "TAKEAWAYS TO KEEP WITH YOU",
+            "body": "Ship logs asynchronously in compressed `zstd` batches through Kafka into Hot Search (7d) and Cold S3 Parquet (1yr), while protecting app latency with bounded shedding and per-service quotas.",
+            "highlights": [
+              "Always shed `DEBUG` logs first and expose `dropped_logs_total` counters.",
+              "Connect logs to traces via `trace_id` and keep field names fixed to avoid mapping explosion."
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "practice": {
+    "knowledgeChecks": [
+      {
+        "depth": "beginner",
+        "prompt": "Why do log pipelines separate Hot Search storage from Cold S3 archive storage?",
+        "answer": "Most debugging queries inspect recent days (Hot fast index), while storing months/years in compressed S3 Parquet is roughly 10× cheaper."
+      },
+      {
+        "depth": "intermediate",
+        "prompt": "What happens if an engineer logs dynamic JSON keys like `{request_id: \"ok\"}` into Elasticsearch?",
+        "answer": "Mapping explosion—every unique key bloats cluster metadata across nodes until indexing stalls."
+      }
+    ],
+    "exercises": [
+      {
+        "id": "ex-log-quota",
+        "title": "Design a runaway-log circuit breaker",
+        "depth": "intermediate",
+        "prompt": "Outline how collectors detect a service suddenly jumping from 5 MB/s to 200 MB/s and shed excess `INFO`/`DEBUG` traffic without losing `ERROR` alerts.",
+        "reviewQuestions": [
+          "How do you notify the owning team immediately?",
+          "Should `ERROR` logs bypass the `INFO` quota bucket?"
+        ]
+      }
+    ]
+  }
+}
